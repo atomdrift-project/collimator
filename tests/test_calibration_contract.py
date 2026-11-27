@@ -450,6 +450,38 @@ def test_general_cache_averages_ensemble_preserves_unordered_canonical_rows_and_
     assert calls[-1] == root
 
 
+def test_corpus_scoring_tolerates_rows_deleted_mid_pass_but_not_mass_loss(tmp_path, monkeypatch):
+    root = tmp_path / "general"
+    (root / "models").mkdir(parents=True)
+    (root / "models" / "seed_42.onnx").write_bytes(b"model")
+    spec_path = root / "feature_spec.json"
+    spec_path.write_text("{}")
+    monkeypatch.setattr(features.FeatureSpec, "load", lambda p: SimpleNamespace(standardized=False))
+    class Member:
+        __module__ = "lightgbm.sklearn"
+        def predict_proba(self, x):
+            return np.column_stack((np.full(x.shape[0], .6), np.full(x.shape[0], .4)))
+    monkeypatch.setattr(bundle.Ensemble, "load_bundle", lambda p: bundle.Ensemble([Member()]))
+    monkeypatch.setattr(cache_identity, "database_revision", lambda db: "fixed")
+    rows = [(i, f"own{i:02d}", str(i), 0, i % 2, f"parent{i:02d}") for i in range(1, 2001)]
+    monkeypatch.setattr(_inspect.data, "stream_labeled_metadata_full", lambda *a, **k: iter(rows))
+    kept = []
+    def extract(db, metadata, *a, **k):
+        # hopper deleted `kept`-excluded rows between metadata selection and fetch
+        batch = [row for row in metadata if row in kept]
+        yield batch, sp.csr_matrix((len(batch), 1)), np.array([row[4] for row in batch]), {}
+    monkeypatch.setattr(features, "extract_labeled_metadata_from_db_batches_unordered", extract)
+    kept[:] = rows[1:]
+    samples, probs, labels = _inspect._score_labeled_corpus(
+        "db", model_path=root, spec_path=spec_path, cache_path=tmp_path / "one.npz")
+    assert len(samples) == len(probs) == len(labels) == 1999
+    assert 1 not in {s.row_id for s in samples}
+    kept[:] = rows[1500:]
+    with pytest.raises(ValueError, match="scored sample count mismatch"):
+        _inspect._score_labeled_corpus(
+            "db", model_path=root, spec_path=spec_path, cache_path=tmp_path / "mass.npz")
+
+
 def test_partition_scoring_uses_canonical_groups_and_separates_cache_scopes(tmp_path, monkeypatch):
     root = tmp_path / 'general'
     (root / 'models').mkdir(parents=True)

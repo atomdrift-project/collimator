@@ -43,6 +43,10 @@ from . import (
 
 log = logging.getLogger(__name__)
 
+# Rows hopper may delete during one corpus scoring pass before the shortfall is an error.
+_MAX_VANISHED_ROWS = 1000
+_MAX_VANISHED_FRACTION = 0.001
+
 
 def _error_rows_for_threshold(
     samples: list[ScoredSample],
@@ -308,10 +312,18 @@ def _score_labeled_corpus(
             for row in slow_batches
         )
         log.info("slowest threshold scoring batches: %s", slow_summary)
-    if len(probs) != expected_samples:
+    if len(scored_samples) != len(probs) or len(y) != len(probs):
+        raise ValueError(f"scored metadata count mismatch: {len(scored_samples)} samples, "
+                         f"{len(probs)} probabilities, {len(y)} labels")
+    # Extraction drops rows hopper deletes mid-pass (features._check_missing_cleave_rows,
+    # which also fails a batch on mass loss); a multi-hour full-corpus pass routinely
+    # loses one or two. Only an unexplained shortfall beyond that is an error.
+    missing = expected_samples - len(probs)
+    if missing < 0 or missing > max(_MAX_VANISHED_ROWS, expected_samples * _MAX_VANISHED_FRACTION):
         raise ValueError(f"scored sample count mismatch: expected {expected_samples}, got {len(probs)}")
-    if len(scored_samples) != expected_samples:
-        raise ValueError(f"scored metadata count mismatch: expected {expected_samples}, got {len(scored_samples)}")
+    if missing:
+        log.warning("threshold scoring: %d/%d rows vanished mid-run (concurrent hopper delete); "
+                    "scoring the remaining %d", missing, expected_samples, len(probs))
     samples = scored_samples
     if cacheable:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
