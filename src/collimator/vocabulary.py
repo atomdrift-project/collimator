@@ -7,7 +7,7 @@ identity. No frequency counts are discarded under memory pressure.
 
 from __future__ import annotations
 
-from .profiling import event, timed
+from .profiling import event, profile, timed
 
 import heapq
 import hashlib
@@ -16,12 +16,15 @@ import logging
 import os
 import sqlite3
 import struct
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Iterable
-from concurrent.futures import ProcessPoolExecutor, wait, FIRST_COMPLETED
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, wait, FIRST_COMPLETED
+from contextlib import contextmanager
 from dataclasses import dataclass
-from itertools import combinations, islice, repeat
+from functools import lru_cache
+from itertools import chain, combinations, islice, repeat
 from math import comb
 import multiprocessing
 from pathlib import Path
@@ -210,6 +213,22 @@ def _materialize_partition(source: str, output: str, partition: int, partitions:
     return CountView(output, "")
 
 
+# Keys of one flush window that are held as packed arrays before they are
+# reduced and written; ~12 bytes each for trigrams, so this is ~100 MB.
+_BULK_FLUSH_KEYS = 8_000_000
+# Raw combinations of one document held before they are reduced to distinct ones.
+_BULK_DOCUMENT_KEYS = 4_000_000
+
+
+@lru_cache(maxsize=256)
+def _combination_indices(size: int, order: int):
+    """Every index combination of ``size`` items, in itertools.combinations order."""
+    import numpy as np
+
+    return np.fromiter(chain.from_iterable(combinations(range(size), order)),
+                       dtype=np.int16, count=comb(size, order) * order).reshape(-1, order)
+
+
 class VocabularyCounts:
     """Count contiguous documents; never revisit a document after the next one.
 
@@ -234,6 +253,9 @@ class VocabularyCounts:
         self.buffer_size = max(1, buffer_size)
         # Per key: count, first document, last document since the last write.
         self.pending: OrderedDict[tuple[str, bytes], list] = OrderedDict()
+        # Distinct per-document combinations awaiting one bulk write, per family.
+        self._bulk: dict[tuple[str, int], list] = {}
+        self._bulk_keys = 0
         # Retain compact token-set signatures across fetch batches. Expanding
         # one repeated set once is much cheaper than aggregating its millions
         # of repeated combinations. This cache is independent of report size.
@@ -339,6 +361,63 @@ class VocabularyCounts:
             self._increment_key((family, packed), n, document)
             if benign_family:
                 self._increment_key((benign_family, packed), n, document)
+
+    def increment_document_combinations(self, family: str, token_sets: Iterable[Iterable[str]],
+                                        order: int, document: int | None = None) -> None:
+        """Count one document: each distinct combination once, however many sets list it.
+
+        ``token_sets`` are all of the document's token tuples (one per file). This is
+        exactly ``increment_combinations`` for each set with the same ``document``,
+        whose per-key bookkeeping already counted a key once per document, but it
+        forms the distinct keys in numpy and writes a whole window of documents with
+        one upsert instead of making a Python call per combination per set.
+        ``document`` is accepted for symmetry; distinctness is within this call.
+        """
+        import numpy as np
+
+        ids_by_token: dict[str, int] = {}
+        parts, held = [], 0
+        for tokens in token_sets:
+            ids = []
+            for token in tokens:
+                index = ids_by_token.get(token)
+                if index is None:
+                    index = ids_by_token[token] = self._token_id(token)
+                ids.append(index)
+            if len(ids) < order:
+                continue
+            picked = np.asarray(ids, dtype=np.uint32)[_combination_indices(len(ids), order)]
+            # Big-endian, as struct.pack(">{order}I", ...), one opaque row per key.
+            parts.append(np.ascontiguousarray(picked.astype(">u4")).view(
+                np.dtype((np.void, 4 * order))).reshape(-1))
+            held += len(picked)
+            if held >= _BULK_DOCUMENT_KEYS:
+                parts = [np.unique(np.concatenate(parts))]
+                held = len(parts[0])
+        if not parts:
+            return
+        keys = np.unique(np.concatenate(parts))
+        self._bulk.setdefault((family, order), []).append(keys)
+        self._bulk_keys += len(keys)
+        if self._bulk_keys >= _BULK_FLUSH_KEYS:
+            self._flush_bulk()
+
+    def _flush_bulk(self) -> None:
+        """Reduce the window's per-document keys to document frequencies and write them."""
+        if not self._bulk:
+            return
+        import numpy as np
+
+        windows, self._bulk, self._bulk_keys = self._bulk, {}, 0
+        for (family, _order), arrays in windows.items():
+            keys, counts = np.unique(np.concatenate(arrays), return_counts=True)
+            self.db.executemany(
+                "INSERT INTO counts VALUES (?, ?, ?, NULL, NULL)"
+                " ON CONFLICT(family, token) DO UPDATE SET n=n+excluded.n,"
+                " first_document=NULL, document=NULL",
+                ((family, key.tobytes(), int(n)) for key, n in zip(keys, counts.tolist())),
+            )
+        self.db.commit()
 
     def group_combinations(self, family: str, tokens: Iterable[str], order: int,
                            *, n: int = 1) -> None:
@@ -569,6 +648,7 @@ class VocabularyCounts:
             self._flush_pending(max(1, self.buffer_size // 4))
 
     def flush(self, limit: int | None = None) -> None:
+        self._flush_bulk()
         self.flush_signatures()
         self._flush_pending(limit)
 
@@ -915,6 +995,200 @@ class VocabularyCounts:
         # even when millions of eligible features tie at the cutoff.
         best = heapq.nsmallest(limit, ((-n, _name(key, self.tokens)) for key, n in rows))
         return sorted(name for _, name in best)
+
+
+_log = logging.getLogger(__name__)
+
+
+class TieredMerge:
+    """Merge many closed shard files into ``destination`` without upserting into its B-tree.
+
+    Merging a shard into a populated table costs about 10 us per key (measured: 86-160k
+    keys/s whatever the table's size, because every key is looked up and its page rewritten),
+    and one writer thread does it for every shard. Appending keys in sorted order to an
+    empty table runs at over 2M keys/s. So shards are combined eight at a time into fresh,
+    empty "runs" by a sorted ``UNION ALL ... GROUP BY`` (``merge_many``), runs are combined the
+    same way, and the destination is built from the last few runs. Merger threads run in
+    parallel (sqlite3 releases the GIL), every key is rewritten about log8(shards) times at the
+    fast rate instead of once at the slow one, and counts are exactly the sums a sequential
+    merge would give. Batch receipts travel with the counts into the destination.
+
+    Nothing here is durable: runs live in the destination's directory, which the caller
+    discards on failure, so use it only where the destination is scratch (no checkpoint).
+    """
+
+    MAX_FAN_IN = 8      # merge_many sorts up to eight sources per pass
+
+    def __init__(self, destination: VocabularyCounts, *, fan_in: int = 8, threads: int = 4,
+                 sorter_threads: int = 2, max_unmerged: int | None = None) -> None:
+        self.destination = destination
+        self.directory = Path(destination.path).resolve().parent
+        self.fan_in = max(2, min(self.MAX_FAN_IN, int(fan_in)))
+        self.threads = max(1, int(threads))
+        self.sorter_threads = max(0, int(sorter_threads))
+        self.max_unmerged = max_unmerged or self.fan_in * (self.threads + 1)
+        self._cond = threading.Condition()
+        self._levels: dict[int, list[CountView]] = {}
+        self._running = 0
+        self._outstanding = 0           # shards accepted but not yet merged into a run
+        self._failure: BaseException | None = None
+        self._accepted = self._merged = 0
+        self._started = time.monotonic()
+        self._last_log = self._started
+        self._pool = ThreadPoolExecutor(max_workers=self.threads, thread_name_prefix="vocab-tier")
+        self._finished = False
+
+    # -- producers -----------------------------------------------------------------
+    def add(self, view: CountView) -> None:
+        """Accept one sealed shard; blocks while too many shards await merging."""
+        with self._cond:
+            waited_since = None
+            while self._outstanding >= self.max_unmerged and self._failure is None:
+                waited_since = waited_since or time.monotonic()
+                self._cond.wait(5)
+            self._raise_failure()
+            if waited_since is not None:
+                event("vocabulary.tiered_merge", "backpressure", wall_seconds=time.monotonic() - waited_since)
+            self._outstanding += 1
+            self._accepted += 1
+            self._levels.setdefault(0, []).append(view)
+            self._schedule()
+            self._progress()
+
+    def finish(self) -> None:
+        """Wait for the tiers, then build the destination from what remains."""
+        with self._cond:
+            while self._running and self._failure is None:
+                self._cond.wait(5)
+            self._raise_failure()
+            remaining = [v for level in sorted(self._levels) for v in self._levels[level]]
+            self._levels = {}
+        started = time.monotonic()
+        remaining = self._reduce(remaining)
+        if remaining:
+            with self._bulk_load(), profile("vocab-merge"):
+                self.destination.merge_many(remaining)
+        _log.info("vocab tiered merge: %d shards -> destination in %.0fs total (final merge of %d run(s) %.0fs)",
+                  self._accepted, time.monotonic() - self._started, len(remaining), time.monotonic() - started)
+        self._shutdown()
+
+    def abort(self) -> None:
+        """Stop merging; used when counting failed. Never raises."""
+        with self._cond:
+            if self._failure is None:
+                self._failure = RuntimeError("vocabulary merge aborted")
+            self._cond.notify_all()
+        self._shutdown()
+
+    # -- internals -----------------------------------------------------------------
+    def _raise_failure(self) -> None:
+        if self._failure is not None:
+            raise self._failure
+
+    def _shutdown(self) -> None:
+        if not self._finished:
+            self._finished = True
+            self._pool.shutdown(wait=True, cancel_futures=True)
+
+    def _schedule(self) -> None:
+        """Claim full groups, lowest level first. Caller holds the lock."""
+        if self._failure is not None:
+            return
+        for level in sorted(self._levels):
+            pool = self._levels[level]
+            while len(pool) >= self.fan_in:
+                group = pool[:self.fan_in]
+                del pool[:self.fan_in]
+                self._running += 1
+                self._pool.submit(self._merge_group, level, group)
+
+    def _new_run(self, group: list[CountView], level: int) -> CountView:
+        path = self.directory / f"run-{level}-{uuid.uuid4().hex}.sqlite"
+        try:
+            run = VocabularyCounts(str(path), cache_size_mib=256)
+            try:
+                if self.sorter_threads:
+                    run.db.execute(f"PRAGMA threads={self.sorter_threads}")
+                run.merge_many(group)
+            finally:
+                run.close()
+        except BaseException:
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                Path(str(path) + suffix).unlink(missing_ok=True)
+            raise
+        return CountView(str(path), "trigram")
+
+    def _merge_group(self, level: int, group: list[CountView]) -> None:
+        try:
+            started = time.monotonic()
+            with profile("vocab-merge"):
+                run = self._new_run(group, level + 1)
+            event("vocabulary.tiered_merge", "run", level=level + 1, shards=len(group),
+                  wall_seconds=time.monotonic() - started, run_bytes=Path(run.path).stat().st_size)
+            with self._cond:
+                self._running -= 1
+                self._levels.setdefault(level + 1, []).append(run)
+                if level == 0:
+                    self._outstanding -= len(group)
+                    self._merged += len(group)
+                self._schedule()
+                self._progress()
+                self._cond.notify_all()
+        except BaseException as exc:  # noqa: BLE001 - surfaced to the producer
+            with self._cond:
+                self._running -= 1
+                if self._failure is None:
+                    self._failure = exc
+                self._cond.notify_all()
+
+    def _reduce(self, views: list[CountView]) -> list[CountView]:
+        """Merge the smallest leftovers, in parallel, until at most ``fan_in`` remain."""
+        def size(view):
+            return Path(view.path).stat().st_size
+
+        level = 99
+        while len(views) > self.fan_in:
+            views = sorted(views, key=size)
+            excess = len(views) - self.fan_in
+            groups = []
+            while excess > 0:
+                take = min(self.fan_in, excess + 1)
+                groups.append(views[:take])
+                views = views[take:]
+                excess -= take - 1
+            futures = [self._pool.submit(self._new_run, group, level) for group in groups]
+            views = views + [future.result() for future in futures]
+        return views
+
+    @contextmanager
+    def _bulk_load(self):
+        """An empty destination needs no write-ahead log: appending sorted keys is its only writer."""
+        db = self.destination.db
+        if db.execute("SELECT 1 FROM counts LIMIT 1").fetchone() is not None:
+            yield
+            return
+        db.commit()
+        mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+        synchronous = db.execute("PRAGMA synchronous").fetchone()[0]
+        if self.sorter_threads:
+            db.execute(f"PRAGMA threads={self.sorter_threads}")
+        db.execute("PRAGMA journal_mode=OFF")
+        db.execute("PRAGMA synchronous=OFF")
+        try:
+            yield
+        finally:
+            db.execute(f"PRAGMA journal_mode={mode}")
+            db.execute(f"PRAGMA synchronous={synchronous}")
+
+    def _progress(self) -> None:
+        now = time.monotonic()
+        if now - self._last_log < 60:
+            return
+        self._last_log = now
+        levels = {level: len(views) for level, views in sorted(self._levels.items()) if views}
+        _log.info("vocab tiered merge: %d shards accepted, %d merged into runs, %d merges running, "
+                  "waiting by level %s, %.0fs elapsed", self._accepted, self._merged, self._running,
+                  levels, now - self._started)
 
 
 @dataclass(frozen=True)

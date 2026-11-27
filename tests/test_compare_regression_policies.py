@@ -74,14 +74,15 @@ def test_installed_decision_metrics_use_zero_margin_inclusively():
 def test_pg_fingerprint_recovery_matches_extraction_without_loading_reports(monkeypatch):
     class Connection:
         def execute(self, query, params):
-            assert query.startswith('SELECT id, xmin::text FROM samples')
-            assert 'cleave_result IS NOT NULL' in query
-            assert params == ([10, 20],)
-            return [(10, '120'), (20, '121')]
+            assert query.startswith('SELECT s.id, s.xmin::text, v.digest FROM samples s')
+            assert 'JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = %s' in query
+            assert 'v.detail IS NOT NULL' in query and 'cleave_result' not in query
+            assert params == (comparison.data.ATOMSCAN, [10, 20])
+            return [(10, '120', b'\x01\x02'), (20, '121', memoryview(b'\x03'))]
     monkeypatch.setattr(comparison.data, '_is_pg', lambda db: True)
     monkeypatch.setattr(comparison.data, '_connect', lambda db: nullcontext(Connection()))
     monkeypatch.setattr(comparison.data, 'fetch_cleave_results',
                         lambda *a, **k: pytest.fail('must not load report JSON'))
     result = comparison._refetch_evaluation_fingerprints('postgres://unused', [(10, 1), (20, 0)])
-    assert result == {10: comparison.cache_identity.evaluation_row_digest([10, '120', 'bad']),
-                      20: comparison.cache_identity.evaluation_row_digest([20, '121', 'good'])}
+    assert result == {10: comparison.cache_identity.evaluation_row_digest([10, '120', '0102', 'bad']),
+                      20: comparison.cache_identity.evaluation_row_digest([20, '121', '03', 'good'])}

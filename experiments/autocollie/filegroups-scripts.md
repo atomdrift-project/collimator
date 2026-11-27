@@ -1254,3 +1254,39 @@ Rejected before run:
 
 </details>
 
+## Cycle `20261125T074818-filegroups-scripts` — 2026-11-25T07:48:18Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `93f09caa0d7da836` | inherit_from_filetypes_jsp_5143aaa9 | ok | 0.9894 | 0.9915 | 0.6827 | 1237 | [log](out/autocollie/runs/2026-11-25T08-03-24_20261125T074818-filegroups-scripts_inherit_from_filetypes_jsp_5143aaa9.log) |
+| `fbad732ae07530d6` | depth4_rule_kw_balanced_mi | ok | 0.9907 | 0.9923 | 0.9807 | 1308 | [log](out/autocollie/runs/2026-11-25T08-24-34_20261125T074818-filegroups-scripts_depth4_rule_kw_balanced_mi.log) |
+| `93b389cda0174fdd` | depth4_lr003_reg5 | ok | 0.9888 | 0.9909 | 0.9817 | 306 | [log](out/autocollie/runs/2026-11-25T08-46-50_20261125T074818-filegroups-scripts_depth4_lr003_reg5.log) |
+| `d0323949c3a92eb9` | depth4_sev_fractions | ok | 0.9982 | 0.9986 | 0.9597 | 365 | [log](out/autocollie/runs/2026-11-25T08-52-33_20261125T074818-filegroups-scripts_depth4_sev_fractions.log) |
+| `42d944f56c7c4840` | depth4_text_metrics | ok | 0.9923 | 0.9934 | 0.7247 | 380 | [log](out/autocollie/runs/2026-11-25T08-59-07_20261125T074818-filegroups-scripts_depth4_text_metrics.log) |
+| `c1e9d5e160ff0145` | depth4_kv_vocab | ok | 0.9966 | 0.9974 | 0.7339 | 343 | [log](out/autocollie/runs/2026-11-25T09-05-54_20261125T074818-filegroups-scripts_depth4_kv_vocab.log) |
+| `d3f982cd1b88e969` | depth4_symbol_vocab | ok | 0.9955 | 0.9964 | 0.7388 | 356 | [log](out/autocollie/runs/2026-11-25T09-12-04_20261125T074818-filegroups-scripts_depth4_symbol_vocab.log) |
+| `fa940e74c2cf2d6e` | depth4_min_mal_score_1 | ok | 0.9951 | 0.9961 | 0.7400 | 1346 | [log](out/autocollie/runs/2026-11-25T09-18-27_20261125T074818-filegroups-scripts_depth4_min_mal_score_1.log) |
+| `b5ff01f30d68970c` | depth4_min_mal_score_2 | ok | 0.9951 | 0.9961 | 0.7400 | 1139 | [log](out/autocollie/runs/2026-11-25T09-41-21_20261125T074818-filegroups-scripts_depth4_min_mal_score_2.log) |
+| `be735ce9d7dc327d` | depth4_min_mal_score_4 | ok | 0.9898 | 0.9912 | 0.6831 | 1181 | [log](out/autocollie/runs/2026-11-25T10-00-48_20261125T074818-filegroups-scripts_depth4_min_mal_score_4.log) |
+| `f55af2724a28d2aa` | depth4_seed_search_3 | ok | 0.9955 | 0.9965 | 0.9912 | 213 | [log](out/autocollie/runs/2026-11-25T10-20-56_20261125T074818-filegroups-scripts_depth4_seed_search_3.log) |
+| `90efde8e919cfb6a` | depth4_subsample_07 | ok | 0.9935 | 0.9946 | 0.7258 | 186 | [log](out/autocollie/runs/2026-11-25T10-25-03_20261125T074818-filegroups-scripts_depth4_subsample_07.log) |
+| `5ecdd25d93a97ff0` | depth4_col_sample_06 | ok | 0.9957 | 0.9966 | 0.7417 | 238 | [log](out/autocollie/runs/2026-11-25T10-28-42_20261125T074818-filegroups-scripts_depth4_col_sample_06.log) |
+
+<details><summary>Spec details</summary>
+
+- **`inherit_from_filetypes_jsp_5143aaa9`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Sister-route inheritance from filetypes/jsp (key=5143aaa9a5c9935d, recall_at_50_per_100M=1.0000). Tries a known-working config from a related route before letting the LLM propose novel knob combinations.
+- **`depth4_rule_kw_balanced_mi`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if balanced_mi selection improves L25 recall over the 0.4973 frequency baseline by better ranking discriminative rule keywords.
+- **`depth4_lr003_reg5`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Combines the 0.4942 depth4/lr0.03 result with reg_lambda=5 to test if stronger regularization stabilizes the lower learning rate for L25 recall.
+- **`depth4_sev_fractions`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Adds severity_fractions to the depth4 baseline to test if size-invariant severity ratios improve L25 recall beyond the 0.4973 control.
+- **`depth4_text_metrics`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Adds text_metrics_full to the depth4 baseline to test if raw text statistics improve L25 recall for script-based malware.
+- **`depth4_kv_vocab`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Enables kv_vocab at depth4 to test if key-value features improve L25 recall, removing the kv group from disable_groups.
+- **`depth4_symbol_vocab`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Enables symbol_vocab at depth4 to test if import/symbol features improve L25 recall, removing the symbols group from disable_groups.
+- **`depth4_min_mal_score_1`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if dropping low-severity malware (min_malware_score=1) improves L25 recall by reducing noise in the positive class.
+- **`depth4_min_mal_score_2`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if dropping malware below severity 2 improves L25 recall by further filtering low-quality positive examples.
+- **`depth4_min_mal_score_4`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if dropping malware below severity 4 improves L25 recall by focusing on high-confidence malicious patterns.
+- **`depth4_seed_search_3`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Uses seed_search_k=3 to average multiple seeds and reduce variance, aiming to stabilize L25 recall around the 0.4973 baseline.
+- **`depth4_subsample_07`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Reduces subsample to 0.7 to increase stochasticity and potentially escape local minima, aiming to improve L25 recall.
+- **`depth4_col_sample_06`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Reduces colsample_bytree to 0.6 to increase feature diversity per tree, aiming to improve L25 recall through better generalization.
+
+</details>
+

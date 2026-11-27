@@ -196,24 +196,90 @@ def fit_wait_seconds():
     return value if value > 0 else math.inf
 
 
-def _available():
+def _terms():
+    """Each limit on admission, by name. The smallest one binds."""
     available = memory.available_memory_gb()
     kernel = memory.available_memory_gb(include_arc=False)
     if available is None or kernel is None:
         raise RuntimeError('cannot measure memory for fit admission')
     if kernel < float(os.getenv('COLLIMATOR_MEM_MIN_AVAILABLE_GB', '8')):
-        return 0.0
-    headroom = max(0, available - host_reserve_gb())
+        return {'kernel-floor': 0.0}
+    terms = {'host': max(0, available - host_reserve_gb())}
     limit = memory.cgroup_headroom_gb(reclaim_file=True)
     if limit is not None:
-        headroom = min(headroom, limit)
+        terms['cgroup'] = limit
     if ceiling := os.getenv('COLLIMATOR_MEM_CEILING_GB'):
         group = memory.cgroup_path()
         if group is not None:
             stat = dict(line.split() for line in (group / 'memory.stat').read_text().splitlines())
             resident = (int(stat.get('anon', 0)) + int(stat.get('kernel', 0))) / 2**30
-            headroom = min(headroom, max(0, float(ceiling) - resident))
-    return headroom
+            terms['ceiling'] = max(0, float(ceiling) - resident)
+    return terms
+
+
+def _available():
+    return min(_terms().values())
+
+
+def stall_seconds():
+    """How long a fit may wait with no fit in flight before the hard check applies."""
+    value = float(os.getenv('COLLIMATOR_FIT_STALL_SECONDS', '900'))
+    if math.isnan(value) or value < 0:
+        raise ValueError('COLLIMATOR_FIT_STALL_SECONDS must be nonnegative')
+    return value
+
+
+def _hard_headroom():
+    """Memory a stalled fit can take before the kernel would OOM, or None if unknown.
+
+    The ordinary gate keeps a soft ceiling and counts only inactive clean cache
+    as reclaimable. That is right while fits compete, but it cannot tell
+    memory a running fit will return from memory idle workers merely retain,
+    so with no fit in flight it can refuse forever (prod vsix waited 14 h for
+    a 4 GiB fit on 2026-11-20). This is the limit that remains regardless.
+    """
+    kernel = memory.available_memory_gb(include_arc=False)
+    if kernel is None:
+        return None
+    margin = float(os.getenv('COLLIMATOR_FIT_STALL_MARGIN_GB', '8'))
+    hard = memory.cgroup_headroom_gb(hard=True)
+    values = [kernel - host_reserve_gb()] + ([] if hard is None else [hard])
+    return max(0, min(values) - margin)
+
+
+def _holders(count=3):
+    """Largest anonymous-memory holders in this cgroup, for the wait warning."""
+    group = memory.cgroup_path()
+    if group is None:
+        return ''
+    marker = f'0::/{group.relative_to("/sys/fs/cgroup")}'
+    found = []
+    for root in Path('/proc').iterdir():
+        if not root.name.isdigit():
+            continue
+        try:
+            if (root / 'cgroup').read_text().strip() != marker:
+                continue
+            anon = next(int(line.split()[1]) for line in (root / 'status').read_text().splitlines()
+                        if line.startswith('RssAnon:'))
+            command = (root / 'cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace')
+        except (OSError, ValueError, StopIteration):
+            continue
+        found.append((anon, root.name, command.strip()[:48]))
+    found.sort(reverse=True)
+    resident = sum(anon for anon, _, _ in found)
+    return (f'{resident / 2**20:.0f} GiB anon in {len(found)} processes; largest '
+            + ', '.join(f'{anon / 2**20:.1f} GiB pid {pid} ({command})' for anon, pid, command in found[:count]))
+
+
+def _diagnosis():
+    try:
+        terms = _terms()
+        binding = min(terms, key=terms.get)
+        return (f'binding={binding}; ' + ', '.join(f'{name}={value:.1f}' for name, value in terms.items())
+                + f' GiB; {_holders()}')
+    except (OSError, ValueError, RuntimeError, KeyError):
+        return 'diagnosis unavailable'
 
 
 def estimate_fit_gb(matrix, config):
@@ -243,6 +309,8 @@ def fit_reservation(need):
     started = time.monotonic()
     interval = float(os.getenv('COLLIMATOR_FIT_POLL_SECONDS', '10'))
     last_log = -float('inf')
+    quiet_since = None
+    escaped = False
     try:
         while True:
             # Re-read policy while waiting so controlled operational updates
@@ -252,6 +320,15 @@ def fit_reservation(need):
                 headroom = _available()
                 reserved = _unspent(entries)
                 admitted = need <= max(0, headroom - reserved)
+                # Nothing else holds a reservation: waiting cannot free
+                # memory a fit would return, only memory idle workers retain.
+                now = time.monotonic()
+                quiet_since = (now if quiet_since is None else quiet_since) if not entries else None
+                if (not admitted and quiet_since is not None and stall_seconds() > 0
+                        and now - quiet_since >= stall_seconds()):
+                    hard = _hard_headroom()
+                    if hard is not None and need <= hard:
+                        admitted = escaped = True
                 if admitted:
                     process = _process(os.getpid())
                     if process is None:
@@ -262,6 +339,10 @@ def fit_reservation(need):
                 log.info('fit admitted: %.1f GiB additional budget, %.1f GiB headroom, '
                          '%.1f GiB reserved by other fits; waited %.1fs',
                          need, headroom, reserved, time.monotonic() - started)
+                if escaped:
+                    log.warning('fit admitted past the soft limit after %.0fs with no fit in flight; '
+                                'hard headroom still covers it: %s',
+                                time.monotonic() - quiet_since, _diagnosis())
                 break
             elapsed = time.monotonic() - started
             if elapsed >= timeout:
@@ -271,10 +352,10 @@ def fit_reservation(need):
             if elapsed - last_log >= 30:
                 log.warning('fit waiting BEFORE allocation: needs %.1f GiB additional, '
                             '%.1f GiB headroom, %.1f GiB reserved by fits; '
-                            'host reserve %.1f GiB; %.0fs elapsed; %s',
+                            'host reserve %.1f GiB; %.0fs elapsed; %s; %s',
                             need, headroom, reserved, host_reserve_gb(), elapsed,
                             'no admission deadline' if math.isinf(timeout) else
-                            f'explicit admission deadline {timeout:.0f}s')
+                            f'explicit admission deadline {timeout:.0f}s', _diagnosis())
                 last_log = elapsed
             time.sleep(min(max(.1, interval), timeout - elapsed))
         yield

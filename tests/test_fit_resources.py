@@ -43,6 +43,7 @@ def test_idle_fit_cannot_force_allocation_beyond_budget(tmp_path, monkeypatch):
 def test_default_wait_survives_old_deadline_then_admits(tmp_path, monkeypatch):
     monkeypatch.setenv('COLLIMATOR_FIT_RESOURCE_DIR', str(tmp_path))
     monkeypatch.delenv('COLLIMATOR_FIT_WAIT_SECONDS', raising=False)
+    monkeypatch.setenv('COLLIMATOR_FIT_STALL_SECONDS', '0')  # this test is about the soft limit alone
     clock = [0.0]
     monkeypatch.setattr(resources.time, 'monotonic', lambda: clock[0])
     monkeypatch.setattr(resources.time, 'sleep', lambda _: clock.__setitem__(0, clock[0] + 1900))
@@ -261,3 +262,114 @@ def test_oversize_ticket_is_exclusive_across_live_processes(tmp_path, monkeypatc
 def test_oversize_ticket_needs_a_coordinated_run(monkeypatch):
     monkeypatch.delenv('COLLIMATOR_FIT_RESOURCE_DIR', raising=False)
     assert not resources.claim_oversize_admission('pe')
+
+
+def _stalled(tmp_path, monkeypatch, *, hard, soft=1):
+    monkeypatch.setenv('COLLIMATOR_FIT_RESOURCE_DIR', str(tmp_path))
+    monkeypatch.delenv('COLLIMATOR_FIT_WAIT_SECONDS', raising=False)
+    monkeypatch.setenv('COLLIMATOR_FIT_STALL_SECONDS', '900')
+    clock = [0.0]
+    monkeypatch.setattr(resources.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(resources.time, 'sleep', lambda _: clock.__setitem__(0, clock[0] + 300))
+    monkeypatch.setattr(resources, '_available', lambda: soft)
+    monkeypatch.setattr(resources, '_hard_headroom', lambda: hard)
+    monkeypatch.setattr(resources, '_diagnosis', lambda: 'diagnosis')
+    return clock
+
+
+def test_stalled_fit_with_nothing_in_flight_is_admitted_on_hard_headroom(tmp_path, monkeypatch):
+    clock = _stalled(tmp_path, monkeypatch, hard=20)
+    with resources.fit_reservation(3):
+        # The soft limit never recovers; admission waits out the stall window only.
+        assert 900 <= clock[0] < 1500
+    assert json.loads((tmp_path / 'fits.json').read_text()) == []
+
+
+def test_stall_escape_respects_hard_headroom(tmp_path, monkeypatch):
+    _stalled(tmp_path, monkeypatch, hard=2)
+    monkeypatch.setenv('COLLIMATOR_FIT_WAIT_SECONDS', '4000')
+    with pytest.raises(MemoryError):
+        with resources.fit_reservation(3):
+            pytest.fail('admitted without hard headroom')
+
+
+def test_stall_escape_never_fires_while_another_fit_is_in_flight(tmp_path, monkeypatch):
+    clock = _stalled(tmp_path, monkeypatch, hard=100)
+    monkeypatch.setenv('COLLIMATOR_FIT_WAIT_SECONDS', '4000')
+    monkeypatch.setattr(resources, '_process', lambda pid: ('start', 1.0))
+    (tmp_path / 'fits.json').write_text(json.dumps(
+        [dict(token='other', pid=os.getpid(), start='start', base_anon=0, need=1)]))
+    with pytest.raises(MemoryError):
+        with resources.fit_reservation(3):
+            pytest.fail('stall escape ignored a fit in flight')
+    assert clock[0] >= 4000
+
+
+def test_stall_escape_can_be_disabled(tmp_path, monkeypatch):
+    _stalled(tmp_path, monkeypatch, hard=100)
+    monkeypatch.setenv('COLLIMATOR_FIT_STALL_SECONDS', '0')
+    monkeypatch.setenv('COLLIMATOR_FIT_WAIT_SECONDS', '4000')
+    with pytest.raises(MemoryError):
+        with resources.fit_reservation(3):
+            pytest.fail('stall escape ran while disabled')
+
+
+def test_ordinary_admission_never_consults_the_hard_limit(tmp_path, monkeypatch):
+    monkeypatch.setenv('COLLIMATOR_FIT_RESOURCE_DIR', str(tmp_path))
+    monkeypatch.setattr(resources, '_available', lambda: 10)
+    monkeypatch.setattr(resources, '_hard_headroom', lambda: pytest.fail('consulted'))
+    with resources.fit_reservation(3):
+        pass
+
+
+def test_terms_name_the_binding_limit(monkeypatch):
+    monkeypatch.setenv('COLLIMATOR_MEM_RESERVE_GB', '2')
+    monkeypatch.setenv('COLLIMATOR_MEM_CEILING_GB', '144')
+    monkeypatch.setattr(resources.memory, 'available_memory_gb', lambda **kw: 100)
+    monkeypatch.setattr(resources.memory, 'cgroup_headroom_gb', lambda **kw: 60)
+    monkeypatch.setattr(resources.memory, 'cgroup_path', lambda: None)
+    assert resources._terms() == {'host': 98, 'cgroup': 60}
+    assert resources._available() == 60
+    monkeypatch.setattr(resources.memory, 'available_memory_gb', lambda include_arc=True: 100 if include_arc else 4)
+    assert resources._terms() == {'kernel-floor': 0.0}
+
+
+def test_hard_headroom_ignores_the_soft_ceiling_and_keeps_a_margin(monkeypatch):
+    monkeypatch.setenv('COLLIMATOR_MEM_RESERVE_GB', '2')
+    monkeypatch.setenv('COLLIMATOR_FIT_STALL_MARGIN_GB', '8')
+    monkeypatch.setattr(resources.memory, 'available_memory_gb', lambda **kw: 80)
+    seen = {}
+    monkeypatch.setattr(resources.memory, 'cgroup_headroom_gb',
+                        lambda **kw: seen.update(kw) or 24)
+    assert resources._hard_headroom() == 16
+    assert seen == {'hard': True}
+    monkeypatch.setattr(resources.memory, 'cgroup_headroom_gb', lambda **kw: 5)
+    assert resources._hard_headroom() == 0
+
+
+def test_cgroup_hard_headroom_counts_active_clean_cache_and_only_max(tmp_path, monkeypatch):
+    group = tmp_path / 'sys' / 'app'
+    group.mkdir(parents=True)
+    gib = 2**30
+    (group / 'memory.current').write_text(str(100 * gib))
+    (group / 'memory.high').write_text(str(110 * gib))
+    (group / 'memory.max').write_text(str(120 * gib))
+    (group / 'memory.stat').write_text(
+        f'inactive_file {10 * gib}\nactive_file {30 * gib}\nfile_dirty {4 * gib}\nfile_writeback 0\n')
+    monkeypatch.setattr(resources.memory, 'cgroup_path', lambda: group)
+    monkeypatch.setattr(resources.memory, 'Path', lambda value: tmp_path / 'sys' if value == '/sys/fs/cgroup' else Path(value))
+    soft = resources.memory.cgroup_headroom_gb(reclaim_file=True)
+    hard = resources.memory.cgroup_headroom_gb(hard=True)
+    assert soft == pytest.approx(110 - (100 - 6))   # high; only inactive clean cache
+    assert hard == pytest.approx(120 - (100 - 36))  # max; active clean cache too
+
+
+def test_holders_find_this_process_in_its_own_cgroup(monkeypatch):
+    own = Path('/proc/self/cgroup').read_text().strip()
+    if not own.startswith('0::/') or own == '0::/':
+        pytest.skip('not in a nested cgroup v2')
+    monkeypatch.setattr(resources.memory, 'cgroup_path', lambda: Path('/sys/fs/cgroup') / own[4:])
+    text = resources._holders(50)
+    assert f'pid {os.getpid()} ' in text
+    monkeypatch.setattr(resources.memory, 'cgroup_path', lambda: Path('/sys/fs/cgroup/no.such.slice'))
+    assert resources._holders() .startswith('0 GiB anon in 0 processes')

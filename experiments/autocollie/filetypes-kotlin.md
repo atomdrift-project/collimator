@@ -1450,3 +1450,75 @@ Rejected before run:
 
 </details>
 
+## Cycle `20261123T082932-filetypes-kotlin` — 2026-11-23T08:29:32Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `a69c038f6a8afc40` | inherit_from_filetypes_jsp_33a848fc | ok | 0.8165 | 0.8644 | 0.6921 | 306 | [log](out/autocollie/runs/2026-11-23T08-35-31_20261123T082932-filetypes-kotlin_inherit_from_filetypes_jsp_33a848fc.log) |
+| `7954c514bf5b7c3a` | mcs50_depth4 | ok | 0.9699 | 0.9793 | 0.9208 | 282 | [log](out/autocollie/runs/2026-11-23T08-40-47_20261123T082932-filetypes-kotlin_mcs50_depth4.log) |
+| `dcce9b458919a5cc` | mcs50_depth2 | ok | 0.9938 | 0.9966 | 0.9574 | 171 | [log](out/autocollie/runs/2026-11-23T08-45-34_20261123T082932-filetypes-kotlin_mcs50_depth2.log) |
+| `417befa2bf64ad84` | mcs50_reg_alpha_0_5 | ok | 0.9709 | 0.9793 | 0.9091 | 166 | [log](out/autocollie/runs/2026-11-23T08-48-30_20261123T082932-filetypes-kotlin_mcs50_reg_alpha_0_5.log) |
+| `7745f0bb7e6aa8c0` | mcs50_hard_neg_weight_8 | ok | 0.9863 | 0.9919 | 0.9315 | 174 | [log](out/autocollie/runs/2026-11-23T08-51-21_20261123T082932-filetypes-kotlin_mcs50_hard_neg_weight_8.log) |
+| `9c43ec305484f25a` | mcs50_seed_search_k3 | ok | 0.9871 | 0.9928 | 0.9286 | 200 | [log](out/autocollie/runs/2026-11-23T08-54-24_20261123T082932-filetypes-kotlin_mcs50_seed_search_k3.log) |
+| `0c9dbd5dd1dc0665` | mcs50_max_delta_step_2 | ok | 0.9898 | 0.9945 | 0.9385 | 192 | [log](out/autocollie/runs/2026-11-23T08-57-54_20261123T082932-filetypes-kotlin_mcs50_max_delta_step_2.log) |
+| `5a737c22c6041a72` | mcs50_min_malware_score_1 | ok | 0.9871 | 0.9928 | 0.9286 | 458 | [log](out/autocollie/runs/2026-11-23T09-01-11_20261123T082932-filetypes-kotlin_mcs50_min_malware_score_1.log) |
+| `a53c1b4410790aa8` | mcs50_context_keywords | ok | 0.9886 | 0.9935 | 0.9333 | 174 | [log](out/autocollie/runs/2026-11-23T09-08-53_20261123T082932-filetypes-kotlin_mcs50_context_keywords.log) |
+| `09ce3e1a150122c0` | mcs50_rule_keywords | ok | 0.9673 | 0.9725 | 0.9418 | 186 | [log](out/autocollie/runs/2026-11-23T09-11-53_20261123T082932-filetypes-kotlin_mcs50_rule_keywords.log) |
+| `5235e34f449ce2f1` | mcs50_full_rule_keywords | ok | 0.9820 | 0.9882 | 0.9348 | 197 | [log](out/autocollie/runs/2026-11-23T09-15-04_20261123T082932-filetypes-kotlin_mcs50_full_rule_keywords.log) |
+| `f043f098a8d17d59` | mcs50_kv_vocab | ok | 0.9871 | 0.9928 | 0.9286 | 183 | [log](out/autocollie/runs/2026-11-23T09-18-26_20261123T082932-filetypes-kotlin_mcs50_kv_vocab.log) |
+| `13f0c780ee4d6ab2` | mcs50_text_metrics_full | ok | 0.9884 | 0.9939 | 0.9309 | 189 | [log](out/autocollie/runs/2026-11-23T09-21-34_20261123T082932-filetypes-kotlin_mcs50_text_metrics_full.log) |
+
+<details><summary>Spec details</summary>
+
+- **`inherit_from_filetypes_jsp_33a848fc`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Sister-route inheritance from filetypes/jsp (key=33a848fc088c8005, recall_at_50_per_100M=1.0000). Tries a known-working config from a related route before letting the LLM propose novel knob combinations.
+- **`mcs50_depth4`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Combines the best measured min_child_samples=50 (0.8225) with depth=4 (0.7469) to test if deeper trait paths improve L25 recall beyond the 0.8225 baseline.
+- **`mcs50_depth2`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if shallower trait paths (depth=2) combined with min_child_samples=50 yield better L25 recall than the depth=3 baseline of 0.8225.
+- **`mcs50_reg_alpha_0_5`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Applies the successful reg_alpha=0.5 regularization from the 0.8085 run to the min_child_samples=50 setting to see if L25 recall exceeds 0.8225.
+- **`mcs50_hard_neg_weight_8`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if increasing hard_negative_weight to 8, which achieved 0.8029 with mcs=100, improves L25 recall when combined with min_child_samples=50.
+- **`mcs50_seed_search_k3`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Uses seed_search_k=3 to find a better seed for the min_child_samples=50 configuration, aiming to beat the 0.8225 L25 recall via variance reduction.
+- **`mcs50_max_delta_step_2`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests max_delta_step=2, a setting successful in sister routes, to see if it improves L25 recall beyond 0.8225 by allowing larger leaf updates.
+- **`mcs50_min_malware_score_1`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if dropping low-severity malware (min_malware_score=1) improves L25 recall for the min_child_samples=50 model by reducing noise in the positive class.
+- **`mcs50_context_keywords`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Enables context_keywords to add decoded file context features, testing if this improves L25 recall beyond 0.8225 for the min_child_samples=50 model.
+- **`mcs50_rule_keywords`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Enables rule_keywords to add relative rule ID features, testing if this improves L25 recall beyond 0.8225 for the min_child_samples=50 model.
+- **`mcs50_full_rule_keywords`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Enables full_rule_keywords to add complete rule ID hierarchy features, testing if this improves L25 recall beyond 0.8225 for the min_child_samples=50 model.
+- **`mcs50_kv_vocab`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Enables kv_vocab to add key-value vocabulary features, testing if this improves L25 recall beyond 0.8225 for the min_child_samples=50 model.
+- **`mcs50_text_metrics_full`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Enables text_metrics_full to add detailed text analysis features, testing if this improves L25 recall beyond 0.8225 for the min_child_samples=50 model.
+
+</details>
+
+## Cycle `20261125T052548-filetypes-kotlin` — 2026-11-25T05:25:48Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `973e8e36465f6ff1` | inherit_from_filetypes_jsp_5143aaa9 | ok | 0.9672 | 0.9851 | 0.6955 | 369 | [log](out/autocollie/runs/2026-11-25T05-36-27_20261125T052548-filetypes-kotlin_inherit_from_filetypes_jsp_5143aaa9.log) |
+| `0ced07b4506710de` | mcs50_reg_alpha_1 | ok | 0.9877 | 0.9906 | 0.9427 | 525 | [log](out/autocollie/runs/2026-11-25T05-42-45_20261125T052548-filetypes-kotlin_mcs50_reg_alpha_1.log) |
+| `2c38f7023ac18843` | mcs50_reg_lambda_2 | ok | 0.9818 | 0.9868 | 0.9066 | 212 | [log](out/autocollie/runs/2026-11-25T05-51-36_20261125T052548-filetypes-kotlin_mcs50_reg_lambda_2.log) |
+| `42bd079a50b8bb29` | mcs50_colsample_0_6 | ok | 0.9650 | 0.9855 | 0.9166 | 192 | [log](out/autocollie/runs/2026-11-25T05-55-20_20261125T052548-filetypes-kotlin_mcs50_colsample_0_6.log) |
+| `7a799a50e2be0c3d` | mcs50_subsample_0_7 | ok | 0.9878 | 0.9920 | 0.9221 | 183 | [log](out/autocollie/runs/2026-11-25T05-58-40_20261125T052548-filetypes-kotlin_mcs50_subsample_0_7.log) |
+| `2653df5978ca857b` | mcs50_num_leaves_64 | ok | 0.9897 | 0.9935 | 0.9253 | 227 | [log](out/autocollie/runs/2026-11-25T06-01-54_20261125T052548-filetypes-kotlin_mcs50_num_leaves_64.log) |
+| `51cb4d0bdc65606b` | mcs50_max_depth_10 | ok | 0.9897 | 0.9935 | 0.9253 | 228 | [log](out/autocollie/runs/2026-11-25T06-05-51_20261125T052548-filetypes-kotlin_mcs50_max_depth_10.log) |
+| `529d82aad0b40f0e` | mcs50_min_child_samples_200 | ok | 0.9894 | 0.9935 | 0.9391 | 245 | [log](out/autocollie/runs/2026-11-25T06-09-51_20261125T052548-filetypes-kotlin_mcs50_min_child_samples_200.log) |
+| `0ac9662b8ad82a04` | mcs50_hard_neg_weight_10 | ok | 0.9832 | 0.9886 | 0.9182 | 252 | [log](out/autocollie/runs/2026-11-25T06-14-09_20261125T052548-filetypes-kotlin_mcs50_hard_neg_weight_10.log) |
+| `88dfa286b1d90514` | mcs50_hard_neg_fraction_0.3 | ok | 0.9929 | 0.9956 | 0.9465 | 224 | [log](out/autocollie/runs/2026-11-25T06-18-31_20261125T052548-filetypes-kotlin_mcs50_hard_neg_fraction_0_3.log) |
+| `8c977437875abd85` | mcs50_scale_pos_weight_1_5 | ok | 0.9852 | 0.9896 | 0.9264 | 254 | [log](out/autocollie/runs/2026-11-25T06-22-26_20261125T052548-filetypes-kotlin_mcs50_scale_pos_weight_1_5.log) |
+| `6808b27d520599fe` | mcs50_min_malware_score_1 | ok | 0.9897 | 0.9935 | 0.9253 | 446 | [log](out/autocollie/runs/2026-11-25T06-26-50_20261125T052548-filetypes-kotlin_mcs50_min_malware_score_1.log) |
+| `d2e3f8af53f42f16` | mcs50_seed_search_k3 | ok | 0.9963 | 0.9980 | 0.9743 | 188 | [log](out/autocollie/runs/2026-11-25T06-34-22_20261125T052548-filetypes-kotlin_mcs50_seed_search_k3.log) |
+
+<details><summary>Spec details</summary>
+
+- **`inherit_from_filetypes_jsp_5143aaa9`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Sister-route inheritance from filetypes/jsp (key=5143aaa9a5c9935d, recall_at_50_per_100M=1.0000). Tries a known-working config from a related route before letting the LLM propose novel knob combinations.
+- **`mcs50_reg_alpha_1`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests stronger L1 regularization to prune noisy features and improve L25 recall beyond the 0.6758 baseline by reducing overfitting on the 6844 benign cohort.
+- **`mcs50_reg_lambda_2`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Evaluates increased L2 regularization to stabilize leaf outputs and potentially lift L25 recall above 0.6758 by smoothing the decision boundary on the current dev revision.
+- **`mcs50_colsample_0_6`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Reduces column subsampling to 0.6 to increase feature diversity per tree, aiming to break the 0.6758 L25 recall plateau by exploring more feature combinations.
+- **`mcs50_subsample_0_7`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Lowers row subsampling to 0.7 to introduce more stochasticity in training, targeting an L25 recall gain over 0.6758 by preventing early convergence on dominant patterns.
+- **`mcs50_num_leaves_64`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Reduces tree complexity to 64 leaves to act as a regularizer, seeking to improve L25 recall beyond 0.6758 by reducing variance in the ensemble predictions.
+- **`mcs50_max_depth_10`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Constrains tree depth to 10 to limit overfitting on the small malware class, aiming to improve L25 recall over the 0.6758 baseline by creating more generalizable splits.
+- **`mcs50_min_child_samples_200`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Increases minimum child samples to 200 to enforce stronger regularization, targeting an L25 recall improvement over 0.6758 by preventing splits on sparse benign noise.
+- **`mcs50_hard_neg_weight_10`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Raises hard negative weight to 10 to penalize false positives more heavily, aiming to improve L25 recall beyond 0.6758 by sharpening the distinction between benign and malicious Kotlin files.
+- **`mcs50_hard_neg_fraction_0.3`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Increases hard negative fraction to 0.3 to expose the model to more difficult benign examples, seeking to lift L25 recall above 0.6758 by improving robustness against benign outliers.
+- **`mcs50_scale_pos_weight_1_5`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Boosts positive class weight multiplier to 1.5 to counteract class imbalance, targeting an L25 recall gain over 0.6758 by making the model more sensitive to the minority malware class.
+- **`mcs50_min_malware_score_1`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Filters out low-severity malware (score 0) from training to reduce label noise, aiming to improve L25 recall beyond 0.6758 by focusing the model on clearer malicious patterns.
+- **`mcs50_seed_search_k3`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Uses best-of-3 seed search to mitigate seed instability, targeting an L25 recall improvement over 0.6758 by selecting the most robust model configuration for the current dev cohort.
+
+</details>
+

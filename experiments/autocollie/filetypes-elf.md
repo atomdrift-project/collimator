@@ -2109,3 +2109,39 @@ Rejected before run:
 
 </details>
 
+## Cycle `20261125T151504-filetypes-elf` — 2026-11-25T15:15:04Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `9dc44ac19bcc9b9c` | inherit_from_filegroups_audio_4ab29081 | ok | 1.0000 | 1.0000 | 0.9966 | 850 | [log](out/autocollie/runs/2026-11-25T15-29-25_20261125T151504-filetypes-elf_inherit_from_filegroups_audio_4ab29081.log) |
+| `287b5f72ff77a161` | control_context_keywords_freq | ok | 1.0000 | 1.0000 | 0.9972 | 1099 | [log](out/autocollie/runs/2026-11-25T15-47-51_20261125T151504-filetypes-elf_control_context_keywords_freq.log) |
+| `0881eeee2ea8f1d1` | context_keywords_balanced_mi | ok | 1.0000 | 0.9999 | 0.9967 | 344 | [log](out/autocollie/runs/2026-11-25T16-01-27_20261125T151504-filetypes-elf_context_keywords_balanced_mi.log) |
+| `881c81d6d0846849` | context_keywords_vocab_5k | ok | 1.0000 | 1.0000 | 0.9972 | 362 | [log](out/autocollie/runs/2026-11-25T16-07-41_20261125T151504-filetypes-elf_context_keywords_vocab_5k.log) |
+| `306dd280415785bf` | context_keywords_min_freq_10 | ok | 1.0000 | 1.0000 | 0.9972 | 399 | [log](out/autocollie/runs/2026-11-25T16-14-12_20261125T151504-filetypes-elf_context_keywords_min_freq_10.log) |
+| `d36961e5721917e7` | trait_path_depth_4 | ok | 1.0000 | 1.0000 | 0.9973 | 418 | [log](out/autocollie/runs/2026-11-25T16-21-20_20261125T151504-filetypes-elf_trait_path_depth_4.log) |
+| `f1806befef29b56a` | trait_path_depth_2 | ok | 1.0000 | 1.0000 | 0.9967 | 323 | [log](out/autocollie/runs/2026-11-25T16-28-46_20261125T151504-filetypes-elf_trait_path_depth_2.log) |
+| `b9bc6ba67d36902e` | max_delta_step_10 | ok | 1.0000 | 1.0000 | 0.9972 | 190 | [log](out/autocollie/runs/2026-11-25T16-34-38_20261125T151504-filetypes-elf_max_delta_step_10.log) |
+| `47b235e70531ce43` | max_delta_step_0 | ok | 1.0000 | 1.0000 | 0.9972 | 215 | [log](out/autocollie/runs/2026-11-25T16-38-22_20261125T151504-filetypes-elf_max_delta_step_0.log) |
+| `a1d70f94b0a46443` | min_child_samples_50 | ok | 1.0000 | 1.0000 | 0.9966 | 205 | [log](out/autocollie/runs/2026-11-25T16-42-36_20261125T151504-filetypes-elf_min_child_samples_50.log) |
+| `187ab3cbdb3f1544` | num_leaves_128 | ok | 1.0000 | 1.0000 | 0.9972 | 206 | [log](out/autocollie/runs/2026-11-25T16-46-38_20261125T151504-filetypes-elf_num_leaves_128.log) |
+| `3b36841efb783a61` | scale_pos_weight_mult_0.5 | ok | 1.0000 | 1.0000 | 0.9976 | 228 | [log](out/autocollie/runs/2026-11-25T16-50-44_20261125T151504-filetypes-elf_scale_pos_weight_mult_0_5.log) |
+| `ce9b34b3fabba767` | seed_search_k_3 | ok | 1.0000 | 1.0000 | 0.9967 | 264 | [log](out/autocollie/runs/2026-11-25T16-55-21_20261125T151504-filetypes-elf_seed_search_k_3.log) |
+
+<details><summary>Spec details</summary>
+
+- **`inherit_from_filegroups_audio_4ab29081`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Sister-route inheritance from filegroups/audio (key=4ab29081a075d290, recall_at_50_per_100M=1.0000). Tries a known-working config from a related route before letting the LLM propose novel knob combinations.
+- **`control_context_keywords_freq`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Establishes the baseline L25 recall of 0.9919 for the current context-keyword configuration to serve as the reference for all subsequent isolated feature and training changes.
+- **`context_keywords_balanced_mi`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if balanced mutual information ranking improves L25 recall over frequency by selecting more discriminative context words for ELF binaries, potentially capturing rare but high-signal markers.
+- **`context_keywords_vocab_5k`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Reduces context vocabulary cap to 5000 to test if a tighter, higher-frequency word set improves L25 recall by reducing noise from less common context terms in ELF files.
+- **`context_keywords_min_freq_10`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Raises context keyword minimum frequency to 10 to filter out low-support words, aiming to improve L25 recall by focusing on more robust context signals in the ELF corpus.
+- **`trait_path_depth_4`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Increases trait path depth to 4 to capture more specific finding prefixes, potentially improving L25 recall by distinguishing subtle ELF malware behaviors from benign variants.
+- **`trait_path_depth_2`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Decreases trait path depth to 2 to generalize finding prefixes, testing if broader trait coverage improves L25 recall by reducing overfitting to specific ELF malware families.
+- **`max_delta_step_10`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Increases max_delta_step to 10 to allow larger leaf output adjustments, aiming to improve L25 recall by enabling the model to fit harder-to-detect ELF malware patterns more aggressively.
+- **`max_delta_step_0`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Sets max_delta_step to 0 to remove leaf output constraints, testing if unconstrained boosting improves L25 recall by allowing the model to fully exploit strong ELF malware signals.
+- **`min_child_samples_50`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Reduces min_child_samples to 50 to allow smaller leaf nodes, potentially improving L25 recall by capturing finer-grained ELF malware characteristics that are missed by larger minimums.
+- **`num_leaves_128`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Increases num_leaves to 128 to allow more complex tree structures, aiming to improve L25 recall by modeling more intricate interactions between ELF binary features and context keywords.
+- **`scale_pos_weight_mult_0.5`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Increases scale_pos_weight_mult to 0.5 to upweight the minority malware class, testing if stronger class balancing improves L25 recall by reducing false negatives in the ELF dataset.
+- **`seed_search_k_3`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Enables best-of-3 seed search to select the most robust model configuration, aiming to improve L25 recall by mitigating variance in the training process for the ELF route.
+
+</details>
+

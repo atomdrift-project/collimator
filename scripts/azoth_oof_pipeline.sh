@@ -416,13 +416,15 @@ chain_prod() {
     # the training stages trains them now rather than dying on a missing-file
     # traceback after hours of stages 1-5.
     #
-    # SKIP_EXISTING=0 forces a real retrain: a publish must not ship specialists
-    # left over from a previous run's general.
+    # SKIP_EXISTING=1 resumes a stage that stopped partway: a group is reused only
+    # if its benchmark.json is newer than this general (azoth_specialist_suite
+    # _finished_since), so a publish never ships specialists left over from a
+    # previous run's general, yet a restart does not repeat hours of finished work.
     if stage_active 4 || stage_active 5 || { stage_active 6 && ! prod_specialists_ready; }; then
         banner 4 "Train PROD SPECIALISTS (-> ${AZOTH_ROOT}/{filegroups,filetypes}/)"
         require_dir "prod general bundle" "${AZOTH_ROOT}/general" 0
         time checkpoint_stage prod-specialists --input "${AZOTH_ROOT}/general" --output "$AZOTH_ROOT" -- \
-            make azoth-specialists AZOTH_SPECIALIST_SKIP_EXISTING=0 "${PAR_ARGS[@]}" || return 1
+            make azoth-specialists AZOTH_SPECIALIST_SKIP_EXISTING=1 "${PAR_ARGS[@]}" || return 1
     else
         skipped 4 "prod specialist training"
     fi

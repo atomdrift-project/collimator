@@ -1096,8 +1096,25 @@ def _route_feature_env(
     return env
 
 
+# A route's recorded environment is a snapshot of an experiment's whole
+# COLLIMATOR_* environment, so it can carry settings about the machine that ran
+# it. Applied to this run they overrode the nightly's own: 84 routes recorded
+# COLLIMATOR_MEM_CEILING_GB=48, which made the fit gate compute 48 minus the
+# 60+ GiB already in use, i.e. zero, and every one of their fits waited out the
+# stall escape (and, before it existed, up to 14 hours). Resource settings
+# belong to the run, not to a route. Not "MEM" in general: ARCHIVE_MEMBER_CONTEXT
+# is a feature setting.
+_RUN_RESOURCE_PREFIXES = ("COLLIMATOR_MEM_", "COLLIMATOR_FIT_")
+
+
+def _route_feature_settings(overrides: dict[str, str]) -> dict[str, str]:
+    """The overrides that describe the route's features, without the run's resources."""
+    return {key: value for key, value in overrides.items() if not key.startswith(_RUN_RESOURCE_PREFIXES)}
+
+
 @contextlib.contextmanager
 def _temporary_feature_env(overrides: dict[str, str]):
+    overrides = _route_feature_settings(overrides)
     previous = {key: os.environ.get(key) for key in overrides}
     try:
         os.environ.update(overrides)
@@ -1569,48 +1586,84 @@ def _publish_general(general_dir: Path, output_dir: Path) -> dict[str, Any]:
     }
 
 
+def _finished_since(output_dir: Path, general_spec_path: Path) -> bool:
+    """A group finished against this run's general, so a rerun may reuse it.
+
+    ``benchmark.json`` is written last. A group is current only if it is newer
+    than the general it was trained after: a general retrained since (the next
+    night's, or a rerun of the stage) is newer than every group built on its
+    predecessor, so those are retrained rather than shipped.
+    """
+    try:
+        return (output_dir / "benchmark.json").stat().st_mtime >= Path(general_spec_path).stat().st_mtime
+    except OSError:
+        return False
+
+
+# Discovery asks ~18 independent read-only questions of the pinned corpus (one
+# row count per deployment group, plus one pass over every file type). Run one
+# after another they took ~100 minutes while the machine sat nearly idle; they
+# overlap freely, so the longest one (~26 minutes) sets the pace instead.
+_DISCOVERY_THREADS = 6
+
+
 def _targets(args: argparse.Namespace) -> list[dict[str, Any]]:
-    groups: list[dict[str, Any]] = []
-    for name, file_types in DEPLOYMENT_GROUPS.items():
-        counts = _count_rows(
-            args.db,
-            file_types=file_types,
-            max_id=args.max_id,
-            min_score=data.MIN_SAMPLE_SCORE,
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=max(1, int(os.environ.get("AZOTH_DISCOVERY_THREADS", _DISCOVERY_THREADS))),
+        thread_name_prefix="discovery",
+    ) as pool:
+        # The longest pass goes first so it overlaps everything else.
+        filetypes_future = pool.submit(
+            lambda: list(_eligible_filetypes(
+                args.db,
+                max_id=args.max_id,
+                min_score=None,
+                min_bad=args.min_bad,
+                min_good=args.min_good,
+            )),
         )
-        if counts["bad"] < args.min_bad or counts["good"] < args.min_good:
-            LOG.info(
-                "%s: skipping filegroup, below gate (%d bad, %d good)",
-                name,
-                counts["bad"],
-                counts["good"],
+        count_futures = {
+            name: pool.submit(
+                _count_rows,
+                args.db,
+                file_types=file_types,
+                max_id=args.max_id,
+                min_score=data.MIN_SAMPLE_SCORE,
             )
-            continue
-        groups.append(
-            {
-                "name": name,
-                "kind": "filegroup",
-                "file_types": sorted(file_types),
-                **counts,
-            },
-        )
-    filetypes = [
-        {
-            "name": row["name"],
-            "kind": "filetype",
-            "file_types": row["file_types"],
-            "bad": row["bad"],
-            "good": row["good"],
-            "total": row["total"],
+            for name, file_types in DEPLOYMENT_GROUPS.items()
         }
-        for row in _eligible_filetypes(
-            args.db,
-            max_id=args.max_id,
-            min_score=None,
-            min_bad=args.min_bad,
-            min_good=args.min_good,
-        )
-    ]
+        # Results are read in the original order, so the groups, their log
+        # lines and the final list come out exactly as when run in sequence.
+        groups: list[dict[str, Any]] = []
+        for name, file_types in DEPLOYMENT_GROUPS.items():
+            counts = count_futures[name].result()
+            if counts["bad"] < args.min_bad or counts["good"] < args.min_good:
+                LOG.info(
+                    "%s: skipping filegroup, below gate (%d bad, %d good)",
+                    name,
+                    counts["bad"],
+                    counts["good"],
+                )
+                continue
+            groups.append(
+                {
+                    "name": name,
+                    "kind": "filegroup",
+                    "file_types": sorted(file_types),
+                    **counts,
+                },
+            )
+        filetypes = [
+            {
+                "name": row["name"],
+                "kind": "filetype",
+                "file_types": row["file_types"],
+                "bad": row["bad"],
+                "good": row["good"],
+                "total": row["total"],
+            }
+            for row in filetypes_future.result()
+        ]
     selected = groups + filetypes
     if args.only:
         requested = set(args.only)
@@ -1787,6 +1840,22 @@ def next_fit(
     ):
         return None
     return queue.pop(0)
+
+
+def _slot_key(target: dict[str, Any]) -> tuple[str, str]:
+    """A target's place in the summary: its kind and name.
+
+    A name alone is not unique -- "text" is both a filegroup and a filetype -- so keying
+    slots by name left one of the two empty and the merge stage crashed on the hole.
+    """
+    return str(target["kind"]), str(target["name"])
+
+
+def _require_every_slot_filled(results: list[Any], slot_index: dict[tuple[str, str], int]) -> None:
+    """Fail here, hours before the stages that read the summary, if a target has no result."""
+    empty = sorted(key for key, index in slot_index.items() if results[index] is None)
+    if empty:
+        raise RuntimeError(f"no result recorded for {len(empty)} target(s): {empty}")
 
 
 def _schedule_fits(
@@ -2260,13 +2329,13 @@ def main() -> int:
     # Build per-target placeholder slots so we can keep summary order stable
     # regardless of completion order from the pool.
     pending: list[dict[str, Any]] = []
-    slot_index: dict[str, int] = {}
+    slot_index: dict[tuple[str, str], int] = {}
     for target in targets:
         kind_dir = "filegroups" if target["kind"] == "filegroup" else "filetypes"
         output_dir = args.output_root / kind_dir / str(target["name"])
         # Reserve a slot in `results` (one per target, after the general entry).
-        slot_index[str(target["name"])] = len(results)
-        if args.skip_existing and (output_dir / "benchmark.json").exists():
+        slot_index[_slot_key(target)] = len(results)
+        if args.skip_existing and _finished_since(output_dir, general_spec_path):
             LOG.info("%s: using existing benchmark", target["name"])
             with open(output_dir / "benchmark.json") as f:
                 results.append(json.load(f))
@@ -2304,7 +2373,7 @@ def main() -> int:
 
     def record(job: dict[str, Any], payload: dict[str, Any], seconds: float) -> None:
         name = str(job["target"]["name"])
-        results[slot_index[name]] = payload
+        results[slot_index[_slot_key(job["target"])]] = payload
         peak = payload.get("peak_mem_gb")
         LOG.info(
             "%s: %s in %.1f min (peak %s, est %.1f GB)",
@@ -2346,7 +2415,8 @@ def main() -> int:
         )
     else:
         for job in pending:
-            results[slot_index[str(job["target"]["name"])]] = _train_target_worker(job)
+            results[slot_index[_slot_key(job["target"])]] = _train_target_worker(job)
+    _require_every_slot_filled(results, slot_index)
     payload = {
         "timestamp": datetime.now(UTC).isoformat(),
         "db": str(args.db),

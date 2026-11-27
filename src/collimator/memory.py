@@ -59,24 +59,34 @@ def cgroup_memory(path: Path) -> dict:
                 full_avg10=float(pressure.get('full', {}).get('avg10', 0)))
 
 
-def cgroup_headroom_gb(*, reclaim_file: bool = False) -> float | None:
-    """Respect the tightest current or ancestor cgroup high/max allowance."""
+def cgroup_headroom_gb(*, reclaim_file: bool = False, hard: bool = False) -> float | None:
+    """Respect the tightest current or ancestor cgroup high/max allowance.
+
+    ``hard`` answers a different question: how much more could be allocated
+    before the OOM killer, not before throttling. It considers only memory.max
+    and treats every clean file page, active or not, as reclaimable. It is for
+    deadlock escape, never for ordinary admission.
+    """
     path = cgroup_path()
     root = Path('/sys/fs/cgroup')
     limits = []
+    names = ('memory.max',) if hard else ('memory.high', 'memory.max')
     while path is not None and path != root and root in path.parents:
         try:
             current = int((path / 'memory.current').read_text())
-            if reclaim_file:
+            if reclaim_file or hard:
                 stat = dict(line.split() for line in (path / 'memory.stat').read_text().splitlines())
-                # Only clean inactive file pages: mapped training inputs may be
+                # Only clean file pages: mapped training inputs may be
                 # reclaimed, unlike live anonymous matrices. Dirty pages still
                 # require writeback and cannot be promised to a new fit.
-                reclaimable = max(0, int(stat.get('inactive_file', 0))
+                clean = int(stat.get('inactive_file', 0))
+                if hard:
+                    clean += int(stat.get('active_file', 0))
+                reclaimable = max(0, clean
                                   - int(stat.get('file_dirty', 0))
                                   - int(stat.get('file_writeback', 0)))
                 current = max(0, current - reclaimable)
-            for name in ('memory.high', 'memory.max'):
+            for name in names:
                 value = (path / name).read_text().strip()
                 if value != 'max':
                     limits.append(max(0, int(value) - current) / 2**30)

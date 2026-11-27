@@ -2776,3 +2776,39 @@ _No specs ran._
 
 </details>
 
+## Cycle `20261125T073102-filetypes-pe` — 2026-11-25T07:31:02Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `fc5bdff289496cbd` | inherit_from_filetypes_jsp_5143aaa9 | ok | 0.9991 | 0.9993 | 0.9893 | 1698 | [log](out/autocollie/runs/2026-11-25T07-41-37_20261125T073102-filetypes-pe_inherit_from_filetypes_jsp_5143aaa9.log) |
+| `77d86f0608e043ca` | pe_lr_003_seed_search_k5 | ok | 0.9993 | 0.9994 | 0.9905 | 1859 | [log](out/autocollie/runs/2026-11-25T08-11-28_20261125T073102-filetypes-pe_pe_lr_003_seed_search_k5.log) |
+| `0905ba23f108fc2a` | pe_lr_003_reg_lambda_05 | ok | 0.9992 | 0.9993 | 0.9903 | 216 | [log](out/autocollie/runs/2026-11-25T08-43-41_20261125T073102-filetypes-pe_pe_lr_003_reg_lambda_05.log) |
+| `4c1e33b0dab9962d` | pe_lr_003_mcs_50 | ok | 0.9992 | 0.9993 | 0.9898 | 233 | [log](out/autocollie/runs/2026-11-25T08-48-40_20261125T073102-filetypes-pe_pe_lr_003_mcs_50.log) |
+| `b3488183f6c7bd8e` | pe_lr_003_spw_15 | ok | 0.9992 | 0.9993 | 0.9906 | 285 | [log](out/autocollie/runs/2026-11-25T08-54-01_20261125T073102-filetypes-pe_pe_lr_003_spw_15.log) |
+| `a2b9a3784194d5af` | pe_lr_003_colsample_07 | ok | 0.9993 | 0.9994 | 0.9898 | 312 | [log](out/autocollie/runs/2026-11-25T09-00-14_20261125T073102-filetypes-pe_pe_lr_003_colsample_07.log) |
+| `42322e8f78c029cc` | pe_lr_003_subsample_07 | ok | 0.9992 | 0.9993 | 0.9907 | 254 | [log](out/autocollie/runs/2026-11-25T09-06-59_20261125T073102-filetypes-pe_pe_lr_003_subsample_07.log) |
+| `cde4a94d3d65c263` | pe_lr_003_num_leaves_128 | ok | 0.9992 | 0.9993 | 0.9908 | 266 | [log](out/autocollie/runs/2026-11-25T09-12-39_20261125T073102-filetypes-pe_pe_lr_003_num_leaves_128.log) |
+| `a9459e40de052a44` | pe_lr_003_hardneg_hnf001_hw12 | ok | 0.9992 | 0.9993 | 0.9904 | 213 | [log](out/autocollie/runs/2026-11-25T09-18-30_20261125T073102-filetypes-pe_pe_lr_003_hardneg_hnf001_hw12.log) |
+| `24ce2a81fa7ffb59` | pe_lr_003_hardneg_hnf0005_hw16 | ok | 0.9992 | 0.9993 | 0.9903 | 220 | [log](out/autocollie/runs/2026-11-25T09-23-20_20261125T073102-filetypes-pe_pe_lr_003_hardneg_hnf0005_hw16.log) |
+| `ffdda1c6d6bbed5f` | pe_lr_003_max_delta_step_1 | ok | 0.9992 | 0.9993 | 0.9903 | 220 | [log](out/autocollie/runs/2026-11-25T09-28-17_20261125T073102-filetypes-pe_pe_lr_003_max_delta_step_1.log) |
+| `445a555d0e4e77c3` | pe_lr_003_min_malware_score_2 | ok | 0.9992 | 0.9993 | 0.9908 | 1385 | [log](out/autocollie/runs/2026-11-25T09-33-16_20261125T073102-filetypes-pe_pe_lr_003_min_malware_score_2.log) |
+| `974c03cbbee990b5` | pe_lr_003_min_malware_score_1 | ok | 0.9992 | 0.9993 | 0.9908 | 1322 | [log](out/autocollie/runs/2026-11-25T09-57-28_20261125T073102-filetypes-pe_pe_lr_003_min_malware_score_1.log) |
+
+<details><summary>Spec details</summary>
+
+- **`inherit_from_filetypes_jsp_5143aaa9`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Sister-route inheritance from filetypes/jsp (key=5143aaa9a5c9935d, recall_at_50_per_100M=1.0000). Tries a known-working config from a related route before letting the LLM propose novel knob combinations.
+- **`pe_lr_003_seed_search_k5`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Combines the best measured recall (0.8302 at lr=0.03) with the best seed stability (k=5) to confirm if the learning rate gain persists across seeds, targeting L25 recall > 0.8302.
+- **`pe_lr_003_reg_lambda_05`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if the regularization gain (0.8298 at reg_lambda=0.5) is additive to the learning rate gain (0.8302 at lr=0.03), aiming to exceed 0.8302 L25 recall.
+- **`pe_lr_003_mcs_50`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Combines lr=0.03 with min_child_samples=50 (0.8294) to check if lower leaf complexity interacts positively with slower learning, targeting L25 recall > 0.8302.
+- **`pe_lr_003_spw_15`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if scale_pos_weight_mult=1.5 (0.8208) improves the ranking of the lr=0.03 model, potentially pushing L25 recall above 0.8302 by better handling class imbalance.
+- **`pe_lr_003_colsample_07`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Combines lr=0.03 with colsample_bytree=0.7 (0.8190) to test if feature subsampling stabilizes the slower learning rate, targeting L25 recall > 0.8302.
+- **`pe_lr_003_subsample_07`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if row subsampling (0.7, recall 0.7653) interacts with lr=0.03 to improve generalization, targeting L25 recall > 0.8302.
+- **`pe_lr_003_num_leaves_128`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Combines lr=0.03 with num_leaves=128 (0.7644) to test if increased tree capacity compensates for the slower learning rate, targeting L25 recall > 0.8302.
+- **`pe_lr_003_hardneg_hnf001_hw12`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if the hard negative tuning (hnf=0.01, hw=12, recall 0.7924) improves the lr=0.03 model's precision, targeting L25 recall > 0.8302.
+- **`pe_lr_003_hardneg_hnf0005_hw16`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if the alternative hard negative tuning (hnf=0.005, hw=16, recall 0.7893) improves the lr=0.03 model's precision, targeting L25 recall > 0.8302.
+- **`pe_lr_003_max_delta_step_1`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if a small max_delta_step=1 (vs 0) stabilizes the lr=0.03 model, targeting L25 recall > 0.8302 by preventing large leaf updates.
+- **`pe_lr_003_min_malware_score_2`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Combines lr=0.03 with min_malware_score=2 (0.8308) to test if filtering low-severity malware improves the slower learning rate's focus, targeting L25 recall > 0.8308.
+- **`pe_lr_003_min_malware_score_1`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Combines lr=0.03 with min_malware_score=1 (0.8308) to test if a lighter filter improves the slower learning rate's focus, targeting L25 recall > 0.8308.
+
+</details>
+

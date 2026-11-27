@@ -53,6 +53,8 @@ this still doesn't address (family-level correlation, temporal drift).
 
 from __future__ import annotations
 
+import array
+import fcntl
 import hashlib
 import itertools
 import json
@@ -861,7 +863,165 @@ def _corpus(
         )
 
 
+# One nightly asks the same corpus questions in several processes: each
+# specialist suite (prod, fold-A, fold-B) repeats ~44 identical passes over the
+# same pinned snapshot, ~64M rows and ~100 minutes apiece. A pass is a function
+# of the pin and its filters, so the first process to ask runs it, saves the
+# result, and the others read it. Opt-in by COLLIMATOR_CORPUS_PASS_CACHE_DIR
+# (the nightly sets it), pinned runs only (max_id > 0), complete passes only.
+CORPUS_PASS_CACHE_ENV = "COLLIMATOR_CORPUS_PASS_CACHE_DIR"
+_PASS_CACHE_DAYS = 3
+
+
+def _pass_cache_key(db_path: Path | str, arguments: dict[str, Any]) -> str:
+    identity = {
+        "version": 1,
+        "database": str(db_path),
+        # Any change to how rows are selected or read invalidates every saved pass.
+        "code": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "arguments": {k: (sorted(v) if isinstance(v, (list, tuple)) else v) for k, v in arguments.items()},
+    }
+    return hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()[:24]
+
+
+def _write_corpus_pass(path: Path, columns: dict[str, Any]) -> None:
+    import numpy as np  # noqa: PLC0415 — only the cache needs it
+
+    encoded = [value.encode("utf-8", "surrogatepass") for value in columns["path"]]
+    offsets = np.zeros(len(encoded) + 1, dtype=np.int64)
+    np.cumsum([len(value) for value in encoded], out=offsets[1:])
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    with temporary.open("wb") as destination:
+        np.savez(
+            destination,
+            row_id=np.frombuffer(columns["row_id"], dtype=np.int64),
+            # A byte matrix, not an "S32" array: numpy strips trailing NULs from "S",
+            # which would shorten any digest that ends in 00 (1 row in 256).
+            sha256=np.frombuffer(bytes(columns["sha256"]), dtype=np.uint8).reshape(-1, 32),
+            label=np.frombuffer(columns["label"], dtype=np.int8),
+            file_type_code=np.frombuffer(columns["file_type_code"], dtype=np.int32),
+            file_types=np.array(columns["file_types"], dtype=str),
+            score=np.frombuffer(columns["score"], dtype=np.int32),
+            report_bytes=np.frombuffer(columns["report_bytes"], dtype=np.int64),
+            path_offsets=offsets,
+            path_blob=np.frombuffer(b"".join(encoded), dtype=np.uint8),
+        )
+        destination.flush()
+        os.fsync(destination.fileno())
+    os.replace(temporary, path)
+
+
+def _read_corpus_pass(path: Path) -> Iterator[CorpusRow]:
+    import numpy as np  # noqa: PLC0415
+
+    with np.load(path, allow_pickle=False) as saved:  # plain arrays only: nothing to execute
+        row_ids, shas = saved["row_id"].tolist(), saved["sha256"]
+        labels, codes = saved["label"].tolist(), saved["file_type_code"].tolist()
+        types, scores = saved["file_types"].tolist(), saved["score"].tolist()
+        sizes = saved["report_bytes"].tolist()
+        offsets, blob = saved["path_offsets"].tolist(), saved["path_blob"].tobytes()
+    with_path = len(offsets) > 1
+    for i, row_id in enumerate(row_ids):
+        yield CorpusRow(
+            row_id, shas[i].tobytes().hex(), labels[i], types[codes[i]], scores[i],
+            blob[offsets[i]:offsets[i + 1]].decode("utf-8", "surrogatepass") if with_path else "",
+            sizes[i],
+        )
+
+
+def _prune_corpus_passes(directory: Path) -> None:
+    cutoff = time.time() - _PASS_CACHE_DAYS * 86400
+    for old in directory.glob("corpus-*"):
+        try:
+            if old.stat().st_mtime < cutoff:
+                old.unlink()
+        except OSError:
+            pass
+
+
+def _cached_corpus_pass(directory: Path, db_path: Path | str, arguments: dict[str, Any]) -> Iterator[CorpusRow]:
+    directory.mkdir(parents=True, exist_ok=True)
+    key = _pass_cache_key(db_path, arguments)
+    saved = directory / f"corpus-{key}.npz"
+    with (directory / f"corpus-{key}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # a concurrent identical pass waits here, then reads ours
+        if saved.exists():
+            try:
+                rows = list(_read_corpus_pass(saved))
+            except Exception:  # noqa: BLE001 — a damaged file is recomputed, never trusted
+                log.warning("corpus pass cache %s is unreadable; recomputing", saved.name)
+                saved.unlink(missing_ok=True)
+            else:
+                log.info("corpus pass (max_id=%d): %d rows served from the pass cache", arguments["max_id"], len(rows))
+                yield from rows
+                return
+        columns = dict(row_id=array.array("q"), sha256=bytearray(), label=array.array("b"),
+                       file_type_code=array.array("i"), file_types=[], score=array.array("i"),
+                       report_bytes=array.array("q"), path=[])
+        codes: dict[str, int] = {}
+        with_path = bool(arguments.get("with_path") or arguments.get("path_substr"))
+        for row in _stream_corpus_uncached(db_path, **arguments):
+            columns["row_id"].append(row.row_id)
+            columns["sha256"] += bytes.fromhex(row.sha256)
+            columns["label"].append(row.label)
+            code = codes.get(row.file_type)
+            if code is None:
+                code = codes[row.file_type] = len(codes)
+                columns["file_types"].append(row.file_type)
+            columns["file_type_code"].append(code)
+            columns["score"].append(row.score)
+            columns["report_bytes"].append(row.report_bytes)
+            if with_path:
+                columns["path"].append(row.path)
+            yield row
+        # Reached only when the pass ran to the end: a consumer that stopped early,
+        # or a failure, leaves nothing behind for others to mistake for the whole.
+        _write_corpus_pass(saved, columns)
+        _prune_corpus_passes(directory)
+
+
 def stream_corpus(
+    db_path: Path | str,
+    *,
+    max_id: int = 0,
+    file_types: tuple[str, ...] | None = None,
+    min_score: int | None = None,
+    max_score: int | None = None,
+    scores: str = "bad",
+    path_substr: str | None = None,
+    with_path: bool = False,
+    limit: int = 0,
+    percent: str | None = None,
+    ordered: bool = True,
+) -> Iterator[CorpusRow]:
+    """Yield every usable labeled sample in id order, from one snapshot.
+
+    ``max_id`` pins the corpus (see snapshot_max_id); ``file_types`` takes
+    canonical route labels; ``path_substr`` matches the newest location;
+    ``percent`` keeps a digest-hash cohort (sample_predicate), within the
+    COLLIMATOR_SAMPLE_PERCENT one LABELED_WHERE already keeps.
+
+    ``score`` is the report's risk, and hopper keeps risk only inside the
+    compressed report, so a pass reads it only where it must: ``scores`` is
+    "all", "bad" (the malware training gate; the default) or "none", and a
+    score bound reads all. Rows whose report was not read report 0.
+
+    With COLLIMATOR_CORPUS_PASS_CACHE_DIR set, a pinned, unlimited pass is
+    computed once and shared by every process that asks for it.
+    """
+    arguments = dict(
+        max_id=max_id, file_types=file_types, min_score=min_score, max_score=max_score,
+        scores=scores, path_substr=path_substr, with_path=with_path, limit=limit,
+        percent=percent, ordered=ordered,
+    )
+    directory = os.getenv(CORPUS_PASS_CACHE_ENV, "").strip()
+    if directory and max_id > 0 and limit == 0:
+        yield from _cached_corpus_pass(Path(directory), db_path, arguments)
+        return
+    yield from _stream_corpus_uncached(db_path, **arguments)
+
+
+def _stream_corpus_uncached(
     db_path: Path | str,
     *,
     max_id: int = 0,
@@ -1016,6 +1176,8 @@ def _scanned(conn: Any, ids: list[int]) -> set[int]:
 
 def _reports(
     conn: Any, ids: list[int], evaluation_labels: dict[int, int] | None = None,
+    *, cache: dict[int, tuple[Any, ...]] | None = None,
+    plan: tuple[set[int], dict[int, list[tuple[int, int, int, str]]]] | None = None,
 ) -> dict[int, dict[str, Any]]:
     """Rebuild the multi-file report each sample trains on.
 
@@ -1033,9 +1195,13 @@ def _reports(
     scan featurizes a member it scores (see MEMBER_DEPTH).
 
     A sample without an atomscan report is absent from the result.
+
+    ``cache`` holds decoded files by id between calls in one snapshot, so a
+    member that several archives list is read and decoded once. ``plan`` is the
+    ``(scanned ids, member tree)`` already read from this snapshot for these ids.
     """
     roots: dict[int, tuple[Any, Any]] = {}  # id -> (xmin, report digest)
-    files: dict[int, _FileRow] = {}
+    files: dict[int, _FileRow] = cache if cache is not None else {}
     for chunk in _chunks(sorted(set(ids)), _PG_CHUNK if _pg_conn(conn) else _SQLITE_CHUNK):
         clause, params = _in(conn, "s.id", chunk)
         query = (
@@ -1052,8 +1218,12 @@ def _reports(
                 continue
             files[rid] = (bytes(sha256).hex(), file_type or "", int(size or 0), report)
             roots[rid] = (xmin, digest)
-    scanned = _scanned(conn, list(roots))
-    tree = _members(conn, [rid for rid in roots if rid in scanned])
+    if plan is None:
+        scanned = _scanned(conn, list(roots))
+        tree = _members(conn, [rid for rid in roots if rid in scanned])
+    else:
+        scanned = plan[0]
+        tree = {rid: plan[1][rid] for rid in roots if rid in scanned}
     tree.update({rid: [(rid, -1, 0, "")] for rid in roots if rid not in scanned})
     listed = {fid for entries in tree.values() for fid, _p, _d, _r in entries}
     files.update(_file_rows(conn, listed - files.keys()))
@@ -1118,6 +1288,90 @@ def fetch_cleave_results(
         return {}
     with _connect(dsn, repeatable_read=True) as conn:
         return _reports(conn, ids, evaluation_labels)
+
+
+# A fetched member report costs ~20 KB of live Python objects (measured
+# 18-24 KB per file on zip batches), so what a fetch holds tracks the number of
+# files it returns, not the number of rows: 1 per JavaScript row, ~440 per zip,
+# thousands for an installer. A worker that fetched 512 archive rows at once
+# peaked at several GB, and the allocator never gave it back.
+#
+# The limit trades memory for repeated decoding of members that several
+# archives list (256 zip rows, files decoded relative to one unbounded fetch):
+#   10k files: 1.56x decodes, 0.75 GB peak    20k: 1.42x, 1.0 GB    40k: 1.22x, 1.5 GB
+# against 1.00x and 2.4 GB unbounded (and 4+ GB for 512 rows).
+MAX_FILES_PER_FETCH = 20_000
+_MAX_FETCH_ROWS = 512
+
+
+def _fetch_file_limit() -> int:
+    limit = int(os.getenv("COLLIMATOR_FETCH_MAX_FILES", str(MAX_FILES_PER_FETCH)))
+    if limit < 1:
+        raise ValueError("COLLIMATOR_FETCH_MAX_FILES must be positive")
+    return limit
+
+
+def _fetch_groups(conn: Any, ids: list[int], limit: int) -> Iterator[tuple[list[int], tuple[set[int], dict]]]:
+    """Split sorted ids into runs whose reports list about `limit` files or fewer.
+
+    Sizes come from contents alone (no reports are read), so the split is exact
+    rather than guessed from the previous run. One archive larger than the limit
+    is a run of its own: a report is never cut. Each run comes with the scanned
+    ids and member tree read for it, so the fetch need not read them again.
+    """
+    for start in range(0, len(ids), _MAX_FETCH_ROWS):
+        window = ids[start:start + _MAX_FETCH_ROWS]
+        scanned = _scanned(conn, window)
+        tree = _members(conn, [r for r in window if r in scanned])
+        group, total = [], 0
+        for rid in window:
+            size = len(tree[rid]) if rid in tree else 1
+            if group and total + size > limit:
+                yield group, _plan(group, scanned, tree)
+                group, total = [], 0
+            group.append(rid)
+            total += size
+        if group:
+            yield group, _plan(group, scanned, tree)
+
+
+def _plan(group: list[int], scanned: set[int], tree: dict) -> tuple[set[int], dict]:
+    return {r for r in group if r in scanned}, {r: tree[r] for r in group if r in tree}
+
+
+def iter_cleave_results(
+    dsn: Path | str, ids: list[int], *, evaluation_labels: dict[int, int] | None = None,
+    stats: dict[str, int] | None = None, ordered: bool = False,
+) -> Iterator[tuple[int, dict[str, Any]]]:
+    """Yield ``(row_id, item)`` as `fetch_cleave_results` would return them.
+
+    Same snapshot and same items, but only about ``COLLIMATOR_FETCH_MAX_FILES``
+    member reports are rebuilt at a time, however many rows that takes. Consume
+    each item before asking for the next. Rows come in ascending id order, or in
+    the order of ``ids`` (first occurrence of each) when ``ordered``. Ids with no
+    report are skipped. ``stats``, if given, receives ``rows`` and ``files``
+    totals as it runs.
+    """
+    pending = list(dict.fromkeys(ids)) if ordered else sorted(set(ids))
+    if not pending:
+        return
+    limit = _fetch_file_limit()
+    stats = stats if stats is not None else {}
+    stats.update(rows=0, files=0)
+    cache: dict[int, tuple[Any, ...]] = {}
+    with _connect(dsn, repeatable_read=True) as conn:
+        for group, plan in _fetch_groups(conn, pending, limit):
+            result = _reports(conn, group, evaluation_labels, cache=cache, plan=plan)
+            stats["rows"] += len(result)
+            stats["files"] += sum(len(item["cleave_result"]["files"]) for item in result.values())
+            # Bounded: drop the oldest half, which a later archive is least likely
+            # to list again. A dropped entry is only decoded a second time.
+            for stale in list(itertools.islice(cache, max(0, len(cache) - limit // 2))):
+                del cache[stale]
+            for rid in group:
+                if rid in result:
+                    yield rid, result[rid]
+            del result
 
 
 def _with_reports(conn: Any, rows: Iterable[CorpusRow]) -> Iterator[Sample]:

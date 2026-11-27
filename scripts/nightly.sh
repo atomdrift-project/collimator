@@ -300,6 +300,10 @@ if [ -n "$snapshot" ]; then
   make repin PIN_TO="$snapshot" || exit 1
   export THRESHOLD_MAX_ID="$snapshot"
   export AZOTH_CHECKPOINT_DIR="$state_dir/$db_identity/$snapshot"
+  # Every stage that asks the same pinned corpus question (the three specialist
+  # suites repeat ~44 passes over ~64M rows each) reads the first answer. Passes are
+  # keyed by pin and filters, saved only when complete, and pruned after 3 days.
+  export COLLIMATOR_CORPUS_PASS_CACHE_DIR="${COLLIMATOR_CORPUS_PASS_CACHE_DIR:-out/cache/corpus-passes}"
   echo "snapshot for this run: max_id=$snapshot"
   # The pin bounds row selection, not the lifetime of live corpus contents.
   # Completed stages validate their configuration and artifact dependencies;

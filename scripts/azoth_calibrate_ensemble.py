@@ -397,13 +397,17 @@ def _capture_row_fingerprints(db_path, rows):
             selected = rows[start:start + 2000]
             positions = {int(rid): (start + i, int(label))
                          for i, (rid, label) in enumerate(selected)}
+            # A report is a verdict row of the scanner (the samples row no longer carries one); the
+            # verdict's digest is part of the version so a re-run report changes the fingerprint.
             versions = conn.execute(
-                'SELECT id, xmin::text FROM samples WHERE id = ANY(%s) '
-                'AND cleave_result IS NOT NULL', (list(positions),))
-            for rid, version in versions:
+                'SELECT s.id, s.xmin::text, v.digest FROM samples s '
+                'JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = %s '
+                'WHERE s.id = ANY(%s) AND v.detail IS NOT NULL', (data.ATOMSCAN, list(positions)))
+            for rid, version, digest in versions:
                 position, label = positions[int(rid)]
                 result[position] = np.void(cache_identity.evaluation_row_digest(
-                    [int(rid), version, {0: 'good', 1: 'bad'}[label]]))
+                    [int(rid), version, bytes(digest).hex() if digest is not None else None,
+                     {0: 'good', 1: 'bad'}[label]]))
     return result
 
 

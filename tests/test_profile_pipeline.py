@@ -335,7 +335,9 @@ def test_profiles_include_spawned_workers_and_merge_thread(tmp_path, monkeypatch
     merges = list((tmp_path / "cpu").glob("vocab-merge-*.prof"))
     assert merges
     stats = pstats.Stats(*(str(p) for p in merges))
-    assert any(name == "merge" and filename.endswith("vocabulary.py")
+    # A scratch destination merges shards eight at a time (merge_many) in parallel threads;
+    # a checkpointed one merges them singly (merge). Either way the work must be profiled.
+    assert any(name in ("merge", "merge_many") and filename.endswith("vocabulary.py")
                for filename, _, name in stats.stats)
 
 

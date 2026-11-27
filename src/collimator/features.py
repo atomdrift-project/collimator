@@ -5069,6 +5069,10 @@ def _vocabulary_counts(checkpoint_dir: Path | None = None):
                               materialize_workers=max(1, int(os.getenv(
                                   "COLLIMATOR_VOCAB_REDUCE_WORKERS", "2"))),
                               materialize_merge_size=int(os.getenv("COLLIMATOR_VOCAB_MERGE_GROUP", "1"))) as counts:
+            # Scratch is discarded on failure, so shards may be combined in parallel runs
+            # that are not durable. A checkpointed destination keeps one durable commit
+            # per shard, which is what lets an interrupted run resume.
+            counts.tiered_merge = os.getenv("COLLIMATOR_VOCAB_TIERED_MERGE", "1") != "0"
             yield counts, scratch
 
 
@@ -5077,7 +5081,25 @@ _VOCAB_MERGE_BACKLOG = 4
 
 @contextmanager
 def _background_vocab_merges(counts):
-    """Overlap one SQLite writer with counting; bound queued shard files."""
+    """Merge sealed shards while counting continues; yields ``submit(view)``.
+
+    Scratch destinations use ``TieredMerge``: shards are combined in parallel sorted runs and
+    the destination is built from the last few, instead of upserting every shard, one at a
+    time, into the growing destination (about 100k keys/s). A checkpointed destination keeps
+    the single durable writer. Either way every shard has been merged when the block exits.
+    """
+    if getattr(counts, "tiered_merge", False):
+        from .vocabulary import TieredMerge
+        merger = TieredMerge(
+            counts, fan_in=int(os.getenv("COLLIMATOR_VOCAB_MERGE_FANIN", "8")), threads=max(1, int(os.getenv("COLLIMATOR_VOCAB_MERGE_THREADS", "4"))),
+            sorter_threads=max(0, int(os.getenv("COLLIMATOR_VOCAB_SORTER_THREADS", "2"))))
+        try:
+            yield merger.add
+        except BaseException:
+            merger.abort()
+            raise
+        merger.finish()
+        return
     from .profiling import event
     pending = collections.deque()
     last_wait_log = 0.0
@@ -5447,7 +5469,9 @@ def _cgroup_anon_gb() -> float:
 
 
 def clamp_workers_to_available_ram(n_workers: int, *, log_budget: bool = True,
-                                   allow_zero: bool = False) -> int:
+                                   allow_zero: bool = False, running: int = 0,
+                                   per_worker_gb: float | None = None,
+                                   held_per_worker_gb: float = 0.0) -> int:
     """Best-effort cap on the DB-fetch worker count from currently-available RAM.
 
     Each concurrent fetch worker opens its own postgres backend and holds a
@@ -5461,19 +5485,26 @@ def clamp_workers_to_available_ram(n_workers: int, *, log_budget: bool = True,
     request unchanged (never raises). Tune via COLLIMATOR_MEM_RESERVE_GB /
     COLLIMATOR_MEM_PER_WORKER_GB, or disable with COLLIMATOR_MEM_AWARE_WORKERS=0.
 
-    Available RAM is read independently by every process that calls this, so N
-    trainings launched concurrently each see the WHOLE box free and each admit
-    a full worker count — an N-fold over-commit of the same RAM. An orchestrator
-    that fans out (scripts/azoth_oof_pipeline.sh) must therefore export
-    COLLIMATOR_MEM_SHARES=N, which divides the headroom into N equal budgets so
-    the concurrent caps sum to what a single run would have taken.
+    The headroom is memory still *free*: what the ``running`` workers already
+    hold is not in it. So the cap is ``running`` plus however many more workers
+    the headroom covers, not the headroom's worth of workers in total (which
+    counted every admitted worker twice and shrank the cap as work started).
+    A running worker may still grow to ``per_worker_gb`` from the
+    ``held_per_worker_gb`` it holds now; that growth is reserved out of the
+    headroom first. If the headroom cannot cover even that, the pool is over
+    committed and the cap falls below ``running`` by the workers' worth of the
+    shortfall, so replacements stop until it fits again.
+    ``per_worker_gb`` is the caller's measured figure (see
+    _ObservedWorkerMemory); without one the COLLIMATOR_MEM_PER_WORKER_GB
+    assumption is used.
     """
     resolved = resolve_worker_count(n_workers)
     if os.getenv("COLLIMATOR_MEM_AWARE_WORKERS", "1") == "0" or (resolved <= 1 and not allow_zero):
         return resolved
     try:
         reserve = float(os.getenv("COLLIMATOR_MEM_RESERVE_GB", "48"))
-        per_worker = float(os.getenv("COLLIMATOR_MEM_PER_WORKER_GB", "2"))
+        per_worker = (float(per_worker_gb) if per_worker_gb is not None
+                      else float(os.getenv("COLLIMATOR_MEM_PER_WORKER_GB", "2")))
         shares = max(1, int(os.getenv("COLLIMATOR_MEM_SHARES", "1")))
     except ValueError:
         return resolved
@@ -5481,7 +5512,11 @@ def clamp_workers_to_available_ram(n_workers: int, *, log_budget: bool = True,
     headroom = ram_headroom_gb(reserve)
     if headroom is None:
         return resolved  # non-Linux or unparseable /proc/meminfo: leave as requested
-    cap = max(0 if allow_zero else 1, int(headroom / shares // max(per_worker, 0.1)))
+    per_worker = max(per_worker, 0.1)
+    live = max(0, int(running))
+    free = headroom / shares - live * max(0.0, per_worker - max(0.0, held_per_worker_gb))
+    spare = math.floor(free / per_worker)  # negative when over committed
+    cap = max(0 if allow_zero else 1, live + spare)
     share_note = f", shares={shares}" if shares > 1 else ""
     if cap < resolved:
         if log_budget:
@@ -5739,39 +5774,91 @@ def _bounded_iter(pool: ProcessPoolExecutor, fn, it: Iterable,
 _WORKER_BUDGET_REFRESH_SECONDS = 30.0
 
 
+# Finished batches wait for an earlier one before they are handed back in order.
+# A few archive-heavy batches run 30-600x longer than their neighbours, so the
+# wait must be deep. It is bounded by what the waiting results hold (sparse
+# triplets, ~35 bytes per element as Python lists) rather than by a small count.
+_REORDER_WINDOW = 4096
+_REORDER_WEIGHT = 20_000_000
+
+
+def _result_weight(result) -> int:
+    """Rough number of elements a finished extraction result holds."""
+    if isinstance(result, tuple):
+        return sum(_result_weight(part) for part in result)
+    if isinstance(result, list):
+        return len(result)
+    nnz = getattr(result, "nnz", None)
+    if nnz is not None:
+        return int(nnz)
+    size = getattr(result, "size", None)
+    return int(size) if isinstance(size, int) else 1
+
+
 def _bounded_ordered_dynamic_iter(pool, fn, it, budget, *, describe=None):
     """Drain under pressure, expand after recovery, and preserve row ordering.
+
+    The budget bounds tasks *running*, which is what holds memory. Finished
+    tasks wait in a separate, much deeper window for the earlier ones to be
+    handed back. Counting them against the budget let one slow archive batch at
+    the head freeze every other worker behind it (measured: 49 workers using ~10
+    cores). Waiting is on any running task, so a freed worker refills at once.
 
     A zero budget drains to one task in flight, never to none: memory our own
     idle workers hold is only released by running work through them, so
     waiting with nothing in flight can wait forever.
     """
     pending = collections.deque()
+    weights: dict = {}
     source = iter(it)
     sentinel = object()
     buffered = sentinel
     exhausted = False
     refresh_at = 0.0
     limit = 0
+
+    def held() -> int:
+        total = 0
+        for future, _item, _started in pending:
+            if future.done():
+                if future not in weights:
+                    try:
+                        weights[future] = _result_weight(future.result())
+                    except BaseException:  # noqa: BLE001 — it re-raises when handed back
+                        weights[future] = 0
+                total += weights[future]
+        return total
+
     while pending or not exhausted:
         now = time.monotonic()
+        running = sum(1 for entry in pending if not entry[0].done())
         if now >= refresh_at:
-            limit = max(0, int(budget()))
+            limit = max(0, int(_admission(budget, running, pool)))
             refresh_at = now + _WORKER_BUDGET_REFRESH_SECONDS
         # Probe exhaustion even at zero budget; an empty iterator must finish.
         if buffered is sentinel and not exhausted:
             buffered = next(source, sentinel)
             exhausted = buffered is sentinel
-        while (len(pending) < limit or not pending) and not exhausted:
+        waiting_weight = held() if pending else 0
+        while (not exhausted and (running < limit or running == 0)
+               and len(pending) < _REORDER_WINDOW and waiting_weight < _REORDER_WEIGHT):
             pending.append((pool.submit(fn, buffered), buffered, time.monotonic()))
+            running += 1
             buffered = next(source, sentinel)
             exhausted = buffered is sentinel
+        handed_back = False
+        while pending and pending[0][0].done():
+            future = pending.popleft()[0]
+            weights.pop(future, None)
+            yield future.result()
+            handed_back = True
+        if handed_back:
+            continue  # a worker is free now: refill before waiting
         if pending:
-            done, _ = wait([pending[0][0]], timeout=max(0, refresh_at - time.monotonic()),
+            outstanding = [entry[0] for entry in pending if not entry[0].done()]
+            done, _ = wait(outstanding, timeout=max(0, refresh_at - time.monotonic()),
                            return_when=FIRST_COMPLETED)
-            if done:
-                yield pending.popleft()[0].result()
-            elif describe is not None:
+            if not done and describe is not None:
                 _log_extraction_wait(pending, limit, describe)
 
 
@@ -5795,15 +5882,78 @@ def _log_extraction_wait(pending, limit, describe):
                 sum(future.done() for future, _, _ in list(pending)[1:]), limit, memory)
 
 
+def _budget_arguments(budget) -> frozenset:
+    """Names a budget callable accepts, so old zero-argument budgets keep working."""
+    try:
+        code = getattr(budget, "__code__", None) or budget.__call__.__code__
+        return frozenset(code.co_varnames[:code.co_argcount])
+    except AttributeError:
+        return frozenset()
+
+
+def _admission(budget, running: int, pool) -> int:
+    """Ask a budget how many tasks may be in flight, telling it what is running."""
+    names = _budget_arguments(budget)
+    kwargs = {}
+    if "running" in names:
+        kwargs["running"] = running
+    if "pool" in names:
+        kwargs["pool"] = pool
+    return budget(**kwargs)
+
+
+def _worker_anon_gb(pid: int) -> float | None:
+    try:
+        with open(f"/proc/{pid}/status") as status:
+            for line in status:
+                if line.startswith("RssAnon:"):
+                    return int(line.split()[1]) / 2**20
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+class _ObservedWorkerMemory:
+    """What a pool's workers actually hold, in place of one flat assumption.
+
+    The estimate is the largest anonymous memory any worker has held, with a
+    margin, decaying slowly so one outlier does not pin the budget for hours.
+    It never falls below ``floor_gb``. With nothing observable it is the
+    configured COLLIMATOR_MEM_PER_WORKER_GB. Bounded fetches cap a worker near
+    2 GiB, so the maximum is a safe thing to plan on.
+    """
+
+    def __init__(self, *, margin: float = 1.25, decay: float = 0.98) -> None:
+        self.default_gb = float(os.getenv("COLLIMATOR_MEM_PER_WORKER_GB", "2"))
+        self.floor_gb = float(os.getenv("COLLIMATOR_MEM_WORKER_FLOOR_GB", "1"))
+        self.margin, self.decay, self.peak = margin, decay, 0.0
+
+    def estimate(self, pool) -> tuple[float, float]:
+        """``(planning figure, mean now)`` per worker, both in GiB."""
+        pids = list(getattr(pool, "_processes", None) or ())
+        held = [gb for gb in map(_worker_anon_gb, pids) if gb is not None]
+        if not held:
+            return self.default_gb, 0.0
+        self.peak = max(max(held), self.peak * self.decay)
+        return max(self.floor_gb, self.margin * self.peak), sum(held) / len(held)
+
+
 def _extraction_budget(n_workers):
     previous = None
-    def budget():
+    memory = _ObservedWorkerMemory()
+
+    def budget(running=0, pool=None):
         nonlocal previous
+        per_worker, held = memory.estimate(pool) if pool is not None else (None, 0.0)
         current = clamp_workers_to_available_ram(n_workers, log_budget=previous is None,
-                                                 allow_zero=True)
+                                                 allow_zero=True, running=running,
+                                                 per_worker_gb=per_worker,
+                                                 held_per_worker_gb=held)
         if current != previous:
-            log.info('extraction worker budget: %s -> %d/%d; preserving row order',
-                     previous if previous is not None else 'initial', current, n_workers)
+            log.info('extraction worker budget: %s -> %d/%d; preserving row order '
+                     '(%d running, %.2f GiB per worker)',
+                     previous if previous is not None else 'initial', current, n_workers,
+                     running, per_worker if per_worker is not None else memory.default_gb)
             previous = current
         return current
     return budget
@@ -5827,7 +5977,7 @@ def _bounded_unordered_iter(
     limit = max_inflight if isinstance(max_inflight, int) else 1
     while pending or not exhausted:
         if callable(max_inflight) and time.monotonic() >= refresh_at:
-            limit = max(0, max_inflight())
+            limit = max(0, _admission(max_inflight, len(pending), pool))
             refresh_at = time.monotonic() + _WORKER_BUDGET_REFRESH_SECONDS
         while not exhausted and (len(pending) < limit or not pending):
             try:
@@ -5846,15 +5996,21 @@ def _bounded_unordered_iter(
 
 def _memory_budgeted_unordered_iter(pool, fn, it, *, n_workers: int) -> Iterator:
     previous = None
+    memory = _ObservedWorkerMemory()
 
-    def budget():
+    def budget(running=0, pool=None):
         nonlocal previous
+        per_worker, held = memory.estimate(pool) if pool is not None else (None, 0.0)
         admitted = clamp_workers_to_available_ram(n_workers, log_budget=previous is None,
-                                                  allow_zero=True)
+                                                  allow_zero=True, running=running,
+                                                  per_worker_gb=per_worker,
+                                                  held_per_worker_gb=held)
         if admitted != previous:
-            log.info("vocab worker budget: %s -> %d/%d workers; rechecking every %.0fs",
+            log.info("vocab worker budget: %s -> %d/%d workers; rechecking every %.0fs "
+                     "(%d running, %.2f GiB per worker)",
                      previous if previous is not None else "initial", admitted, n_workers,
-                     _WORKER_BUDGET_REFRESH_SECONDS)
+                     _WORKER_BUDGET_REFRESH_SECONDS, running,
+                     per_worker if per_worker is not None else memory.default_gb)
             previous = admitted
         return admitted
 
@@ -5955,6 +6111,34 @@ def _extract_partitioned_batch_worker(
     )
 
 
+def _stream_rows(dsn, rows, key, found, **kwargs):
+    """Yield ``(row, item)`` for each row that has a report, in the caller's order.
+
+    Reports are rebuilt about ``COLLIMATOR_FETCH_MAX_FILES`` member files at a
+    time (see data.iter_cleave_results) instead of a whole batch at once, so a
+    worker's peak follows that limit, not the archives in its batch. ``found``
+    collects the ids that had a report. A batch that repeats an id takes the old
+    whole-batch path, which serves each repeat from one lookup.
+    """
+    from . import data  # noqa: PLC0415 — deferred to avoid circular import in workers
+
+    ids = [key(row) for row in rows]
+    if len(set(ids)) != len(ids):
+        fetched = data.fetch_cleave_results(dsn, ids, **kwargs)
+        for row, rid in zip(rows, ids):
+            if rid in fetched:
+                found.add(rid)
+                yield row, fetched[rid]
+        return
+    stream = data.iter_cleave_results(dsn, ids, ordered=True, **kwargs)
+    head = next(stream, None)
+    for row, rid in zip(rows, ids):
+        if head is not None and head[0] == rid:
+            found.add(rid)
+            item, head = head[1], next(stream, None)
+            yield row, item
+
+
 def _extract_partitioned_db_batch_worker(
     args: tuple[int, int, Path | str, list[tuple[int, int, bool]], FeatureSpec]
     | tuple[int, int, Path | str, list[tuple[int, int, bool]], FeatureSpec, bool],
@@ -5971,34 +6155,38 @@ def _extract_partitioned_db_batch_worker(
 
     train_offset, test_offset, dsn, batch_ids, spec, *capture = args
     ids = [rid for rid, _l, _t in batch_ids]
+    found: set[int] = set()
     if capture and capture[0]:
-        reports_map = data.fetch_cleave_results(
-            dsn, ids, evaluation_labels={rid: label for rid, label, test in batch_ids if test},
-        )
-        _check_missing_cleave_rows(ids, reports_map)
-        kept = []
-        for rid, label, test in batch_ids:
-            if rid not in reports_map:
-                continue
-            report = _coerce_report(reports_map[rid]["cleave_result"])
-            if report is not None:
-                reports_map[rid]["cleave_result"] = report
+        kept: list[tuple[int, int, bool]] = []
+        digests: list[bytes] = []
+
+        def rows():
+            labels = {rid: label for rid, label, test in batch_ids if test}
+            for (rid, label, test), item in _stream_rows(
+                dsn, batch_ids, lambda row: row[0], found, evaluation_labels=labels,
+            ):
+                report = _coerce_report(item["cleave_result"])
+                if report is None:
+                    continue
+                item["cleave_result"] = report
                 kept.append((rid, label, test))
-        batch = [(reports_map[rid], label, test) for rid, label, test in kept]
-        matrices = _extract_partitioned_batch_worker((train_offset, test_offset, batch, spec))
+                if test:
+                    digests.append(item["evaluation_digest"])
+                yield item, label, test
+
+        matrices = _extract_partitioned_batch_worker((train_offset, test_offset, rows(), spec))
+        _check_missing_cleave_rows(ids, found)
         return matrices, (
             [rid for rid, _, test in kept if not test],
             [rid for rid, _, test in kept if test],
-            b"".join(reports_map[rid]["evaluation_digest"] for rid, _, test in kept if test),
+            b"".join(digests),
         )
-    reports_map = data.fetch_cleave_results(dsn, ids)
 
-    batch = [
-        (reports_map[rid], label, is_test)
-        for rid, label, is_test in batch_ids
-        if rid in reports_map
-    ]
-    return _extract_partitioned_batch_worker((train_offset, test_offset, batch, spec))
+    def rows():
+        for (_rid, label, is_test), item in _stream_rows(dsn, batch_ids, lambda row: row[0], found):
+            yield item, label, is_test
+
+    return _extract_partitioned_batch_worker((train_offset, test_offset, rows(), spec))
 
 
 # A row selected into the corpus can vanish before this batch's fetch when
@@ -6035,14 +6223,17 @@ def _extract_labeled_db_batch_worker(
     *, context: _ExtractContext | None = None,
 ) -> tuple[list[int], list[int], list[float], list[int]]:
     """Fetch and extract one labeled batch from the DB."""
-    from . import data  # noqa: PLC0415 — deferred to avoid circular import in workers
-
     offset, dsn, batch_ids, spec = args
     ids = [rid for rid, _label in batch_ids]
-    reports_map = data.fetch_cleave_results(dsn, ids)
-    _check_missing_cleave_rows(ids, reports_map)
-    batch = [(reports_map[rid], label) for rid, label in batch_ids if rid in reports_map]
-    return _extract_batch_worker((offset, batch, spec), context=context)
+    found: set[int] = set()
+
+    def rows():
+        for (_rid, label), item in _stream_rows(dsn, batch_ids, lambda row: row[0], found):
+            yield item, label
+
+    result = _extract_batch_worker((offset, rows(), spec), context=context)
+    _check_missing_cleave_rows(ids, found)
+    return result
 
 
 def _extract_labeled_db_csr_worker(args):
@@ -6360,8 +6551,7 @@ def _count_labeled_vocab_batch(dsn, ids_labels, counts):
     from .profiling import event
 
     ids = [rid for rid, _l in ids_labels]
-    reports_map = data.fetch_cleave_results(dsn, ids)
-    event("vocabulary.discovery", "rows", requested=len(ids), returned=len(reports_map))
+    fetched: dict[str, int] = {}
 
     presence_counts: dict[str, int] = {}
     filetypes: set[str] = set()
@@ -6390,10 +6580,9 @@ def _count_labeled_vocab_batch(dsn, ids_labels, counts):
             # Count identical sets once, weighted by their distinct samples.
             group(next(iter(files)), order, family)
         else:
-            for paths in files:
-                _count_ngrams(paths, order, counts, family, document)
+            counts.increment_document_combinations(family, files, order, document)
 
-    for rid, item in reports_map.items():
+    for rid, item in data.iter_cleave_results(dsn, ids, stats=fetched):
         raw_report = item["cleave_result"]
         elements_str = item.get("elements", "")
         formula = item.get("formula", "")
@@ -6486,6 +6675,9 @@ def _count_labeled_vocab_batch(dsn, ids_labels, counts):
                 branch_min_crit=branch_floors,
             )
             group(tokens, 3, "tiered_trigram")
+
+    event("vocabulary.discovery", "rows", requested=len(ids), returned=fetched.get("rows", 0),
+          files=fetched.get("files", 0))
 
     def view(family):
         return counts.view(family, flush=not counts.path)
@@ -6760,19 +6952,16 @@ def _count_vocab_rows(db_path, row_ids_labels, n_workers, counts, scratch):
                         merge(pending_shards.pop(res[3].path))
                         merged_shards.add(res[3].path)
                     batches_merged += 1
-        # A worker's last file may contain fewer than the shard limit. Wait for
-        # pool shutdown before reading these files so no worker can still write
-        # them. Full shards above are closed before their result is returned.
-        from .profiling import profile
-        merge_started = last_merge_progress = time.monotonic()
-        for i, view in enumerate(pending_shards.values(), 1):
-            with profile("vocab-merge"):
-                counts.merge(view)
-            now = time.monotonic()
-            if i == 1 or i == len(pending_shards) or now - last_merge_progress >= 30:
-                log.info("vocab final merge: %d/%d shards, %.1fs elapsed",
-                         i, len(pending_shards), now - merge_started)
-                last_merge_progress = now
+            # A worker's last file may contain fewer than the shard limit. Wait for
+            # pool shutdown before reading these files so no worker can still write
+            # them. Full shards above are closed before their result is returned.
+            # They are merged by the same machinery: one writer upserting each of
+            # up to a hundred of them was a long, serial tail.
+            for view in list(pending_shards.values()):
+                merge(view)
+            log.info("vocab counting complete: %d rows, %d batches, %.1fs elapsed; merging remaining shards",
+                     len(row_ids_labels), batches_merged, time.monotonic() - vocab_started)
+        pending_shards.clear()
     else:
         for res in _memory_budgeted_serial_iter(_vocab_labeled_db_batch_worker, batch_args):
             _merge_batch(*res)

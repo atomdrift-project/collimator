@@ -440,3 +440,39 @@ Rejected before run:
 
 </details>
 
+## Cycle `20261125T031443-filetypes-perl` — 2026-11-25T03:14:43Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `a6f299ce339363a6` | inherit_from_filetypes_dex_b1075bbc | ok | 0.9493 | 0.9997 | 0.8983 | 625 | [log](out/autocollie/runs/2026-11-25T03-20-16_20261125T031443-filetypes-perl_inherit_from_filetypes_dex_b1075bbc.log) |
+| `b318846b2befc5a3` | depth_5_desc_kw | ok | 0.8753 | 0.9872 | 0.8627 | 341 | [log](out/autocollie/runs/2026-11-25T03-30-49_20261125T031443-filetypes-perl_depth_5_desc_kw.log) |
+| `1150d6665e6a75d0` | depth_2_desc_kw | ok | 0.8808 | 0.9907 | 0.8571 | 192 | [log](out/autocollie/runs/2026-11-25T03-36-35_20261125T031443-filetypes-perl_depth_2_desc_kw.log) |
+| `cb0a7766588fdda5` | text_metrics_full | ok | 0.8688 | 0.9876 | 0.8738 | 198 | [log](out/autocollie/runs/2026-11-25T03-39-52_20261125T031443-filetypes-perl_text_metrics_full.log) |
+| `6b75ff43048ce3b1` | severity_fractions | ok | 0.8716 | 0.9874 | 0.8738 | 216 | [log](out/autocollie/runs/2026-11-25T03-43-15_20261125T031443-filetypes-perl_severity_fractions.log) |
+| `6f880feb9ee20837` | kv_vocab_enable | ok | 0.8817 | 0.9947 | 0.8491 | 218 | [log](out/autocollie/runs/2026-11-25T03-46-55_20261125T031443-filetypes-perl_kv_vocab_enable.log) |
+| `8c25cc14f16ffbf6` | seed_search_5 | ok | 0.8838 | 0.9841 | 0.8738 | 214 | [log](out/autocollie/runs/2026-11-25T03-50-38_20261125T031443-filetypes-perl_seed_search_5.log) |
+| `1a6b1efd05d42d66` | max_delta_step_10 | ok | 0.8864 | 0.9882 | 0.8738 | 197 | [log](out/autocollie/runs/2026-11-25T03-54-16_20261125T031443-filetypes-perl_max_delta_step_10.log) |
+| `47e7ea121d59b167` | min_child_samples_50 | ok | 0.8806 | 0.9912 | 0.8846 | 204 | [log](out/autocollie/runs/2026-11-25T03-57-38_20261125T031443-filetypes-perl_min_child_samples_50.log) |
+| `51b5d6e0747e7b01` | num_leaves_128 | ok | 0.8838 | 0.9841 | 0.8738 | 203 | [log](out/autocollie/runs/2026-11-25T04-01-07_20261125T031443-filetypes-perl_num_leaves_128.log) |
+| `913c30127524b6bf` | learning_rate_003 | ok | 0.8808 | 0.9840 | 0.8515 | 204 | [log](out/autocollie/runs/2026-11-25T04-04-39_20261125T031443-filetypes-perl_learning_rate_003.log) |
+| `ceb37fe98c37c855` | reg_lambda_3 | ok | 0.8858 | 0.9807 | 0.8846 | 208 | [log](out/autocollie/runs/2026-11-25T04-08-10_20261125T031443-filetypes-perl_reg_lambda_3.log) |
+| `edec5c51d4c20c6e` | min_malware_score_0 | ok | 0.9362 | 0.9996 | 0.8785 | 227 | [log](out/autocollie/runs/2026-11-25T04-11-46_20261125T031443-filetypes-perl_min_malware_score_0.log) |
+
+<details><summary>Spec details</summary>
+
+- **`inherit_from_filetypes_dex_b1075bbc`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Sister-route inheritance from filetypes/dex (key=b1075bbce357ea5d, recall_at_50_per_100M=1.0000). Tries a known-working config from a related route before letting the LLM propose novel knob combinations.
+- **`depth_5_desc_kw`** `EXP_DESCRIPTION_KEYWORDS=1 EXP_DISABLE_FEATURE_GROUPS=clusters EXP_MAX_TEST_SAMPLES=20000 EXP_TRAIN_SAMPLES=30000 EXP_TRAIT_PATH_DEPTH=5` — Tests if deeper trait prefixes (depth 5) improve L25 recall beyond the 0.7069 achieved at depth 4 by capturing more specific Perl malware patterns.
+- **`depth_2_desc_kw`** `EXP_DESCRIPTION_KEYWORDS=1 EXP_DISABLE_FEATURE_GROUPS=clusters EXP_MAX_TEST_SAMPLES=20000 EXP_TRAIN_SAMPLES=30000 EXP_TRAIT_PATH_DEPTH=2` — Tests if shallower trait prefixes (depth 2) improve L25 recall by reducing overfitting to rare deep paths, targeting the 0.7069 baseline.
+- **`text_metrics_full`** `EXP_DESCRIPTION_KEYWORDS=1 EXP_DISABLE_FEATURE_GROUPS=clusters EXP_MAX_TEST_SAMPLES=20000 EXP_TEXT_METRICS_FULL=1 EXP_TRAIN_SAMPLES=30000` — Enables text_metrics_full to capture structural Perl script anomalies, aiming to improve L25 recall by adding discriminative signal beyond keywords.
+- **`severity_fractions`** `EXP_DESCRIPTION_KEYWORDS=1 EXP_DISABLE_FEATURE_GROUPS=clusters EXP_MAX_TEST_SAMPLES=20000 EXP_SEVERITY_FRACTION_FEATURES=1 EXP_TRAIN_SAMPLES=30000` — Enables severity_fractions to normalize finding density, aiming to improve L25 recall by better distinguishing high-severity Perl malware from benign scripts.
+- **`kv_vocab_enable`** `EXP_DESCRIPTION_KEYWORDS=1 EXP_DISABLE_FEATURE_GROUPS=clusters EXP_KV_VOCAB=1 EXP_MAX_TEST_SAMPLES=20000 EXP_TRAIN_SAMPLES=30000` — Enables kv_vocab to capture key-value metadata patterns, aiming to improve L25 recall by adding a distinct feature surface for Perl configurations.
+- **`seed_search_5`** `EXP_MAX_TEST_SAMPLES=20000 EXP_SEED_SEARCH_K=5 EXP_TRAIN_SAMPLES=30000` — Expands seed search to K=5 to find a more robust model configuration, aiming to improve L25 recall stability and potentially exceed the 0.7069 baseline.
+- **`max_delta_step_10`** `EXP_MAX_DELTA_STEP=10 EXP_MAX_TEST_SAMPLES=20000 EXP_TRAIN_SAMPLES=30000` — Increases max_delta_step to 10 to allow larger leaf updates, aiming to improve L25 recall by preventing constant models and improving fit on small malware cohorts.
+- **`min_child_samples_50`** `EXP_MAX_TEST_SAMPLES=20000 EXP_MIN_CHILD_SAMPLES=50 EXP_TRAIN_SAMPLES=30000` — Reduces min_child_samples to 50 to allow finer-grained splits, aiming to improve L25 recall by better capturing rare Perl malware patterns.
+- **`num_leaves_128`** `EXP_MAX_TEST_SAMPLES=20000 EXP_NUM_LEAVES=128 EXP_TRAIN_SAMPLES=30000` — Increases num_leaves to 128 to allow more complex tree structures, aiming to improve L25 recall by capturing non-linear interactions in Perl features.
+- **`learning_rate_003`** `EXP_LEARNING_RATE=0.03 EXP_MAX_TEST_SAMPLES=20000 EXP_TRAIN_SAMPLES=30000` — Reduces learning rate to 0.03 for more gradual convergence, aiming to improve L25 recall by reducing overfitting on the small malware set.
+- **`reg_lambda_3`** `EXP_MAX_TEST_SAMPLES=20000 EXP_REG_LAMBDA=3 EXP_TRAIN_SAMPLES=30000` — Increases reg_lambda to 3 for stronger L2 regularization, aiming to improve L25 recall by reducing variance and improving generalization.
+- **`min_malware_score_0`** `EXP_MAX_TEST_SAMPLES=20000 EXP_MIN_MALWARE_SCORE=0 EXP_TRAIN_SAMPLES=30000` — Sets min_malware_score to 0 to include all malware in training, aiming to improve L25 recall by leveraging low-severity samples that may contain useful patterns.
+
+</details>
+

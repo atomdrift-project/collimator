@@ -29,14 +29,16 @@ from collimator.thresholds import _inspect
 def test_calibration_fingerprints_preserve_selected_labels_order_and_missing_rows(monkeypatch):
     class Connection:
         def execute(self, sql, params):
-            assert sql.startswith('SELECT id, xmin::text FROM samples')
-            assert params == ([3, 1, 2],)
-            return [(1, '111'), (3, '333')]
+            assert sql.startswith('SELECT s.id, s.xmin::text, v.digest FROM samples s')
+            assert 'JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = %s' in sql
+            assert 'v.detail IS NOT NULL' in sql and 'cleave_result' not in sql
+            assert params == (calibrate.data.ATOMSCAN, [3, 1, 2])
+            return [(1, '111', b'\xaa'), (3, '333', None)]
     monkeypatch.setattr(calibrate.data, '_is_pg', lambda db: True)
     monkeypatch.setattr(calibrate.data, '_connect', lambda *a, **kw: nullcontext(Connection()))
     result = calibrate._capture_row_fingerprints('pg', [(3, 1), (1, 0), (2, 1)])
-    assert result[0].tobytes() == cache_identity.evaluation_row_digest([3, '333', 'bad'])
-    assert result[1].tobytes() == cache_identity.evaluation_row_digest([1, '111', 'good'])
+    assert result[0].tobytes() == cache_identity.evaluation_row_digest([3, '333', None, 'bad'])
+    assert result[1].tobytes() == cache_identity.evaluation_row_digest([1, '111', 'aa', 'good'])
     assert result[2].tobytes() == bytes(32)
 
 

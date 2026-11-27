@@ -1378,3 +1378,39 @@ _No specs ran._
 
 </details>
 
+## Cycle `20261126T115058-filetypes-png` — 2026-11-26T11:50:58Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `6383c7dd877ff953` | inherit_from_filetypes_chm_8d95e629 | ok | 0.9691 | 0.9955 | 0.9111 | 416 | [log](out/autocollie/runs/2026-11-26T11-58-16_20261126T115058-filetypes-png_inherit_from_filetypes_chm_8d95e629.log) |
+| `3846a6366fb7b6c6` | png_depth4_hnf02_hnw8 | ok | 0.9943 | 0.9994 | 0.9627 | 782 | [log](out/autocollie/runs/2026-11-26T12-10-39_20261126T115058-filetypes-png_png_depth4_hnf02_hnw8.log) |
+| `2d756f19693959b7` | png_depth4_reglambda2 | ok | 0.9945 | 0.9994 | 0.9631 | 403 | [log](out/autocollie/runs/2026-11-26T12-21-00_20261126T115058-filetypes-png_png_depth4_reglambda2.log) |
+| `cc0b65eccbe7bcbc` | png_depth4_maxdelta2 | ok | 0.9939 | 0.9993 | 0.9604 | 414 | [log](out/autocollie/runs/2026-11-26T12-27-59_20261126T115058-filetypes-png_png_depth4_maxdelta2.log) |
+| `7e62280e737ea928` | png_depth5_hnf02_hnw8 | ok | 0.9942 | 0.9994 | 0.9556 | 414 | [log](out/autocollie/runs/2026-11-26T12-35-04_20261126T115058-filetypes-png_png_depth5_hnf02_hnw8.log) |
+| `c3b5a6072c27d5c6` | png_depth4_mcs50 | ok | 0.9943 | 0.9994 | 0.9658 | 402 | [log](out/autocollie/runs/2026-11-26T12-41-53_20261126T115058-filetypes-png_png_depth4_mcs50.log) |
+| `7cd2cf90a1711e76` | png_depth4_numleaves128 | ok | 0.9940 | 0.9994 | 0.9600 | 411 | [log](out/autocollie/runs/2026-11-26T12-48-47_20261126T115058-filetypes-png_png_depth4_numleaves128.log) |
+| `c4d5ac54e9fb6cee` | png_depth4_minmal2 | ok | 0.5568 | 0.9400 | 0.5659 | 653 | [log](out/autocollie/runs/2026-11-26T12-55-41_20261126T115058-filetypes-png_png_depth4_minmal2.log) |
+| `9e78d3bfd46ef843` | png_depth4_minmal4 | ok | 0.3612 | 0.8085 | 0.3870 | 641 | [log](out/autocollie/runs/2026-11-26T13-06-58_20261126T115058-filetypes-png_png_depth4_minmal4.log) |
+| `a13bb747cbb8852c` | png_depth4_seeds789 | ok | 0.9925 | 0.9992 | 0.8889 | 619 | [log](out/autocollie/runs/2026-11-26T13-17-34_20261126T115058-filetypes-png_png_depth4_seeds789.log) |
+| `b9a65ce7c3a67ed7` | png_depth4_subsample06 | ok | 0.9936 | 0.9993 | 0.9564 | 579 | [log](out/autocollie/runs/2026-11-26T13-30-55_20261126T115058-filetypes-png_png_depth4_subsample06.log) |
+| `59d120aaac3264a0` | png_depth4_col06 | ok | 0.9940 | 0.9994 | 0.9629 | 546 | [log](out/autocollie/runs/2026-11-26T13-40-29_20261126T115058-filetypes-png_png_depth4_col06.log) |
+| `b9cfdad776d07413` | png_depth4_lr002 | ok | 0.9931 | 0.9993 | 0.9555 | 305 | [log](out/autocollie/runs/2026-11-26T13-45-10_20261126T115058-filetypes-png_png_depth4_lr002.log) |
+
+<details><summary>Spec details</summary>
+
+- **`inherit_from_filetypes_chm_8d95e629`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Sister-route inheritance from filetypes/chm (key=8d95e6298a235cea, recall_at_50_per_100M=1.0000). Tries a known-working config from a related route before letting the LLM propose novel knob combinations.
+- **`png_depth4_hnf02_hnw8`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Combines the best measured depth (4) with the best measured hard-negative configuration (0.2/8) to test if their individual L25 recall gains of 0.4614 and 0.4540 are additive on the current cohort.
+- **`png_depth4_reglambda2`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Tests if the regularization gain from reg_lambda=2 (0.4476) compounds with the depth=4 gain (0.4614) to exceed the current best L25 recall of 0.4614.
+- **`png_depth4_maxdelta2`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Investigates if max_delta_step=2 (0.4466) improves leaf output stability when combined with the deeper trait_path_depth=4 (0.4614) to boost L25 recall.
+- **`png_depth5_hnf02_hnw8`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Explores if increasing trait_path_depth to 5 provides more specific finding prefixes than depth 4, potentially improving L25 recall beyond the 0.4614 baseline when paired with optimal hard negatives.
+- **`png_depth4_mcs50`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Tests if reducing min_child_samples to 50 (0.3598 alone) allows the model to fit rarer malware patterns better when combined with the deeper trait_path_depth=4 (0.4614).
+- **`png_depth4_numleaves128`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Checks if increasing num_leaves to 128 (0.3915 alone) provides sufficient capacity to capture the additional specificity from trait_path_depth=4 (0.4614) for higher L25 recall.
+- **`png_depth4_minmal2`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Tests if filtering out low-severity malware (min_malware_score=2) reduces noise and improves L25 recall when combined with the deeper trait_path_depth=4 (0.4614).
+- **`png_depth4_minmal4`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Evaluates if a stricter malware severity filter (min_malware_score=4) combined with trait_path_depth=4 (0.4614) yields a cleaner signal for L25 recall improvement.
+- **`png_depth4_seeds789`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Replicates the best historical seed set (7,8,9) with trait_path_depth=4 to confirm if the 0.4614 L25 recall is stable across seeds or if seed variance masks a higher potential.
+- **`png_depth4_subsample06`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Tests if row subsampling (0.6) acts as a regularizer that complements the deeper trait_path_depth=4 (0.4614) to improve L25 recall without overfitting.
+- **`png_depth4_col06`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Investigates if column subsampling (0.6) reduces feature correlation and improves L25 recall when combined with the deeper trait_path_depth=4 (0.4614).
+- **`png_depth4_lr002`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Tests if a lower learning rate (0.02) allows more nuanced splits that benefit from the deeper trait_path_depth=4 (0.4614) to increase L25 recall.
+
+</details>
+

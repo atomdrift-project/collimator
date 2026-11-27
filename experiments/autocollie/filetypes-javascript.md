@@ -1997,3 +1997,39 @@ _No specs ran._
 
 </details>
 
+## Cycle `20261126T082030-filetypes-javascript` — 2026-11-26T08:20:30Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `dc5f6d69f91a5331` | inherit_from_filetypes_chm_8d95e629 | ok | 0.9988 | 0.9989 | 0.9804 | 1232 | [log](out/autocollie/runs/2026-11-26T08-38-18_20261126T082030-filetypes-javascript_inherit_from_filetypes_chm_8d95e629.log) |
+| `3c3b1364fbdce61e` | js_depth4_desc_kw_mcs_50 | ok | 0.9996 | 0.9996 | 0.9835 | 3691 | [log](out/autocollie/runs/2026-11-26T09-10-23_20261126T082030-filetypes-javascript_js_depth4_desc_kw_mcs_50.log) |
+| `44324169bf7bbdcd` | js_depth4_desc_kw_mcs_25 | ok | 0.9996 | 0.9996 | 0.9905 | 395 | [log](out/autocollie/runs/2026-11-26T10-15-57_20261126T082030-filetypes-javascript_js_depth4_desc_kw_mcs_25.log) |
+| `1ee8fa7b705d7689` | js_depth4_desc_kw_reg_lambda_2 | ok | 0.9996 | 0.9996 | 0.9857 | 396 | [log](out/autocollie/runs/2026-11-26T10-25-27_20261126T082030-filetypes-javascript_js_depth4_desc_kw_reg_lambda_2.log) |
+| `ab3780a3ce04333b` | js_depth4_desc_kw_reg_lambda_0 | ok | 0.9996 | 0.9996 | 0.9853 | 396 | [log](out/autocollie/runs/2026-11-26T10-34-49_20261126T082030-filetypes-javascript_js_depth4_desc_kw_reg_lambda_0.log) |
+| `880bbbc8fc780c19` | js_depth4_desc_kw_lr_01 | ok | 0.9994 | 0.9994 | 0.9857 | 382 | [log](out/autocollie/runs/2026-11-26T10-44-12_20261126T082030-filetypes-javascript_js_depth4_desc_kw_lr_01.log) |
+| `98adf40526bd7fbc` | js_depth4_desc_kw_lr_02 | ok | 0.9996 | 0.9996 | 0.9903 | 392 | [log](out/autocollie/runs/2026-11-26T10-53-27_20261126T082030-filetypes-javascript_js_depth4_desc_kw_lr_02.log) |
+| `e8c00e7500a5ad2c` | js_depth4_desc_kw_num_leaves_64 | ok | 0.9996 | 0.9996 | 0.9867 | 399 | [log](out/autocollie/runs/2026-11-26T11-02-51_20261126T082030-filetypes-javascript_js_depth4_desc_kw_num_leaves_64.log) |
+| `1a37d5cfd0a8492c` | js_depth4_desc_kw_num_leaves_128 | ok | 0.9996 | 0.9996 | 0.9867 | 389 | [log](out/autocollie/runs/2026-11-26T11-12-13_20261126T082030-filetypes-javascript_js_depth4_desc_kw_num_leaves_128.log) |
+| `59578b818abbfff7` | js_depth4_desc_kw_hard_neg_05 | ok | 0.9996 | 0.9996 | 0.9853 | 373 | [log](out/autocollie/runs/2026-11-26T11-21-06_20261126T082030-filetypes-javascript_js_depth4_desc_kw_hard_neg_05.log) |
+| `3d237427b2bc0703` | js_depth4_desc_kw_hard_neg_weight_10 | ok | 0.9997 | 0.9996 | 0.9854 | 420 | [log](out/autocollie/runs/2026-11-26T11-31-08_20261126T082030-filetypes-javascript_js_depth4_desc_kw_hard_neg_weight_10.log) |
+| `61b6f6b2d0336b1e` | js_depth4_desc_kw_scale_pos_2 | ok | 0.9996 | 0.9996 | 0.9854 | 228 | [log](out/autocollie/runs/2026-11-26T11-37-58_20261126T082030-filetypes-javascript_js_depth4_desc_kw_scale_pos_2.log) |
+| `2bd74ef5c36f36e5` | js_depth4_desc_kw_max_delta_step_1 | ok | 0.9997 | 0.9997 | 0.9839 | 427 | [log](out/autocollie/runs/2026-11-26T11-46-13_20261126T082030-filetypes-javascript_js_depth4_desc_kw_max_delta_step_1.log) |
+
+<details><summary>Spec details</summary>
+
+- **`inherit_from_filetypes_chm_8d95e629`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Sister-route inheritance from filetypes/chm (key=8d95e6298a235cea, recall_at_50_per_100M=1.0000). Tries a known-working config from a related route before letting the LLM propose novel knob combinations.
+- **`js_depth4_desc_kw_mcs_50`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if reducing min_child_samples to 50 improves L25 recall over the 0.7157 baseline by allowing finer-grained splits on the minority class.
+- **`js_depth4_desc_kw_mcs_25`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Explores if further reducing min_child_samples to 25 captures more rare malware patterns to boost L25 recall beyond the 0.7157 baseline.
+- **`js_depth4_desc_kw_reg_lambda_2`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if lowering reg_lambda to 2 reduces over-regularization and improves L25 recall compared to the 0.6321 result at lambda 5.
+- **`js_depth4_desc_kw_reg_lambda_0`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if removing L2 regularization entirely improves L25 recall by allowing the model to fit the training data more closely.
+- **`js_depth4_desc_kw_lr_01`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if a lower learning rate of 0.01 improves L25 recall by allowing more gradual convergence and better generalization.
+- **`js_depth4_desc_kw_lr_02`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if a higher learning rate of 0.02 improves L25 recall by accelerating convergence and potentially finding better local optima.
+- **`js_depth4_desc_kw_num_leaves_64`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if reducing num_leaves to 64 improves L25 recall by increasing model complexity and allowing more detailed feature interactions.
+- **`js_depth4_desc_kw_num_leaves_128`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if increasing num_leaves to 128 improves L25 recall by allowing the model to capture more complex patterns in the data.
+- **`js_depth4_desc_kw_hard_neg_05`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if increasing hard_negative_fraction to 0.5 improves L25 recall by focusing more on difficult benign examples.
+- **`js_depth4_desc_kw_hard_neg_weight_10`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if increasing hard_negative_weight to 10 improves L25 recall by penalizing false positives on hard negatives more heavily.
+- **`js_depth4_desc_kw_scale_pos_2`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if increasing scale_pos_weight_mult to 2 improves L25 recall by upweighting the positive class to address class imbalance.
+- **`js_depth4_desc_kw_max_delta_step_1`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if setting max_delta_step to 1 improves L25 recall by constraining leaf outputs to prevent overfitting to noisy samples.
+
+</details>
+

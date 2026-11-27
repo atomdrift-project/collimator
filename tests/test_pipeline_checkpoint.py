@@ -96,3 +96,17 @@ def test_failed_stage_does_not_record_completion(tmp_path):
     result = subprocess.run(command, text=True, capture_output=True, timeout=10)
     assert result.returncode == 7
     assert not (tmp_path / "state/general.json").exists()
+
+
+def test_where_the_corpus_pass_cache_lives_does_not_invalidate_finished_stages(monkeypatch):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import azoth_checkpoint as checkpoint
+
+    monkeypatch.setenv("THRESHOLD_MAX_ID", "123")
+    before = checkpoint.fingerprint(["make", "azoth-general"], [])
+    monkeypatch.setenv("COLLIMATOR_CORPUS_PASS_CACHE_DIR", "out/cache/corpus-passes")
+    monkeypatch.setenv("AZOTH_DISCOVERY_THREADS", "6")
+    assert checkpoint.fingerprint(["make", "azoth-general"], [])["environment"] == before["environment"]
+    # ...while a setting that changes what is learned still does.
+    monkeypatch.setenv("COLLIMATOR_TRIGRAM_MAX", "9")
+    assert checkpoint.fingerprint(["make", "azoth-general"], [])["environment"] != before["environment"]

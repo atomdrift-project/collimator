@@ -1199,3 +1199,39 @@ Rejected before run:
 
 </details>
 
+## Cycle `20261125T103317-filetypes-lnk` — 2026-11-25T10:33:17Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `fc5609261014ca48` | inherit_from_filetypes_jsp_5143aaa9 | ok | 0.9964 | 0.9874 | 0.9235 | 289 | [log](out/autocollie/runs/2026-11-25T10-37-22_20261125T103317-filetypes-lnk_inherit_from_filetypes_jsp_5143aaa9.log) |
+| `e55cd4fccb88b6d6` | lnk_mms0_confirm_seed_search | ok | 0.9973 | 0.9906 | 0.9807 | 301 | [log](out/autocollie/runs/2026-11-25T10-42-14_20261125T103317-filetypes-lnk_lnk_mms0_confirm_seed_search.log) |
+| `cb8f3970c31cceef` | lnk_mms0_depth4_transfer | ok | 0.9980 | 0.9929 | 0.9671 | 188 | [log](out/autocollie/runs/2026-11-25T10-47-16_20261125T103317-filetypes-lnk_lnk_mms0_depth4_transfer.log) |
+| `cfcfb7c6c48d17da` | lnk_mms0_depth2_transfer | ok | 0.9981 | 0.9933 | 0.9764 | 204 | [log](out/autocollie/runs/2026-11-25T10-50-25_20261125T103317-filetypes-lnk_lnk_mms0_depth2_transfer.log) |
+| `f025e06f4ca1f8a2` | lnk_mms0_max_delta_step_2 | ok | 0.9959 | 0.9857 | 0.9580 | 185 | [log](out/autocollie/runs/2026-11-25T10-53-50_20261125T103317-filetypes-lnk_lnk_mms0_max_delta_step_2.log) |
+| `6f35160798083e5d` | lnk_mms0_max_delta_step_5 | ok | 0.9963 | 0.9870 | 0.9737 | 186 | [log](out/autocollie/runs/2026-11-25T10-56-56_20261125T103317-filetypes-lnk_lnk_mms0_max_delta_step_5.log) |
+| `59df21dc55891165` | lnk_mms0_num_leaves_64 | ok | 0.9963 | 0.9870 | 0.9737 | 190 | [log](out/autocollie/runs/2026-11-25T11-00-03_20261125T103317-filetypes-lnk_lnk_mms0_num_leaves_64.log) |
+| `9726555bad6d4d66` | lnk_mms0_reg_lambda_5 | ok | 0.9981 | 0.9930 | 0.9764 | 242 | [log](out/autocollie/runs/2026-11-25T11-03-15_20261125T103317-filetypes-lnk_lnk_mms0_reg_lambda_5.log) |
+| `5db692efc2647056` | lnk_mms0_scale_pos_weight_2 | ok | 0.9982 | 0.9934 | 0.9739 | 248 | [log](out/autocollie/runs/2026-11-25T11-07-18_20261125T103317-filetypes-lnk_lnk_mms0_scale_pos_weight_2.log) |
+| `8d5da53a45ddac79` | lnk_mms0_hard_neg_weight_10 | ok | 0.9981 | 0.9932 | 0.9738 | 205 | [log](out/autocollie/runs/2026-11-25T11-11-27_20261125T103317-filetypes-lnk_lnk_mms0_hard_neg_weight_10.log) |
+| `4b0fcfcf804a6054` | lnk_mms0_subsample_0_7 | ok | 0.9984 | 0.9941 | 0.9747 | 217 | [log](out/autocollie/runs/2026-11-25T11-14-54_20261125T103317-filetypes-lnk_lnk_mms0_subsample_0_7.log) |
+| `6ef7d881de6ad126` | lnk_mms0_colsample_0_7 | ok | 0.9963 | 0.9870 | 0.9679 | 229 | [log](out/autocollie/runs/2026-11-25T11-18-32_20261125T103317-filetypes-lnk_lnk_mms0_colsample_0_7.log) |
+| `e2cdb66b549d8134` | lnk_mms0_min_child_samples_50 | ok | 0.9980 | 0.9924 | 0.9789 | 217 | [log](out/autocollie/runs/2026-11-25T11-22-22_20261125T103317-filetypes-lnk_lnk_mms0_min_child_samples_50.log) |
+
+<details><summary>Spec details</summary>
+
+- **`inherit_from_filetypes_jsp_5143aaa9`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Sister-route inheritance from filetypes/jsp (key=5143aaa9a5c9935d, recall_at_50_per_100M=1.0000). Tries a known-working config from a related route before letting the LLM propose novel knob combinations.
+- **`lnk_mms0_confirm_seed_search`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=500 EXP_BLINDFOLD=1 …` — Confirms the 0.9615 L25 recall from the mms0 baseline by averaging multiple seeds to reduce variance and stabilize the operating point.
+- **`lnk_mms0_depth4_transfer`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=500 EXP_BLINDFOLD=1 …` — Tests if increasing trait_path_depth to 4 improves L25 recall by capturing more specific finding prefixes, transferring a hypothesis from the dex route.
+- **`lnk_mms0_depth2_transfer`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=500 EXP_BLINDFOLD=1 …` — Tests if reducing trait_path_depth to 2 improves L25 recall by generalizing over broader finding categories, transferring a hypothesis from the asar route.
+- **`lnk_mms0_max_delta_step_2`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=500 EXP_BLINDFOLD=1 …` — Tests if capping leaf output via max_delta_step=2 improves L25 recall by preventing overconfident predictions on the small minority class.
+- **`lnk_mms0_max_delta_step_5`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=500 EXP_BLINDFOLD=1 …` — Tests if a moderate leaf output cap of 5 improves L25 recall by balancing gradient magnitude and stability compared to the uncapped default.
+- **`lnk_mms0_num_leaves_64`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=500 EXP_BLINDFOLD=1 …` — Tests if reducing num_leaves to 64 improves L25 recall by increasing regularization and preventing overfitting to the small malware cohort.
+- **`lnk_mms0_reg_lambda_5`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=500 EXP_BLINDFOLD=1 …` — Tests if increasing L2 regularization to 5 improves L25 recall by smoothing leaf weights and reducing noise sensitivity in the small dataset.
+- **`lnk_mms0_scale_pos_weight_2`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=500 EXP_BLINDFOLD=1 …` — Tests if doubling the positive class weight improves L25 recall by forcing the model to prioritize malware detection over benign precision.
+- **`lnk_mms0_hard_neg_weight_10`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=500 EXP_BLINDFOLD=1 …` — Tests if reducing hard negative weight to 10 improves L25 recall by less aggressively penalizing benign samples that are hard to classify.
+- **`lnk_mms0_subsample_0_7`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=500 EXP_BLINDFOLD=1 …` — Tests if increasing row subsampling to 0.7 improves L25 recall by introducing more stochasticity in tree construction to escape local minima.
+- **`lnk_mms0_colsample_0_7`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=500 EXP_BLINDFOLD=1 …` — Tests if reducing column subsampling to 0.7 improves L25 recall by forcing the model to rely on a diverse subset of features per split.
+- **`lnk_mms0_min_child_samples_50`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=500 EXP_BLINDFOLD=1 …` — Tests if lowering min_child_samples to 50 improves L25 recall by allowing deeper splits on smaller malware subsets to capture rare patterns.
+
+</details>
+

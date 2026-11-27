@@ -581,3 +581,30 @@ Rejected before run:
 
 </details>
 
+## Cycle `20261126T155154-filetypes-npm` — 2026-11-26T15:51:54Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `` | inherit_from_filetypes_chm_8d95e629 | fail | — | — | — | 5400 | [log](out/autocollie/runs/2026-11-26T16-00-40_20261126T155154-filetypes-npm_inherit_from_filetypes_chm_8d95e629.log) |
+
+Rejected before run:
+
+- `npm_mms4_depth4_lr005` — training.estimators: 800 above max 600
+- `npm_mms4_depth3_lr005` — training.estimators: 800 above max 600
+- `npm_depth4_lr005` — training.estimators: 800 above max 600
+- `npm_depth2_lr005` — training.estimators: 800 above max 600
+- `npm_mds10_lr002` — training.estimators: 800 above max 600
+- `npm_mds5_lr002` — training.estimators: 800 above max 600
+- `npm_mds0_lr002` — training.estimators: 800 above max 600
+- `npm_spw025_lr002` — training.estimators: 800 above max 600
+- `npm_mcs10_lr002` — training.estimators: 800 above max 600
+- `npm_nl16_lr002` — training.estimators: 800 above max 600
+- `npm_reglambda1_lr002` — training.estimators: 800 above max 600
+- `npm_textmetrics_lr002` — training.estimators: 800 above max 600
+
+<details><summary>Spec details</summary>
+
+- **`inherit_from_filetypes_chm_8d95e629`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Sister-route inheritance from filetypes/chm (key=8d95e6298a235cea, recall_at_50_per_100M=1.0000). Tries a known-working config from a related route before letting the LLM propose novel knob combinations.
+
+</details>
+

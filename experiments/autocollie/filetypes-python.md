@@ -2272,3 +2272,39 @@ Rejected before run:
 
 </details>
 
+## Cycle `20261126T180052-filetypes-python` — 2026-11-26T18:00:52Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `1fda9422c517469b` | inherit_from_filetypes_chm_8d95e629 | ok | 0.9874 | 0.9985 | 0.9459 | 607 | [log](out/autocollie/runs/2026-11-26T18-10-17_20261126T180052-filetypes-python_inherit_from_filetypes_chm_8d95e629.log) |
+| `b6f9b800bac71793` | text_metrics_depth4_max_depth_10 | ok | 0.9953 | 0.9993 | 0.9719 | 1049 | [log](out/autocollie/runs/2026-11-26T18-28-20_20261126T180052-filetypes-python_text_metrics_depth4_max_depth_10.log) |
+| `b891ef2973e93cf9` | text_metrics_depth4_max_depth_12 | ok | 0.9959 | 0.9994 | 0.9764 | 392 | [log](out/autocollie/runs/2026-11-26T18-41-45_20261126T180052-filetypes-python_text_metrics_depth4_max_depth_12.log) |
+| `71ddf24eec43e564` | text_metrics_depth4_num_leaves_128 | ok | 0.9959 | 0.9994 | 0.9764 | 837 | [log](out/autocollie/runs/2026-11-26T18-56-31_20261126T180052-filetypes-python_text_metrics_depth4_num_leaves_128.log) |
+| `8bcb280c58677f54` | text_metrics_depth4_min_child_samples_50 | ok | 0.9928 | 0.9991 | 0.9614 | 707 | [log](out/autocollie/runs/2026-11-26T19-08-56_20261126T180052-filetypes-python_text_metrics_depth4_min_child_samples_50.log) |
+| `e08119f77e904f54` | text_metrics_depth4_reg_lambda_2 | ok | 0.9949 | 0.9993 | 0.9696 | 192 | [log](out/autocollie/runs/2026-11-26T19-12-52_20261126T180052-filetypes-python_text_metrics_depth4_reg_lambda_2.log) |
+| `3fbb1d81bb7b6cb8` | text_metrics_depth4_subsample_07 | ok | 0.9922 | 0.9990 | 0.9632 | 414 | [log](out/autocollie/runs/2026-11-26T19-20-32_20261126T180052-filetypes-python_text_metrics_depth4_subsample_07.log) |
+| `336de467969fd5cb` | text_metrics_depth4_col_sample_07 | ok | 0.9949 | 0.9993 | 0.9665 | 213 | [log](out/autocollie/runs/2026-11-26T19-27-53_20261126T180052-filetypes-python_text_metrics_depth4_col_sample_07.log) |
+| `82290fdda5135c3e` | text_metrics_depth4_hard_neg_weight_10 | ok | 0.9955 | 0.9994 | 0.9695 | 226 | [log](out/autocollie/runs/2026-11-26T19-34-41_20261126T180052-filetypes-python_text_metrics_depth4_hard_neg_weight_10.log) |
+| `31aa149a71674b80` | text_metrics_depth4_scale_pos_weight_15 | ok | 0.9953 | 0.9994 | 0.9694 | 276 | [log](out/autocollie/runs/2026-11-26T19-42-02_20261126T180052-filetypes-python_text_metrics_depth4_scale_pos_weight_15.log) |
+| `7bed122948c613c0` | text_metrics_depth4_min_malware_score_1 | ok | 0.9959 | 0.9994 | 0.9764 | 546 | [log](out/autocollie/runs/2026-11-26T19-47-48_20261126T180052-filetypes-python_text_metrics_depth4_min_malware_score_1.log) |
+| `863e5949577da54e` | text_metrics_depth4_min_malware_score_2 | ok | 0.9959 | 0.9994 | 0.9764 | 470 | [log](out/autocollie/runs/2026-11-26T20-01-42_20261126T180052-filetypes-python_text_metrics_depth4_min_malware_score_2.log) |
+| `1435911f9501a3aa` | text_metrics_depth4_seed_search_3 | ok | 0.9957 | 0.9994 | 0.9758 | 198 | [log](out/autocollie/runs/2026-11-26T20-16-07_20261126T180052-filetypes-python_text_metrics_depth4_seed_search_3.log) |
+
+<details><summary>Spec details</summary>
+
+- **`inherit_from_filetypes_chm_8d95e629`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Sister-route inheritance from filetypes/chm (key=8d95e6298a235cea, recall_at_50_per_100M=1.0000). Tries a known-working config from a related route before letting the LLM propose novel knob combinations.
+- **`text_metrics_depth4_max_depth_10`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Retest the strongest historical L25 recall of 0.6929 on the current cohort to establish a valid baseline before further optimization.
+- **`text_metrics_depth4_max_depth_12`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Compare max_depth 12 against the depth-10 result to determine if increased tree complexity improves L25 recall beyond 0.6929.
+- **`text_metrics_depth4_num_leaves_128`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Increase num_leaves to 128 to allow more complex splits, potentially capturing finer-grained patterns to boost L25 recall.
+- **`text_metrics_depth4_min_child_samples_50`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Reduce min_child_samples to 50 to allow smaller leaf nodes, which may improve recall on the minority malware class at L25.
+- **`text_metrics_depth4_reg_lambda_2`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Increase L2 regularization to 2 to reduce overfitting on the small malware cohort, potentially stabilizing L25 recall.
+- **`text_metrics_depth4_subsample_07`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Lower row subsampling to 0.7 to introduce more stochasticity in training, which may help escape local minima and improve L25 recall.
+- **`text_metrics_depth4_col_sample_07`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Reduce column subsampling to 0.7 to decorrelate features and potentially improve generalization, aiming to lift L25 recall.
+- **`text_metrics_depth4_hard_neg_weight_10`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Increase hard negative weight to 10 to penalize false positives more heavily, which may refine the decision boundary and improve L25 recall.
+- **`text_metrics_depth4_scale_pos_weight_15`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Increase scale_pos_weight_mult to 1.5 to upweight the minority malware class, directly targeting improved recall at the L25 budget.
+- **`text_metrics_depth4_min_malware_score_1`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Test min_malware_score 1 to filter out low-severity malware from training, potentially reducing noise and improving L25 recall.
+- **`text_metrics_depth4_min_malware_score_2`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Test min_malware_score 2 to further filter low-severity malware, checking if a cleaner training set yields higher L25 recall.
+- **`text_metrics_depth4_seed_search_3`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Use seed_search_k 3 to average multiple seeds, reducing variance and potentially stabilizing or improving L25 recall.
+
+</details>
+

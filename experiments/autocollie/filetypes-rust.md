@@ -1416,3 +1416,39 @@ _No specs ran._
 
 </details>
 
+## Cycle `20261125T131422-filetypes-rust` — 2026-11-25T13:14:22Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `30bac18fbd26c359` | inherit_from_filegroups_audio_6f4889e8 | ok | 0.8925 | 0.9986 | 0.7229 | 506 | [log](out/autocollie/runs/2026-11-25T13-20-45_20261125T131422-filetypes-rust_inherit_from_filegroups_audio_6f4889e8.log) |
+| `ccac5af79d0d6c14` | context_kw_balanced_mi | ok | 0.9411 | 0.9990 | 0.8610 | 431 | [log](out/autocollie/runs/2026-11-25T13-29-13_20261125T131422-filetypes-rust_context_kw_balanced_mi.log) |
+| `a23bea1c17409168` | context_kw_vocab_5k | ok | 0.9411 | 0.9990 | 0.8610 | 225 | [log](out/autocollie/runs/2026-11-25T13-42-39_20261125T131422-filetypes-rust_context_kw_vocab_5k.log) |
+| `f156b5ab155891a2` | context_kw_min_freq_2 | ok | 0.9411 | 0.9990 | 0.8610 | 232 | [log](out/autocollie/runs/2026-11-25T13-49-57_20261125T131422-filetypes-rust_context_kw_min_freq_2.log) |
+| `4dfeb8777de626ee` | context_kw_min_freq_10 | ok | 0.9411 | 0.9990 | 0.8610 | 221 | [log](out/autocollie/runs/2026-11-25T13-57-28_20261125T131422-filetypes-rust_context_kw_min_freq_10.log) |
+| `4c82423f53be63e2` | depth_4_context_kw | ok | 0.9492 | 0.9992 | 0.8717 | 235 | [log](out/autocollie/runs/2026-11-25T14-04-32_20261125T131422-filetypes-rust_depth_4_context_kw.log) |
+| `675ca9069739fa88` | depth_2_context_kw | ok | 0.9476 | 0.9992 | 0.8780 | 237 | [log](out/autocollie/runs/2026-11-25T14-12-15_20261125T131422-filetypes-rust_depth_2_context_kw.log) |
+| `edf8e89f3278f104` | context_kw_mms_25 | ok | 0.9201 | 0.9988 | 0.8564 | 227 | [log](out/autocollie/runs/2026-11-25T14-19-53_20261125T131422-filetypes-rust_context_kw_mms_25.log) |
+| `0ade7697138e1736` | context_kw_leaves_128 | ok | 0.9411 | 0.9990 | 0.8610 | 217 | [log](out/autocollie/runs/2026-11-25T14-27-17_20261125T131422-filetypes-rust_context_kw_leaves_128.log) |
+| `ce32158dadcfe26c` | context_kw_reg_lambda_05 | ok | 0.9442 | 0.9991 | 0.8469 | 203 | [log](out/autocollie/runs/2026-11-25T14-34-30_20261125T131422-filetypes-rust_context_kw_reg_lambda_05.log) |
+| `1fe36747a5271f85` | context_kw_seed_789 | ok | 0.9557 | 0.9993 | 0.8534 | 537 | [log](out/autocollie/runs/2026-11-25T14-41-35_20261125T131422-filetypes-rust_context_kw_seed_789.log) |
+| `9860933a1c54c241` | context_kw_hard_neg_10 | ok | 0.9209 | 0.9989 | 0.8527 | 208 | [log](out/autocollie/runs/2026-11-25T14-53-56_20261125T131422-filetypes-rust_context_kw_hard_neg_10.log) |
+| `7e69d5133a3b48b1` | context_kw_max_delta_5 | ok | 0.9483 | 0.9991 | 0.8726 | 209 | [log](out/autocollie/runs/2026-11-25T15-01-02_20261125T131422-filetypes-rust_context_kw_max_delta_5.log) |
+
+<details><summary>Spec details</summary>
+
+- **`inherit_from_filegroups_audio_6f4889e8`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Sister-route inheritance from filegroups/audio (key=6f4889e8450c2ead, recall_at_50_per_100M=1.0000). Tries a known-working config from a related route before letting the LLM propose novel knob combinations.
+- **`context_kw_balanced_mi`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if balanced_mi selection improves L25 recall over the 0.7162 frequency baseline by better ranking context words for the minority class.
+- **`context_kw_vocab_5k`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if reducing context vocabulary to 5000 improves L25 recall by reducing noise compared to the 10k cap in the 0.7162 baseline.
+- **`context_kw_min_freq_2`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if lowering context keyword min_freq to 2 improves L25 recall by capturing rarer but discriminative context terms.
+- **`context_kw_min_freq_10`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if raising context keyword min_freq to 10 improves L25 recall by filtering out noisy low-support context terms.
+- **`depth_4_context_kw`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if trait_path_depth 4 improves L25 recall by increasing finding-prefix specificity for context keyword interactions.
+- **`depth_2_context_kw`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if trait_path_depth 2 improves L25 recall by broadening finding-prefix coverage for context keyword interactions.
+- **`context_kw_mms_25`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if min_child_samples 25 improves L25 recall by allowing deeper splits on the small malware cohort with context features.
+- **`context_kw_leaves_128`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if num_leaves 128 improves L25 recall by increasing model capacity to capture complex context patterns.
+- **`context_kw_reg_lambda_05`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if reg_lambda 0.5 improves L25 recall by reducing overfitting on the small malware cohort with context features.
+- **`context_kw_seed_789`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if seed 789 improves L25 recall by finding a better random initialization for the context keyword model.
+- **`context_kw_hard_neg_10`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if hard_negative_weight 10 improves L25 recall by more aggressively penalizing false positives on benign Rust files.
+- **`context_kw_max_delta_5`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Tests if max_delta_step 5 improves L25 recall by allowing larger leaf updates to better fit the minority class.
+
+</details>
+

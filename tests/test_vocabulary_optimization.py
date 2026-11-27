@@ -12,7 +12,7 @@ import pytest
 
 from collimator import features
 from collimator.demo import write_reports
-from collimator.vocabulary import CountView, VocabularyCounts, _packed_remapper
+from collimator.vocabulary import CountView, TieredMerge, VocabularyCounts, _packed_remapper
 
 
 def test_auxiliary_vocab_sample_is_order_independent_and_stable_under_growth():
@@ -308,6 +308,14 @@ def test_parallel_vocab_matches_serial_across_shard_rotation(
             original_merge(counts, view)
 
         monkeypatch.setattr(VocabularyCounts, "merge", merge)
+        # A scratch destination takes shards through the tiered merger instead of merge();
+        # either way each sealed shard must enter the merge exactly once.
+        original_add = TieredMerge.add
+        def add(merger, view):
+            if view.family == "bigram":
+                merges.append(view.path)
+            original_add(merger, view)
+        monkeypatch.setattr(TieredMerge, "add", add)
         if reverse_results:
             original_iter = features._bounded_unordered_iter
 
@@ -324,6 +332,45 @@ def test_parallel_vocab_matches_serial_across_shard_rotation(
         # 34 input batches become at most four full shards plus two tails.
         assert 1 < len(merges) <= 6
         assert len(merges) == len(set(merges))
+        assert not list((tmp_path / "scratch").iterdir())
+    finally:
+        features.feature_config_from_env.cache_clear()
+
+
+@pytest.mark.parametrize("fan_in", [2, 3])
+def test_tiered_merge_in_the_pipeline_builds_the_serial_vocabulary(tmp_path, monkeypatch, fan_in):
+    """One shard per batch and a tiny fan-in force several levels of runs through the real build."""
+    monkeypatch.setenv("COLLIMATOR_VOCAB_SHARD_BATCHES", "1")
+    monkeypatch.setenv("COLLIMATOR_VOCAB_MERGE_FANIN", str(fan_in))
+    monkeypatch.setenv("COLLIMATOR_VOCAB_MERGE_THREADS", "3")
+    for name in ("BIGRAM_MIN_FREQ", "TRIGRAM_MIN_FREQ", "TIERED_BIGRAM_MIN_FREQ", "TIERED_TRIGRAM_MIN_FREQ"):
+        monkeypatch.setenv(f"COLLIMATOR_{name}", "1")
+    for name in ("TIERED_CRIT_BIGRAMS", "TIERED_CRIT_TRIGRAMS", "EXTENDED_METRICS"):
+        monkeypatch.setenv(f"COLLIMATOR_{name}", "1")
+    monkeypatch.setenv("COLLIMATOR_VOCAB_TMPDIR", str(tmp_path / "scratch"))
+    monkeypatch.setattr(features, "_feature_batch_size", lambda _nw: 7)
+    features.feature_config_from_env.cache_clear()
+    runs = []
+    original_run = TieredMerge._new_run
+    def recording_run(merger, group, level):
+        runs.append((level, len(group)))
+        return original_run(merger, group, level)
+    monkeypatch.setattr(TieredMerge, "_new_run", recording_run)
+    try:
+        db_path = tmp_path / "reports.sqlite"
+        labels, stored = [], []
+        for rid in range(1, 234):
+            label = int(rid % 3 != 0)
+            labels.append((rid, label))
+            file = {"type": "elf", "ms": {"text": {"custom_count": rid}}, "ts": [
+                {"i": f"trait/{p}::finding", "l": 3 + p % 3, "c": 1.0} for p in range(rid % 5, rid % 5 + 5)]}
+            stored.append({"id": rid, "report": {"v": "4", "fs": [file, file]} if rid % 17 else None,
+                           "formula": "C2H6", "score": label * 5})
+        write_reports(db_path, stored)
+        serial = features.build_vocab_from_db(db_path, labels, n_workers=1)
+        parallel = features.build_vocab_from_db(db_path, labels, n_workers=2)
+        assert asdict(parallel) == asdict(serial)
+        assert any(level > 1 for level, _ in runs), runs          # runs were themselves merged
         assert not list((tmp_path / "scratch").iterdir())
     finally:
         features.feature_config_from_env.cache_clear()

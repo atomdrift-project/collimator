@@ -1302,3 +1302,39 @@ _No specs ran._
 
 </details>
 
+## Cycle `20261125T181414-filetypes-tar` — 2026-11-25T18:14:14Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `b7201be711de83dc` | inherit_from_filetypes_mp3_d3268f67 | ok | 0.9229 | 0.9653 | 0.8189 | 518 | [log](out/autocollie/runs/2026-11-25T18-23-42_20261125T181414-filetypes-tar_inherit_from_filetypes_mp3_d3268f67.log) |
+| `2629500366bb9f89` | hard_neg_001_w16_reg_lambda_2 | ok | 0.9614 | 0.9899 | 0.9043 | 582 | [log](out/autocollie/runs/2026-11-25T19-03-43_20261125T181414-filetypes-tar_hard_neg_001_w16_reg_lambda_2.log) |
+| `66a77e2c00511950` | hard_neg_001_w16_depth_10 | ok | 0.9665 | 0.9904 | 0.9046 | 230 | [log](out/autocollie/runs/2026-11-25T19-16-52_20261125T181414-filetypes-tar_hard_neg_001_w16_depth_10.log) |
+| `3f3e4d1bef6e72e3` | hard_neg_001_w16_mcs_50 | ok | 0.9718 | 0.9914 | 0.9106 | 221 | [log](out/autocollie/runs/2026-11-25T19-23-50_20261125T181414-filetypes-tar_hard_neg_001_w16_mcs_50.log) |
+| `aca0b353659faa43` | hard_neg_001_w16_lr_003 | ok | 0.9575 | 0.9887 | 0.8706 | 236 | [log](out/autocollie/runs/2026-11-25T19-30-41_20261125T181414-filetypes-tar_hard_neg_001_w16_lr_003.log) |
+| `95ef0d6c1e79476a` | hard_neg_001_w16_leaves_64 | ok | 0.9693 | 0.9917 | 0.9153 | 228 | [log](out/autocollie/runs/2026-11-25T19-38-07_20261125T181414-filetypes-tar_hard_neg_001_w16_leaves_64.log) |
+| `e6caf21b9edf2f16` | hard_neg_001_w16_colsample_07 | ok | 0.9626 | 0.9897 | 0.8908 | 272 | [log](out/autocollie/runs/2026-11-25T19-45-28_20261125T181414-filetypes-tar_hard_neg_001_w16_colsample_07.log) |
+| `cdb4d6b6075f2440` | hard_neg_001_w16_subsample_07 | ok | 0.9620 | 0.9900 | 0.8889 | 273 | [log](out/autocollie/runs/2026-11-25T19-53-49_20261125T181414-filetypes-tar_hard_neg_001_w16_subsample_07.log) |
+| `e2abbce1a2f2035c` | hard_neg_001_w16_mds_5 | ok | 0.9700 | 0.9913 | 0.9217 | 272 | [log](out/autocollie/runs/2026-11-25T20-02-34_20261125T181414-filetypes-tar_hard_neg_001_w16_mds_5.log) |
+| `94b832a11444aa48` | hard_neg_001_w16_mds_0 | ok | 0.9640 | 0.9900 | 0.8871 | 280 | [log](out/autocollie/runs/2026-11-25T20-11-04_20261125T181414-filetypes-tar_hard_neg_001_w16_mds_0.log) |
+| `8a03a7c248e15b16` | hard_neg_001_w16_seed_search_3 | ok | 0.9693 | 0.9917 | 0.9153 | 270 | [log](out/autocollie/runs/2026-11-25T20-19-56_20261125T181414-filetypes-tar_hard_neg_001_w16_seed_search_3.log) |
+| `9b9a77426672130e` | hard_neg_001_w16_depth_3 | ok | 0.9633 | 0.9902 | 0.8992 | 514 | [log](out/autocollie/runs/2026-11-25T20-28-14_20261125T181414-filetypes-tar_hard_neg_001_w16_depth_3.log) |
+| `81a2983ad35b095f` | hard_neg_001_w16_depth_5 | ok | 0.9570 | 0.9892 | 0.8839 | 508 | [log](out/autocollie/runs/2026-11-25T20-40-51_20261125T181414-filetypes-tar_hard_neg_001_w16_depth_5.log) |
+
+<details><summary>Spec details</summary>
+
+- **`inherit_from_filetypes_mp3_d3268f67`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Sister-route inheritance from filetypes/mp3 (key=d3268f67e91065fc, recall_at_50_per_100M=1.0000). Tries a known-working config from a related route before letting the LLM propose novel knob combinations.
+- **`hard_neg_001_w16_reg_lambda_2`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 …` — Combines the best L25 recall (0.8168) hard-negative settings with the best PR_AUC (0.9754) regularization to improve ranking stability and potentially lift L25 recall above 0.8168.
+- **`hard_neg_001_w16_depth_10`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 …` — Tests if reducing max_depth to 10 from 12 improves L25 recall for the best-performing hard-negative configuration by preventing overfitting on small cohorts.
+- **`hard_neg_001_w16_mcs_50`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 …` — Reduces min_child_samples to 50 to allow finer-grained splits for the best hard-negative config, aiming to capture subtle malware patterns and improve L25 recall.
+- **`hard_neg_001_w16_lr_003`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 …` — Lowers learning rate to 0.03 with the best hard-negative settings to encourage smoother convergence and better generalization, targeting L25 recall improvement.
+- **`hard_neg_001_w16_leaves_64`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 …` — Reduces num_leaves to 64 to constrain model complexity for the best hard-negative config, potentially improving L25 recall by reducing variance.
+- **`hard_neg_001_w16_colsample_07`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 …` — Sets colsample_bytree to 0.7 for the best hard-negative config to increase feature diversity per tree, aiming to improve L25 recall through better ensemble diversity.
+- **`hard_neg_001_w16_subsample_07`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 …` — Sets subsample to 0.7 for the best hard-negative config to introduce row-level stochasticity, potentially improving L25 recall by reducing overfitting to specific training samples.
+- **`hard_neg_001_w16_mds_5`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 …` — Increases max_delta_step to 5 to allow larger leaf value updates for the best hard-negative config, testing if this improves L25 recall by accelerating convergence.
+- **`hard_neg_001_w16_mds_0`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 …` — Sets max_delta_step to 0 to remove leaf output capping for the best hard-negative config, testing if unconstrained updates improve L25 recall.
+- **`hard_neg_001_w16_seed_search_3`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 …` — Enables best-of-3 seed search for the best hard-negative config to mitigate seed variance and improve L25 recall by selecting the most robust model.
+- **`hard_neg_001_w16_depth_3`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 …` — Tests trait_path_depth 3 (sister route standard) with the best hard-negative config to see if shallower finding prefixes improve L25 recall by reducing noise.
+- **`hard_neg_001_w16_depth_5`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 …` — Tests trait_path_depth 5 with the best hard-negative config to see if deeper finding prefixes improve L25 recall by capturing more specific malware behaviors.
+
+</details>
+

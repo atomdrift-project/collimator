@@ -189,3 +189,39 @@ Rejected before run:
 
 </details>
 
+## Cycle `20261123T092449-filetypes-dex` — 2026-11-23T09:24:49Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `cb4d53292e6a4679` | inherit_from_filetypes_jsp_33a848fc | ok | 1.0000 | 1.0000 | 1.0000 | 304 | [log](out/autocollie/runs/2026-11-23T09-31-20_20261123T092449-filetypes-dex_inherit_from_filetypes_jsp_33a848fc.log) |
+| `f581f66f758db1b6` | depth4_mms0_baseline | ok | 1.0000 | 1.0000 | 1.0000 | 287 | [log](out/autocollie/runs/2026-11-23T09-36-25_20261123T092449-filetypes-dex_depth4_mms0_baseline.log) |
+| `a8d5e2fc908a3868` | depth4_mms0_seed77 | ok | 1.0000 | 1.0000 | 0.3333 | 457 | [log](out/autocollie/runs/2026-11-23T09-51-10_20261123T092449-filetypes-dex_depth4_mms0_seed77.log) |
+| `e4b4e072969e033f` | depth4_mms0_reg_lambda_1 | ok | 1.0000 | 1.0000 | 1.0000 | 179 | [log](out/autocollie/runs/2026-11-23T10-05-32_20261123T092449-filetypes-dex_depth4_mms0_reg_lambda_1.log) |
+| `016b050d97a2c622` | depth4_mms0_max_delta_step_5 | ok | 1.0000 | 1.0000 | 1.0000 | 171 | [log](out/autocollie/runs/2026-11-23T10-08-32_20261123T092449-filetypes-dex_depth4_mms0_max_delta_step_5.log) |
+| `38eeb36ceab06d45` | depth4_mms0_scale_pos_weight_0_5 | ok | 1.0000 | 1.0000 | 1.0000 | 179 | [log](out/autocollie/runs/2026-11-23T10-11-24_20261123T092449-filetypes-dex_depth4_mms0_scale_pos_weight_0_5.log) |
+| `9757f5923af52af0` | depth4_mms0_hard_neg_0_1 | ok | 1.0000 | 1.0000 | 1.0000 | 172 | [log](out/autocollie/runs/2026-11-23T10-14-24_20261123T092449-filetypes-dex_depth4_mms0_hard_neg_0_1.log) |
+| `f03d9dc6e95c81fe` | depth4_mms0_num_leaves_64 | ok | 1.0000 | 1.0000 | 1.0000 | 201 | [log](out/autocollie/runs/2026-11-23T10-17-17_20261123T092449-filetypes-dex_depth4_mms0_num_leaves_64.log) |
+| `4272b646355bd1be` | depth4_mms0_lr_0_03 | ok | 1.0000 | 1.0000 | 1.0000 | 177 | [log](out/autocollie/runs/2026-11-23T10-20-39_20261123T092449-filetypes-dex_depth4_mms0_lr_0_03.log) |
+| `c9734f041374d15e` | depth4_mms0_min_child_5 | ok | 1.0000 | 1.0000 | 1.0000 | 171 | [log](out/autocollie/runs/2026-11-23T10-23-37_20261123T092449-filetypes-dex_depth4_mms0_min_child_5.log) |
+| `c81ba827ff59afe8` | depth5_mms0_specificity | ok | 1.0000 | 1.0000 | 1.0000 | 175 | [log](out/autocollie/runs/2026-11-23T10-26-29_20261123T092449-filetypes-dex_depth5_mms0_specificity.log) |
+| `8f9fdf28389f5c89` | depth2_mms0_broad_coverage | ok | 1.0000 | 1.0000 | 1.0000 | 201 | [log](out/autocollie/runs/2026-11-23T10-29-25_20261123T092449-filetypes-dex_depth2_mms0_broad_coverage.log) |
+| `b1075bbce357ea5d` | depth4_mms0_context_balanced_mi | ok | 1.0000 | 1.0000 | 1.0000 | 182 | [log](out/autocollie/runs/2026-11-23T10-32-47_20261123T092449-filetypes-dex_depth4_mms0_context_balanced_mi.log) |
+
+<details><summary>Spec details</summary>
+
+- **`inherit_from_filetypes_jsp_33a848fc`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Sister-route inheritance from filetypes/jsp (key=33a848fc088c8005, recall_at_50_per_100M=1.0000). Tries a known-working config from a related route before letting the LLM propose novel knob combinations.
+- **`depth4_mms0_baseline`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 EXP_BLINDFOLD=1 …` — Tests if removing the min_malware_score=4 cutoff recovers the 0.9375 L25 recall gap seen in depth3 runs by including lower-severity malware in training.
+- **`depth4_mms0_seed77`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 EXP_BLINDFOLD=1 …` — Confirms the depth4/mms0 hypothesis across a different seed to ensure the 1.0000 L25 recall is not a seed-specific artifact.
+- **`depth4_mms0_reg_lambda_1`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 EXP_BLINDFOLD=1 …` — Reduces L2 regularization from 5 to 1 to allow sharper decision boundaries, aiming to maintain 1.0000 L25 recall while improving PR_AUC ranking.
+- **`depth4_mms0_max_delta_step_5`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 EXP_BLINDFOLD=1 …` — Increases max_delta_step from 2 to 5 to allow larger leaf updates, potentially improving L25 recall if the current cap is constraining model fit.
+- **`depth4_mms0_scale_pos_weight_0_5`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 EXP_BLINDFOLD=1 …` — Doubles the positive class weight multiplier from 0.25 to 0.5 to better balance the tiny minority class, targeting improved L25 recall at the 1FP budget.
+- **`depth4_mms0_hard_neg_0_1`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 EXP_BLINDFOLD=1 …` — Introduces 10% hard negatives with weight 10 to sharpen the decision boundary against benign lookalikes, aiming to preserve 1.0000 L25 recall while reducing FP risk.
+- **`depth4_mms0_num_leaves_64`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 EXP_BLINDFOLD=1 …` — Increases num_leaves from 32 to 64 to capture more complex interactions in the DEX feature space, targeting a gain in L25 recall if the current model is underfitting.
+- **`depth4_mms0_lr_0_03`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 EXP_BLINDFOLD=1 …` — Lowers learning rate from 0.05 to 0.03 for more stable convergence, aiming to improve PR_AUC and robustness of the 1.0000 L25 recall across seeds.
+- **`depth4_mms0_min_child_5`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 EXP_BLINDFOLD=1 …` — Lowers min_child_samples from 10 to 5 to allow splits on smaller subsets, potentially capturing rare DEX malware patterns to improve L25 recall.
+- **`depth5_mms0_specificity`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 EXP_BLINDFOLD=1 …` — Tests if increasing trait_path_depth to 5 provides more specific finding prefixes that improve L25 recall by reducing noise in the feature space.
+- **`depth2_mms0_broad_coverage`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 EXP_BLINDFOLD=1 …` — Tests if reducing trait_path_depth to 2 provides broader coverage of finding prefixes, aiming to recover L25 recall if depth 4 is too specific for this corpus.
+- **`depth4_mms0_context_balanced_mi`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 EXP_BLINDFOLD=1 …` — Switches context keyword selection to balanced_mi to better rank rare but informative DEX context words, targeting improved L25 recall via better feature discrimination.
+
+</details>
+

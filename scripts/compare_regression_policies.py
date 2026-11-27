@@ -22,12 +22,16 @@ def _refetch_evaluation_fingerprints(db, rows):
     labels = dict(rows)
     if data._is_pg(db):
         with data._connect(db) as conn:
+            # Same query and version as azoth_calibrate_ensemble._capture_row_fingerprints.
             versions = conn.execute(
-                'SELECT id, xmin::text FROM samples WHERE id = ANY(%s) '
-                'AND cleave_result IS NOT NULL', ([rid for rid, _ in rows],))
+                'SELECT s.id, s.xmin::text, v.digest FROM samples s '
+                'JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = %s '
+                'WHERE s.id = ANY(%s) AND v.detail IS NOT NULL',
+                (data.ATOMSCAN, [rid for rid, _ in rows]))
             return {int(rid): cache_identity.evaluation_row_digest(
-                [int(rid), version, {0: 'good', 1: 'bad'}[labels[int(rid)]]])
-                for rid, version in versions}
+                [int(rid), version, bytes(digest).hex() if digest is not None else None,
+                 {0: 'good', 1: 'bad'}[labels[int(rid)]]])
+                for rid, version, digest in versions}
     reports = data.fetch_cleave_results(db, [rid for rid, _ in rows], evaluation_labels=labels)
     return {rid: report['evaluation_digest'] for rid, report in reports.items()}
 

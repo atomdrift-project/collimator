@@ -186,3 +186,39 @@ Rejected before run:
 
 </details>
 
+## Cycle `20261125T204821-filetypes-chm` — 2026-11-25T20:48:21Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `3cb4da2eb6265236` | inherit_from_filetypes_mp3_d3268f67 | ok | 0.7895 | 0.5000 | 0.8824 | 456 | [log](out/autocollie/runs/2026-11-25T20-54-55_20261125T204821-filetypes-chm_inherit_from_filetypes_mp3_d3268f67.log) |
+| `d9877a7925df5e46` | chm_subsample_06_colsample_06 | ok | 1.0000 | 1.0000 | 0.9655 | 416 | [log](out/autocollie/runs/2026-11-25T21-02-34_20261125T204821-filetypes-chm_chm_subsample_06_colsample_06.log) |
+| `83e48578f7d5b827` | chm_subsample_06_scale_pos_05 | ok | 1.0000 | 1.0000 | 0.9655 | 207 | [log](out/autocollie/runs/2026-11-25T21-09-31_20261125T204821-filetypes-chm_chm_subsample_06_scale_pos_05.log) |
+| `f2fd51688df6d40b` | chm_subsample_06_hard_neg_0 | ok | 1.0000 | 1.0000 | 0.9655 | 202 | [log](out/autocollie/runs/2026-11-25T21-12-59_20261125T204821-filetypes-chm_chm_subsample_06_hard_neg_0.log) |
+| `0317359533f17892` | chm_subsample_06_lr_005 | ok | 1.0000 | 1.0000 | 0.9655 | 545 | [log](out/autocollie/runs/2026-11-25T22-07-05_20261125T204821-filetypes-chm_chm_subsample_06_lr_005.log) |
+| `f03fbb6f774e301a` | chm_subsample_06_leaves_32 | ok | 1.0000 | 1.0000 | 0.9655 | 189 | [log](out/autocollie/runs/2026-11-25T22-10-08_20261125T204821-filetypes-chm_chm_subsample_06_leaves_32.log) |
+| `82d0caa8261e32fe` | chm_subsample_06_depth_4 | ok | 1.0000 | 1.0000 | 0.9655 | 193 | [log](out/autocollie/runs/2026-11-25T22-13-19_20261125T204821-filetypes-chm_chm_subsample_06_depth_4.log) |
+| `9647d65e279e7a53` | chm_subsample_06_reg_lambda_05 | ok | 1.0000 | 1.0000 | 0.9655 | 219 | [log](out/autocollie/runs/2026-11-25T22-16-33_20261125T204821-filetypes-chm_chm_subsample_06_reg_lambda_05.log) |
+| `f73b96f80c018112` | chm_subsample_06_mcs_5 | ok | 1.0000 | 1.0000 | 0.9655 | 171 | [log](out/autocollie/runs/2026-11-25T22-20-14_20261125T204821-filetypes-chm_chm_subsample_06_mcs_5.log) |
+| `a779376b6de8ddfc` | chm_subsample_06_mds_10 | ok | 1.0000 | 1.0000 | 0.9655 | 178 | [log](out/autocollie/runs/2026-11-25T22-23-06_20261125T204821-filetypes-chm_chm_subsample_06_mds_10.log) |
+| `901f773a358ffa30` | chm_subsample_06_gamma_01 | ok | 1.0000 | 1.0000 | 0.9655 | 181 | [log](out/autocollie/runs/2026-11-25T22-26-06_20261125T204821-filetypes-chm_chm_subsample_06_gamma_01.log) |
+| `2705eb90d6e1c9bc` | chm_subsample_06_extra_trees | ok | 1.0000 | 1.0000 | 1.0000 | 181 | [log](out/autocollie/runs/2026-11-25T22-29-08_20261125T204821-filetypes-chm_chm_subsample_06_extra_trees.log) |
+| `8d95e6298a235cea` | chm_subsample_06_seed_123 | ok | 1.0000 | 1.0000 | 1.0000 | 390 | [log](out/autocollie/runs/2026-11-25T22-32-10_20261125T204821-filetypes-chm_chm_subsample_06_seed_123.log) |
+
+<details><summary>Spec details</summary>
+
+- **`inherit_from_filetypes_mp3_d3268f67`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Sister-route inheritance from filetypes/mp3 (key=d3268f67e91065fc, recall_at_50_per_100M=1.0000). Tries a known-working config from a related route before letting the LLM propose novel knob combinations.
+- **`chm_subsample_06_colsample_06`** `EXP_BETA=2 EXP_BOOSTING_TYPE=gbdt EXP_COLSAMPLE_BYTREE=0.6 EXP_EARLY_STOPPING=10 EXP_ENSEMBLE_SEEDS=42 EXP_ESTIMATORS=200 EXP_EXTRA_TREES=0 EXP_FOLDS=0 …` — Reproduces the historical best 1.0000 L25 recall to confirm stability of the subsample/colsample interaction on the current cohort.
+- **`chm_subsample_06_scale_pos_05`** `EXP_BETA=2 EXP_BOOSTING_TYPE=gbdt EXP_COLSAMPLE_BYTREE=0.8 EXP_EARLY_STOPPING=10 EXP_ENSEMBLE_SEEDS=42 EXP_ESTIMATORS=200 EXP_EXTRA_TREES=0 EXP_FOLDS=0 …` — Tests if increasing class weight to 0.5 alongside subsample 0.6 maintains the 1.0000 L25 recall seen in historical bests.
+- **`chm_subsample_06_hard_neg_0`** `EXP_BETA=2 EXP_BOOSTING_TYPE=gbdt EXP_COLSAMPLE_BYTREE=0.8 EXP_EARLY_STOPPING=10 EXP_ENSEMBLE_SEEDS=42 EXP_ESTIMATORS=200 EXP_EXTRA_TREES=0 EXP_FOLDS=0 …` — Investigates if removing hard negative upweighting (0.0) combined with subsample 0.6 improves L25 recall beyond the 1.0000 baseline by reducing noise.
+- **`chm_subsample_06_lr_005`** `EXP_BETA=2 EXP_BOOSTING_TYPE=gbdt EXP_COLSAMPLE_BYTREE=0.8 EXP_EARLY_STOPPING=10 EXP_ENSEMBLE_SEEDS=42 EXP_ESTIMATORS=200 EXP_EXTRA_TREES=0 EXP_FOLDS=0 …` — Combines the effective subsample 0.6 with a higher learning rate 0.05 to see if faster convergence improves L25 recall stability.
+- **`chm_subsample_06_leaves_32`** `EXP_BETA=2 EXP_BOOSTING_TYPE=gbdt EXP_COLSAMPLE_BYTREE=0.8 EXP_EARLY_STOPPING=10 EXP_ENSEMBLE_SEEDS=42 EXP_ESTIMATORS=200 EXP_EXTRA_TREES=0 EXP_FOLDS=0 …` — Tests if increasing model capacity to 32 leaves with subsample 0.6 captures more complex patterns to improve L25 recall.
+- **`chm_subsample_06_depth_4`** `EXP_BETA=2 EXP_BOOSTING_TYPE=gbdt EXP_COLSAMPLE_BYTREE=0.8 EXP_EARLY_STOPPING=10 EXP_ENSEMBLE_SEEDS=42 EXP_ESTIMATORS=200 EXP_EXTRA_TREES=0 EXP_FOLDS=0 …` — Explores deeper tree structure (depth 4) with subsample 0.6 to potentially improve L25 recall by allowing more complex decision boundaries.
+- **`chm_subsample_06_reg_lambda_05`** `EXP_BETA=2 EXP_BOOSTING_TYPE=gbdt EXP_COLSAMPLE_BYTREE=0.8 EXP_EARLY_STOPPING=10 EXP_ENSEMBLE_SEEDS=42 EXP_ESTIMATORS=200 EXP_EXTRA_TREES=0 EXP_FOLDS=0 …` — Reduces L2 regularization to 0.5 with subsample 0.6 to allow larger weights and potentially improve L25 recall on the small cohort.
+- **`chm_subsample_06_mcs_5`** `EXP_BETA=2 EXP_BOOSTING_TYPE=gbdt EXP_COLSAMPLE_BYTREE=0.8 EXP_EARLY_STOPPING=10 EXP_ENSEMBLE_SEEDS=42 EXP_ESTIMATORS=200 EXP_EXTRA_TREES=0 EXP_FOLDS=0 …` — Lowers min_child_samples to 5 with subsample 0.6 to allow finer-grained splits, aiming to improve L25 recall on rare malware patterns.
+- **`chm_subsample_06_mds_10`** `EXP_BETA=2 EXP_BOOSTING_TYPE=gbdt EXP_COLSAMPLE_BYTREE=0.8 EXP_EARLY_STOPPING=10 EXP_ENSEMBLE_SEEDS=42 EXP_ESTIMATORS=200 EXP_EXTRA_TREES=0 EXP_FOLDS=0 …` — Increases max_delta_step to 10 with subsample 0.6 to allow larger leaf updates, potentially improving L25 recall for hard-to-classify samples.
+- **`chm_subsample_06_gamma_01`** `EXP_BETA=2 EXP_BOOSTING_TYPE=gbdt EXP_COLSAMPLE_BYTREE=0.8 EXP_EARLY_STOPPING=10 EXP_ENSEMBLE_SEEDS=42 EXP_ESTIMATORS=200 EXP_EXTRA_TREES=0 EXP_FOLDS=0 …` — Introduces a small gamma (0.1) with subsample 0.6 to prune weak splits, aiming to improve L25 recall by reducing overfitting noise.
+- **`chm_subsample_06_extra_trees`** `EXP_BETA=2 EXP_BOOSTING_TYPE=gbdt EXP_COLSAMPLE_BYTREE=0.8 EXP_EARLY_STOPPING=10 EXP_ENSEMBLE_SEEDS=42 EXP_ESTIMATORS=200 EXP_EXTRA_TREES=1 EXP_FOLDS=0 …` — Enables extra_trees with subsample 0.6 to introduce randomness in split selection, potentially improving L25 recall robustness.
+- **`chm_subsample_06_seed_123`** `EXP_BETA=2 EXP_BOOSTING_TYPE=gbdt EXP_COLSAMPLE_BYTREE=0.8 EXP_EARLY_STOPPING=10 EXP_ESTIMATORS=200 EXP_EXTRA_TREES=0 EXP_FOLDS=0 EXP_GAMMA=0 …` — Tests seed sensitivity of the subsample 0.6 configuration to confirm if the 1.0000 L25 recall is stable across different random initializations.
+
+</details>
+
