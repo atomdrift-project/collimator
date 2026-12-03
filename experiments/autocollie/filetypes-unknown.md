@@ -298,3 +298,27 @@ Rejected before run:
 
 </details>
 
+## Cycle `20261129T222908-filetypes-unknown` — 2026-11-29T22:29:08Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `c77df7816c292a60` | try_trait_path_depth | ok | 0.4744 | 0.6309 | 0.0034 | 65 | [log](out/autocollie/runs/2026-11-29T22-30-58_20261129T222908-filetypes-unknown_try_trait_path_depth.log) |
+
+<details><summary>Spec details</summary>
+
+- **`try_trait_path_depth`** `EXP_MAX_TEST_SAMPLES=20000 EXP_TRAIN_SAMPLES=30000 EXP_TRAIT_PATH_DEPTH=5` — Directed knob trial (--try-knobs=trait_path_depth=5): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+
+</details>
+
+## Cycle `20261130T000215-filetypes-unknown` — 2026-11-30T00:02:15Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `2b10c6c651be5cde` | try_keyword_min_freq_keyword_selection_keyword_vocab_max_rule_description_keywords | ok | 0.3963 | 0.5830 | 0.0034 | 44 | [log](out/autocollie/runs/2026-11-30T00-03-28_20261130T000215-filetypes-unknown_try_keyword_min_freq_keyword_selection_keyword_vocab_max_rule_description_keywords.log) |
+
+<details><summary>Spec details</summary>
+
+- **`try_keyword_min_freq_keyword_selection_keyword_vocab_max_rule_description_keywords`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Directed knob trial (--try-knobs=rule_description_keywords=true,keyword_selection=balanced_mi,keyword_vocab_max=5000,keyword_min_freq=5): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle. Starting run: c77df7816c292a60 (same recent evaluation cohort).
+
+</details>
+

@@ -433,6 +433,37 @@ def _score_audit_fields(db_path, rows, before, output_dir):
     }
 
 
+# Rows the live database deleted between taking a route's row list and fetching their
+# reports. Extraction skips them; a few per route is routine on a long run, a large
+# share means the wrong database or a mass deletion.
+_MAX_ROWS_DELETED_DURING_EXTRACTION = 0.001
+
+
+def _align_to_extracted_rows(route_name, rows, indices, before, kept_chunks, matrix_labels):
+    """Drop the rows extraction skipped, so scores line up with the matrix.
+
+    ``kept_chunks`` holds the ids the extractor actually produced, in order. The
+    matrix rows must be exactly that ordered subset of ``rows`` or the scores would
+    be attributed to the wrong samples, so anything else still refuses.
+    """
+    kept = np.concatenate(kept_chunks) if kept_chunks else np.zeros(0, dtype=np.int64)
+    ids = np.fromiter((rid for rid, _label in rows), dtype=np.int64, count=len(rows))
+    mask = np.isin(ids, kept)
+    labels = np.asarray([label for _rid, label in rows], dtype=np.float32)
+    if (len(kept) != len(matrix_labels) or int(mask.sum()) != len(kept)
+            or not np.array_equal(ids[mask], kept)
+            or not np.array_equal(labels[mask], np.asarray(matrix_labels))):
+        raise ValueError(f"{route_name}: extracted rows are not an ordered subset of the "
+                         "requested rows; refusing misaligned scores")
+    lost = len(rows) - len(kept)
+    if lost > _MAX_ROWS_DELETED_DURING_EXTRACTION * len(rows):
+        raise ValueError(f"{route_name}: {lost} of {len(rows)} rows vanished during extraction")
+    LOG.warning("%s: %d of %d rows were deleted from the database during extraction; "
+                "scoring the %d that remain", route_name, lost, len(rows), len(kept))
+    return ([row for row, keep in zip(rows, mask, strict=True) if keep], indices[mask],
+            None if before is None else before[mask])
+
+
 def _score_route_impl(
     db_path: Path | str,
     route: dict[str, Any],
@@ -455,8 +486,7 @@ def _score_route_impl(
     # Indices refer to this exact row order. Include code and corpus identity
     # so relabels, report updates, and feature changes invalidate both caches.
     score_identity = cache_context or hashlib.sha256((
-        cache_identity.database_revision(db_path) + cache_identity.code_revision("features")
-        + cache_identity.code_revision("training") + _file_sha256(Path(__file__))
+        cache_identity.pinned_corpus_identity(db_path) + cache_identity.pipeline_version()
         + _hash_ints(row_index.ids if isinstance(row_index, _RowIndex)
                      else np.fromiter(row_index, dtype=np.int64))
         + _hash_ints(row_index.positions if isinstance(row_index, _RowIndex)
@@ -536,9 +566,10 @@ def _score_route_impl(
         writer = MatrixWriter(os.getenv("COLLIMATOR_MATRIX_DISK_DIR",
                                         "out/cache/matrix-scratch"), spec.total_features)
         progress_at = time.perf_counter()
+        kept_chunks: list[np.ndarray] = []
         try:
             for block, block_labels in features.extract_labeled_from_db_batches(
-                db_path, rows, spec, n_workers=workers,
+                db_path, rows, spec, n_workers=workers, kept_ids=kept_chunks,
             ):
                 writer.append(block, block_labels)
                 now = time.perf_counter()
@@ -552,20 +583,23 @@ def _score_route_impl(
                     progress_at = now
             extract_s = time.perf_counter() - t0
             t0 = time.perf_counter()
-            x_matrix, _ = writer.finish()
+            x_matrix, matrix_labels = writer.finish()
             matrix_s = time.perf_counter() - t0
         finally:
             writer.close()
         if x_matrix.shape[0] != len(rows):
-            raise ValueError(f"{route['route']}: extracted row count changed; refusing misaligned scores")
-        feature_cache_write_s = _save_route_feature_cache(
-            matrix_cache_dir,
-            route_name=route["route"],
-            max_id=max_id,
-            spec_hash=spec_hash,
-            rows_hash=rows_hash,
-            matrix=x_matrix,
-        )
+            rows, indices, before_fingerprints = _align_to_extracted_rows(
+                route["route"], rows, indices, before_fingerprints, kept_chunks, matrix_labels)
+        else:
+            # A matrix missing deleted rows must not be cached under the full row list.
+            feature_cache_write_s = _save_route_feature_cache(
+                matrix_cache_dir,
+                route_name=route["route"],
+                max_id=max_id,
+                spec_hash=spec_hash,
+                rows_hash=rows_hash,
+                matrix=x_matrix,
+            )
     else:
         extract_s = 0.0
         matrix_s = 0.0
@@ -1600,9 +1634,8 @@ def main() -> int:
     # Hash the shared corpus/order once, rather than duplicating multi-million
     # row arrays in every worker. The score file includes IDs and canonical groups.
     cache_context = hashlib.sha256((
-        _file_sha256(args.general_scores) + cache_identity.database_revision(args.db)
-        + cache_identity.code_revision("features") + cache_identity.code_revision("training")
-        + _file_sha256(Path(__file__))
+        _file_sha256(args.general_scores) + cache_identity.pinned_corpus_identity(args.db)
+        + cache_identity.pipeline_version()
     ).encode()).hexdigest() if routes else ""
     score_jobs = [
         {

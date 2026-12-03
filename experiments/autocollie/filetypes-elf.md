@@ -2145,3 +2145,30 @@ Rejected before run:
 
 </details>
 
+## Cycle `20261129T212115-filetypes-elf` — 2026-11-29T21:21:15Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `a67c69e4a5bd1cff` | try_trait_path_depth | ok | 1.0000 | 1.0000 | 0.9979 | 250 | [log](out/autocollie/runs/2026-11-29T21-24-21_20261129T212115-filetypes-elf_try_trait_path_depth.log) |
+
+<details><summary>Spec details</summary>
+
+- **`try_trait_path_depth`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=trait_path_depth=5): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+
+</details>
+
+## Cycle `20261129T232135-filetypes-elf` — 2026-11-29T23:21:35Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `a89de767605b6aff` | try_keyword_min_freq_keyword_selection_keyword_vocab_max_rule_description_keywords | ok | 1.0000 | 1.0000 | 0.9977 | 427 | [log](out/autocollie/runs/2026-11-29T23-24-45_20261129T232135-filetypes-elf_try_keyword_min_freq_keyword_selection_keyword_vocab_max_rule_description_keywords.log) |
+
+<details><summary>Spec details</summary>
+
+- **`try_keyword_min_freq_keyword_selection_keyword_vocab_max_rule_description_keywords`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=rule_description_keywords=true,keyword_selection=balanced_mi,keyword_vocab_max=5000,keyword_min_freq=5): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+
+</details>
+
+## December 3 L25 chronological verification
+
+The published ELF model caught 67 of 72 later SHA-test malware (93.06%) with zero FPs across 2,042 benign files. All files had standalone reports and IDs above the published training cutoff of `11256664438`. The fixed cutoff came from the original scored dev cohort, where it caught 24,928 of 25,084 malware at one FP. Later ingestion establishes a chronological check. Family independence has limited evidence in this cohort. The accepted nightly recipe `859d52a44d954e7e` already records seed 43, trait depth 3, cutoff 0, and hard-negative fraction 20% at weight 5. This verification used zero new fits. [Frozen cutoff and evaluation revision](../../out/experiments/l25-campaign-20261203/published-temporal/filetypes/elf/result.json) · [Accepted configuration](../../model-configs/filetypes/elf.json)

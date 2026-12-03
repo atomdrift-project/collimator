@@ -42,7 +42,7 @@ GRID = {
                          'scale_pos_weight_mult': .25, 'hard_negative_fraction': 0.,
                          'max_delta_step': 2.},
 }
-LAYOUT_ABLATIONS = {'filetypes/go', 'filetypes/kotlin', 'filegroups/portable'}
+LAYOUT_ABLATIONS = {'filetypes/go', 'filetypes/kotlin', 'filegroups/bytecode'}
 
 
 def inventory(comparison, source, include_ap=False):

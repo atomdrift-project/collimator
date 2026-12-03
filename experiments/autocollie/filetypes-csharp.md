@@ -1442,3 +1442,9 @@ Rejected before run:
 
 </details>
 
+## December 3 L25 campaign
+
+On full standalone dev with 344 malware, 10,787 benign samples and a one-FP budget, the deployed model caught 123 (35.76%). The historical sparse depth-5 artifact `752264831d149710` caught 260 (75.58%). The full three-seed refit `a7219a65cc11b1a1` caught 248 (72.09%). The refit is recorded as research only. [Paired dev results](../../out/experiments/l25-campaign-20261203/csharp/depth5_full/)
+
+With policy cuts locked before test scoring, the refit caught 291 of 361 malware (80.61%) with two FPs. The published routed policy caught 248 with one FP. Recalibrating the incumbent caught 286 with two FPs. The replacement exceeded the one-FP allowance. [Locked policy assessment](../../out/experiments/l25-campaign-20261203/csharp/archived-policy-assessment/result.json)
+

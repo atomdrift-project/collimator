@@ -1892,3 +1892,30 @@ Canonical run JSONs retain these larger-cohort results in research_evaluations, 
 
 </details>
 
+## Cycle `20261203T012155-filetypes-c` — 2026-12-03T01:21:55Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `4ab79568dd5e16f1` | try_min_sample_score_3_min_malware_score_0 | ok | 0.9720 | 0.9945 | 0.9264 | 145 | [log](out/autocollie/runs/2026-12-03T01-25-45_20261203T012155-filetypes-c_try_min_sample_score_3_min_malware_score_0.log) |
+| `6c75d418bfbf89e3` | try_min_sample_score_3_min_malware_score_3 | ok | 0.9720 | 0.9945 | 0.9264 | 147 | [log](out/autocollie/runs/2026-12-03T01-28-19_20261203T012155-filetypes-c_try_min_sample_score_3_min_malware_score_3.log) |
+| `ffb88e02386b8baf` | try_min_sample_score_0_min_malware_score_0 | ok | 0.9984 | 0.9997 | 0.9727 | 153 | [log](out/autocollie/runs/2026-12-03T01-30-53_20261203T012155-filetypes-c_try_min_sample_score_0_min_malware_score_0.log) |
+| `fa2e643247863e83` | try_min_sample_score_0_min_malware_score_3 | ok | 0.7760 | 0.9450 | 0.4721 | 100 | [log](out/autocollie/runs/2026-12-03T01-33-32_20261203T012155-filetypes-c_try_min_sample_score_0_min_malware_score_3.log) |
+
+<details><summary>Spec details</summary>
+
+- **`try_min_sample_score_3_min_malware_score_0`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=min_sample_score=3,min_malware_score=0): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+- **`try_min_sample_score_3_min_malware_score_3`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=min_sample_score=3,min_malware_score=3): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+- **`try_min_sample_score_0_min_malware_score_0`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=min_sample_score=0,min_malware_score=0): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+- **`try_min_sample_score_0_min_malware_score_3`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=min_sample_score=0,min_malware_score=3): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+
+</details>
+
+## December 3 L25 campaign
+
+The three-seed confirmation artifact `e46e9e3b06e21803` caught 1,553 of 2,137 full-dev malware samples (72.67%) at one FP among 200,994 benign samples. The published Azoth C model caught 1,025 (47.96%), and the later single-seed full refit `8994b13426503bf0` caught 804 (37.62%), at one FP each. Both challengers were rescored against the published bundle after the first comparison used a different local C baseline. The replays consumed zero fits. [Published-bundle comparison](../../out/experiments/l25-campaign-20261203/c/replay_published/)
+
+The three-seed recipe used 1,219,916 training rows at the same snapshot as the single-seed refit, which used 312,664. The settings changed both training coverage and ensemble membership. At zero FPs, the three-seed artifact caught 57.32% versus 31.54% for published. [Confirmation artifact](../../out/experiments/azoth/runs/e46e9e3b06e21803.json) · [Single-seed refit](../../out/experiments/azoth/runs/8994b13426503bf0.json)
+
+The locked routed assessment has 1,872 malware and 201,241 benign test samples. At L25 the three-seed replacement caught 1,393 malware (74.41%) with 36 FPs. The published policy caught 748 with zero FPs. Recalibrating the published models on this dev cohort produced 984 detections and seven FPs. The replacement exceeded the one-FP allowance and remains research-only. [Locked policy](../../out/experiments/l25-campaign-20261203/c/archived-policy-assessment/policy-lock.json) · [Test report](../../out/experiments/l25-campaign-20261203/c/archived-policy-assessment/result.json)
+
+On the original standalone dev rows, four fixed combinations of the published and three-seed scores reached 55.78% to 71.55% recall at one FP. The three-seed model alone reached 72.67%. Reaching 80% on dev would admit six benign files with the best combined ranking or the three-seed ranking alone. This diagnostic used zero fits and did no additional test scoring. [Fixed score combinations](../../out/experiments/l25-campaign-20261203/c/joint_score_dev.json)

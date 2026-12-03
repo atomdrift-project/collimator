@@ -1452,3 +1452,136 @@ _No specs ran._
 
 </details>
 
+## Cycle `20261203T013645-filetypes-rust` — 2026-12-03T01:36:45Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `52a202a28e2537b2` | try_min_malware_score_0 | ok | 0.9537 | 0.9993 | 0.8942 | 47 | [log](out/autocollie/runs/2026-12-03T01-38-30_20261203T013645-filetypes-rust_try_min_malware_score_0.log) |
+| `0c2c3f696d939aa0` | try_min_malware_score_1 | ok | 0.7979 | 0.9978 | 0.6622 | 38 | [log](out/autocollie/runs/2026-12-03T01-39-27_20261203T013645-filetypes-rust_try_min_malware_score_1.log) |
+| `09a62816261e6d1c` | try_min_malware_score_2 | ok | 0.8796 | 0.9983 | 0.6061 | 41 | [log](out/autocollie/runs/2026-12-03T01-40-11_20261203T013645-filetypes-rust_try_min_malware_score_2.log) |
+| `2180c56002b1222d` | try_min_malware_score_4 | ok | 0.8480 | 0.9978 | 0.3704 | 51 | [log](out/autocollie/runs/2026-12-03T01-40-59_20261203T013645-filetypes-rust_try_min_malware_score_4.log) |
+
+<details><summary>Spec details</summary>
+
+- **`try_min_malware_score_0`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=min_malware_score=0): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+- **`try_min_malware_score_1`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=min_malware_score=1): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+- **`try_min_malware_score_2`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=min_malware_score=2): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+- **`try_min_malware_score_4`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=min_malware_score=4): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+
+</details>
+
+## Cycle `20261203T022421-filetypes-rust` — 2026-12-03T02:24:21Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `1fdbf40601805b31` | try_context_keywords_true | ok | 0.9514 | 0.9992 | 0.8859 | 79 | [log](out/autocollie/runs/2026-12-03T02-27-09_20261203T022421-filetypes-rust_try_context_keywords_true.log) |
+| `4a64e44bebff9f95` | try_context_keywords_false | ok | 0.9577 | 0.9993 | 0.8926 | 18 | [log](out/autocollie/runs/2026-12-03T02-28-38_20261203T022421-filetypes-rust_try_context_keywords_false.log) |
+
+<details><summary>Spec details</summary>
+
+- **`try_context_keywords_true`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=context_keywords=true): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+- **`try_context_keywords_false`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=context_keywords=false): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+
+</details>
+
+## Cycle `20261203T023123-filetypes-rust` — 2026-12-03T02:31:23Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `1ff91bd62fd663c1` | try_full_rule_keywords_true | ok | 0.9488 | 0.9991 | 0.8639 | 86 | [log](out/autocollie/runs/2026-12-03T02-35-15_20261203T023123-filetypes-rust_try_full_rule_keywords_true.log) |
+| `8df74637acf0c01a` | try_full_rule_keywords_false | ok | 0.9579 | 0.9993 | 0.8926 | 18 | [log](out/autocollie/runs/2026-12-03T02-36-46_20261203T023123-filetypes-rust_try_full_rule_keywords_false.log) |
+
+<details><summary>Spec details</summary>
+
+- **`try_full_rule_keywords_true`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=full_rule_keywords=true): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+- **`try_full_rule_keywords_false`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=full_rule_keywords=false): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+
+</details>
+
+## Cycle `20261203T023845-filetypes-rust` — 2026-12-03T02:38:45Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `c828397b4bc97066` | try_description_keywords_true | ok | 0.9611 | 0.9993 | 0.8997 | 82 | [log](out/autocollie/runs/2026-12-03T02-40-36_20261203T023845-filetypes-rust_try_description_keywords_true.log) |
+| `2c11861a5906ab71` | try_description_keywords_false | ok | 0.9580 | 0.9993 | 0.8926 | 23 | [log](out/autocollie/runs/2026-12-03T02-42-10_20261203T023845-filetypes-rust_try_description_keywords_false.log) |
+
+<details><summary>Spec details</summary>
+
+- **`try_description_keywords_true`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=description_keywords=true): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+- **`try_description_keywords_false`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=description_keywords=false): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+
+</details>
+
+## Cycle `20261203T024407-filetypes-rust` — 2026-12-03T02:44:07Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `8adde54679f4247b` | try_trait_path_depth_2 | ok | 0.9627 | 0.9994 | 0.8936 | 69 | [log](out/autocollie/runs/2026-12-03T02-46-19_20261203T024407-filetypes-rust_try_trait_path_depth_2.log) |
+| `0e82dc9882c8ecd8` | try_trait_path_depth_3 | ok | 0.9580 | 0.9993 | 0.8926 | 16 | [log](out/autocollie/runs/2026-12-03T02-47-33_20261203T024407-filetypes-rust_try_trait_path_depth_3.log) |
+| `45bf353d41c1ff13` | try_trait_path_depth_4 | ok | 0.9595 | 0.9993 | 0.9000 | 17 | [log](out/autocollie/runs/2026-12-03T02-47-55_20261203T024407-filetypes-rust_try_trait_path_depth_4.log) |
+| `779142eb13b77977` | try_trait_path_depth_5 | ok | 0.9589 | 0.9993 | 0.8895 | 18 | [log](out/autocollie/runs/2026-12-03T02-48-18_20261203T024407-filetypes-rust_try_trait_path_depth_5.log) |
+
+<details><summary>Spec details</summary>
+
+- **`try_trait_path_depth_2`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=trait_path_depth=2): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+- **`try_trait_path_depth_3`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=trait_path_depth=3): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+- **`try_trait_path_depth_4`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=trait_path_depth=4): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+- **`try_trait_path_depth_5`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=trait_path_depth=5): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+
+</details>
+
+## Cycle `20261203T024958-filetypes-rust` — 2026-12-03T02:49:58Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `b69cca7cf4cb417c` | try_tiered_crit_trigrams_true | ok | 0.8969 | 0.9982 | 0.8252 | 59 | [log](out/autocollie/runs/2026-12-03T02-51-56_20261203T024958-filetypes-rust_try_tiered_crit_trigrams_true.log) |
+| `a57c56e45d398d29` | try_tiered_crit_trigrams_false | ok | 0.9466 | 0.9991 | 0.8390 | 17 | [log](out/autocollie/runs/2026-12-03T02-53-05_20261203T024958-filetypes-rust_try_tiered_crit_trigrams_false.log) |
+
+<details><summary>Spec details</summary>
+
+- **`try_tiered_crit_trigrams_true`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=tiered_crit_trigrams=true): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+- **`try_tiered_crit_trigrams_false`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=tiered_crit_trigrams=false): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+
+</details>
+
+## Cycle `20261203T025503-filetypes-rust` — 2026-12-03T02:55:03Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `8a1a7e05cb20ca07` | try_tiered_crit_quadgrams_true | ok | 0.9564 | 0.9993 | 0.8925 | 63 | [log](out/autocollie/runs/2026-12-03T02-56-45_20261203T025503-filetypes-rust_try_tiered_crit_quadgrams_true.log) |
+| `6f9931e4cee8c983` | try_tiered_crit_quadgrams_false | ok | 0.9501 | 0.9992 | 0.8907 | 21 | [log](out/autocollie/runs/2026-12-03T02-57-53_20261203T025503-filetypes-rust_try_tiered_crit_quadgrams_false.log) |
+
+<details><summary>Spec details</summary>
+
+- **`try_tiered_crit_quadgrams_true`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=tiered_crit_quadgrams=true): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+- **`try_tiered_crit_quadgrams_false`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=tiered_crit_quadgrams=false): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+
+</details>
+
+
+
+## December 3, 2026 full-dev replay
+
+Rescored the existing artifacts on 163 malware and 45,767 benign Rust dev samples, with one FP allowed.
+
+| Artifact | Experiment key | TP | FP | L25 recall |
+|---|---|---:|---:|---:|
+| Deployed | Incumbent | 35 | 1 | 21.47% |
+| Historical keyword-off | `63b456e1b09dd777` | 2 | 1 | 1.23% |
+| Recent context on | `1fdbf40601805b31` | 47 | 0 | 28.83% |
+| Recent context off | `4a64e44bebff9f95` | 46 | 1 | 28.22% |
+
+The historical lead's sampled recall did not transfer to the wider dev cohort. The recent context recipe led the replay and informed the first new fit pair, which holds balanced context at 5,000 tokens and compares hard-negative weights 8 and 3. [Paired replay evidence](../../out/experiments/l25-campaign-20261203/rust/)
+
+### Balanced context and hard-negative weights
+
+Both fits used the same 1,497 malware and 15,000 benign training rows, a 20% hard-negative fraction, depth 3, and balanced context capped at 5,000 words. On the refreshed full dev cohort, the 8× recipe (`10794226290186a1`) caught 62 of 163 malware at one FP, or **38.04%**, and caught 53 at zero FPs. The 3× recipe (`f3948bbafdfd4d39`) caught one at zero FPs. Deployed caught 35 at one FP. Two of 15 new fits completed. [Full dev reports](../../out/experiments/l25-campaign-20261203/rust/hnm/)
+
+The third fit (`1d11cdd8524ae9c3`) doubled the training cap with context and 8× hard-negative weighting fixed. It caught 56 of 163 (34.36%) at one FP, versus 62 of 163 (38.04%) for the prior fit on the same dev rows. The 30,000-cap balanced-context recipe remains the lead. [Larger-slice comparison](../../out/experiments/l25-campaign-20261203/rust/larger/)
+In a later full-dev replay the 8× hard-negative context recipe recovered 62 of 163 malware. The historical quadgram-enabled recipe `8a1a7e05cb20ca07` recovered 48, its feature-off companion recovered 28, and the published artifact recovered 35. Each used one FP across 45,767 benign rows. The quadgram arm emitted 1,012 columns in that feature family. All observed FPs in this replay were from the 830 benign files with a standalone report. [Paired artifacts and capture profile](../../out/experiments/l25-campaign-20261203/rust/capture_replay/)
+
+### Quadgrams with balanced context and hard negatives
+
+The matched pair held the 30,000 training cap, 5,000 balanced context tokens, and 8× hard-negative weight fixed. The arm with verified quadgram columns (`3f53e6be9dc9a42e`) caught 2 of 163 malware (1.23%) at zero FPs. Its matched control (`22a2deb4d944f76d`) caught 44 (26.99%) at one FP. Both are saved for research. The earlier 62-detection context recipe remains the full-dev lead after five fits. [Paired report and training provenance](../../out/experiments/l25-campaign-20261203/rust/context_quadgrams/)
+
+The 62-detection recipe's training slice used standalone reports for 1,479 of 1,497 malware and 226 of 15,000 benign files. The full training split has 4,459 benign files with standalone reports. The follow-up replaced 1,274 member-report benign rows with standalone-report benign rows while preserving class totals and the evaluation cohort. The control (`4fa2c28e84714e20`) caught 59 of 163 (36.20%) at one FP. The resampled fit (`9c881cab7a2e7a4d`) caught none within the allowance. Four standalone benign files scored at or above its highest-scoring malware. Both results and the hashed training selections are saved for research. Seven of 15 fits have completed. [Training support audit](../../out/experiments/l25-campaign-20261203/rust/capture-training-support.json) · [Paired reports and selections](../../out/experiments/l25-campaign-20261203/rust/capture_sampling/)

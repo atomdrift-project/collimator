@@ -497,3 +497,28 @@ def test_old_report_stub_is_a_molecule_only_report():
     assert data._molecule_only({"f": "H2", "x": 3})
     assert data._molecule_only({"x": 1})
     assert not data._molecule_only({"f": "H2", "x": 3, "ts": [{"i": "t", "l": 2}]})
+
+
+def test_snapshot_max_id_is_the_newest_usable_row() -> None:
+    from collimator.data import snapshot_max_id
+
+    db = _create_test_db([
+        (_sha("a"), "bad", _minimal_report()),
+        (_sha("b"), "good", _minimal_report()),
+        {"sha256": _sha("c"), "label": "bad", "report": _minimal_report(), "conflict": True},
+        (_sha("d"), "unknown", _minimal_report()),
+        (_sha("e"), "good", None),
+    ])
+    try:
+        with sqlite3.connect(db) as conn:
+            usable = conn.execute("SELECT id FROM samples WHERE sha256 = ?", (bytes.fromhex(_sha("b")),)).fetchone()[0]
+            newest = conn.execute("SELECT max(id) FROM samples").fetchone()[0]
+        assert newest > usable
+        assert snapshot_max_id(db) == usable
+    finally:
+        db.unlink()
+    empty = _create_test_db([])
+    try:
+        assert snapshot_max_id(empty) == 0
+    finally:
+        empty.unlink()

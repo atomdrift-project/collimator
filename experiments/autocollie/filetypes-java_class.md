@@ -1269,3 +1269,7 @@ Rejected before run:
 
 </details>
 
+## December 3 L25 campaign
+
+On 1,634 malware and 186,144 benign dev samples, the deployed model scored 27.72% at one FP. The old rule/subsample screen leader `a4a1370cfce83169` scored 2.08%, and the old depth-2 rule model `0e342c540351a152` scored 8.14%. A 120,000-cap matched fit reached 20.56% (`b53385f6afacdf73`). Its sparse hard-negative arm reached 0.18% (`b04c5dfe04fa31c3`). All used one FP. Both new fits are recorded as research only. [Historical replays](../../out/experiments/l25-campaign-20261203/java_class/replay/) · [Matched fits](../../out/experiments/l25-campaign-20261203/java_class/hnm/)
+

@@ -192,7 +192,7 @@ run_experiment filetypes/package.json package_json_kv_fields \
   EXP_FORMAT_HINTS=1 EXP_EMBER_LITE_FEATURES=1 EXP_EXTENDED_METRICS=1 \
   COLLIMATOR_METRIC_MIN_FREQ_PCT=0
 
-run_experiment filetypes/pkg-info pkg_info_kv_metadata \
+run_experiment filetypes/pkg_info pkg_info_kv_metadata \
   EXP_FORMAT_HINTS=1 EXP_EMBER_LITE_FEATURES=1 EXP_TAXONOMY_FEATURES=1 \
   COLLIMATOR_METRIC_MIN_FREQ_PCT=0
 
@@ -212,7 +212,7 @@ run_experiment filetypes/pdf pdf_doc_kv_entropy \
   EXP_FORMAT_HINTS=1 EXP_EMBER_LITE_FEATURES=1 COLLIMATOR_METRIC_MIN_FREQ_PCT=0 \
   EXP_EXTENDED_METRICS=1
 
-run_experiment filetypes/ole ole_documents_kv \
+run_experiment filetypes/ole_doc ole_documents_kv \
   EXP_FORMAT_HINTS=1 EXP_EMBER_LITE_FEATURES=1 EXP_TAXONOMY_FEATURES=1 \
   COLLIMATOR_METRIC_MIN_FREQ_PCT=0
 

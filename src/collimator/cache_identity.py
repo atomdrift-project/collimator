@@ -64,6 +64,35 @@ def database_revision(db: Path | str) -> str:
     return h.hexdigest()
 
 
+def pipeline_version() -> str:
+    """The operator-controlled number that stands in for 'the scoring code changed'.
+
+    Bump PIPELINE_VERSION (repo root) when a change alters what a cached score would
+    be; editing code alone never discards hours of finished scoring.
+    """
+    try:
+        return (Path(__file__).resolve().parents[2] / "PIPELINE_VERSION").read_text().split()[0]
+    except (OSError, IndexError):
+        return "unversioned"
+
+
+def pinned_corpus_identity(db: Path | str) -> str:
+    """Which corpus a pinned run scores, not which writes the live database has seen.
+
+    database_revision() changes whenever anything commits, so on a replica applying
+    changes it is different on every restart and no score cache could survive one.
+    A run is pinned to a snapshot max_id that callers compare separately, and rows
+    below the pin that change later are tolerated, exactly as they are within a run.
+    """
+    h = hashlib.sha256(data.SAMPLE_PREDICATE.encode())
+    if data._is_pg(db):
+        with data._connect(db) as conn:
+            h.update(conn.execute("SELECT current_database()").fetchone()[0].encode())
+    else:
+        h.update(str(Path(db).resolve()).encode())
+    return h.hexdigest()
+
+
 def evaluation_hasher(db: Path | str):
     """Combine fixed-size row digests in sorted ID order, across any batch size."""
     h = hashlib.sha256(b"evaluation-v2\n")

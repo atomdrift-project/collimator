@@ -381,15 +381,21 @@ allocations. Memory budgets use GiB.
 
 Nightly keeps an unfinished run's snapshot in `out/nightly/resume/snapshot`.
 Run `make nightly` again after an interruption to continue that snapshot.
-Completed training and OOF scoring stages are reused only when their source,
-configuration, artifact dependencies, and output hashes still match. The pin
+Completed training and OOF scoring stages are reused only when their pipeline
+version (`PIPELINE_VERSION`), configuration, artifact dependencies, and model
+output hashes still match. Editing code does not discard finished work: bump
+`PIPELINE_VERSION` when a change alters what finished stages would learn. Files
+that later stages add to a bundle (calibration scores, `specialists.json`) and
+routes listed in `retired-auxiliaries.json` are ignored by those hashes. The pin
 bounds row IDs; it does not freeze the live corpus. Completed stages remain
 reusable when rows below the pin change. There is no full-corpus checksum at
 startup or publication. Calibration and publication gates run again using
 production-model scores; reused OOF scores are diagnostics from completed work.
 Partial-work recovery still validates its selected inputs, as described below.
 Use `NIGHTLY_FRESH=1 make nightly` to select a new snapshot instead, or
-`AZOTH_PIPELINE_RESUME=0` to rerun pipeline stages.
+`AZOTH_PIPELINE_RESUME=0` to rerun pipeline stages. Publication rescoring every
+route is deliberate; `NIGHTLY_REUSE_SCORES=1` instead resumes a failed calibrate
+stage of the same snapshot with the route scores it already finished.
 
 For fresh performance iterations, `make azoth-profile` runs the full production
 and two-fold pipeline on approximately **1% of canonical hashes**. The first
@@ -542,9 +548,12 @@ candidates in descending malware frequency and lexical tie order, then checks
 their benign prevalence with a small in-memory index in each worker. Once the
 requested number of candidates survives, unseen candidates cannot displace
 them. Candidates that have not been checked are never treated as benign-free.
-All selected training rows still contribute discovery counts, and every benign
-row is checked for each shortlist. This changes the evaluation order, not the
-frequency thresholds, final vocabulary size, or training sample size.
+All selected training rows still contribute discovery counts. The benign
+ceiling is a fraction (`COLLIMATOR_TRIGRAM_MAX_BENIGN_FRAC`), so each shortlist
+is checked against a stable sample of at most 50,000 benign rows, which measures
+a 1% prevalence to within 0.1 percentage points; routes with fewer benign rows,
+or a fraction of 0, check every benign row. The sample is a bottom-k hash of row
+IDs, so it does not reshuffle as the corpus grows.
 Pages start at 4,096 candidates and double up to a 65,536-candidate memory bound.
 After four unsuccessful pages, filtering falls back to the exhaustive method;
 the transition clears prior subset counts atomically to prevent double-counting.
@@ -638,8 +647,9 @@ rechecks memory headroom throughout extraction; clean, inactive matrix pages are
 reclaimable, while dirty pages and live allocations remain charged. Outer batch
 boundaries and row order stay unchanged. Progress logs include rows, nonzeros,
 written bytes, and throughput. Wait logs identify the blocking batch's row IDs,
-completed followers, and cgroup pressure counters. Worker stack dumps repeat
-after 120 seconds in a batch (`COLLIMATOR_EXTRACTION_STALL_SECONDS`; zero disables).
+completed followers, and cgroup pressure counters. Worker stack dumps can repeat
+after a set number of seconds in a batch (`COLLIMATOR_EXTRACTION_STALL_SECONDS`; off by default,
+because the dump from a second thread crashed workers in libpython).
 These changes preserve full-corpus coverage and all deployment gates. Score
 reuse still requires matching models, features, and corpus identity; database
 writes or a PostgreSQL restart can therefore require fresh scoring even for
@@ -791,6 +801,17 @@ without a deadline by default, logging the fit estimate, current headroom,
 outstanding reservations and host reserve. `COLLIMATOR_FIT_WAIT_SECONDS=0`
 means unlimited waiting; a positive value opts into a deadline. Waiting never
 forces an allocation beyond the measured budget.
+
+The static estimate (2 GiB + 3.5x the matrix for a CV fit, 2.5x for a single
+fit, plus histogram space) runs high: the prod general fit of 2026-12-01 was
+budgeted 118.5 GiB and returned 39.4 GiB when it finished. Every finished fit
+therefore logs its measured peak (`fit peak: ...`, from the process's peak RSS)
+and appends it to `out/cache/fit-history.jsonl`. Once three fits of the same
+kind with at least 0.5 GiB matrices are on record, the multiplier becomes the
+largest per-GiB peak among the last 20 of them times 1.25, never above the
+static default and never below 1.0. `COLLIMATOR_FIT_HISTORY_FILE` names
+another file; an empty value turns recording and learning off. Delete the file
+to return to the static estimate.
 
 For fit admission, the pipeline identifies the build runner via
 `COLLIMATOR_FIT_BOUNDED_CGROUPS` (colon-separated cgroup directories). When

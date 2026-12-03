@@ -336,7 +336,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", default="postgres://hopper@localhost:5432/hopper")
     parser.add_argument("--max-id", type=int, default=6309383805)
-    parser.add_argument("--source", type=Path, default=Path("out/models/azoth/filegroups/portable"))
+    parser.add_argument("--source", type=Path, default=Path("out/models/azoth/filegroups/bytecode"))
     parser.add_argument("--output", type=Path, default=Path("out/experiments/portable-stability-20261027"))
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--threads", type=int, default=8)

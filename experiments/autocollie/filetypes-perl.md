@@ -476,3 +476,39 @@ Rejected before run:
 
 </details>
 
+## Cycle `20261202T233644-filetypes-perl` — 2026-12-02T23:36:44Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `1d5ff2783705ea55` | inherit_from_filetypes_chm_8d95e629 | ok | 0.9562 | 0.9997 | 0.8824 | 34 | [log](out/autocollie/runs/2026-12-02T23-40-13_20261202T233644-filetypes-perl_inherit_from_filetypes_chm_8d95e629.log) |
+| `0d92fa8cee2058c6` | max_delta_step_10_reg_lambda_3 | ok | 0.8859 | 0.9814 | 0.8421 | 15 | [log](out/autocollie/runs/2026-12-02T23-40-55_20261202T233644-filetypes-perl_max_delta_step_10_reg_lambda_3.log) |
+| `724caff1c652cf7f` | max_delta_step_10_reg_lambda_3_seedsearch_3 | ok | 0.8859 | 0.9814 | 0.8421 | 3 | [log](out/autocollie/runs/2026-12-02T23-41-14_20261202T233644-filetypes-perl_max_delta_step_10_reg_lambda_3_seedsearch_3.log) |
+| `c2ab16839d590689` | max_delta_step_10_reg_lambda_3_min_child_samples_50 | ok | 0.8841 | 0.9919 | 0.8776 | 2 | [log](out/autocollie/runs/2026-12-02T23-41-21_20261202T233644-filetypes-perl_max_delta_step_10_reg_lambda_3_min_child_samples_50.log) |
+| `6fd44e49cba8f071` | max_delta_step_10_reg_lambda_3_num_leaves_128 | ok | 0.8859 | 0.9814 | 0.8421 | 2 | [log](out/autocollie/runs/2026-12-02T23-41-26_20261202T233644-filetypes-perl_max_delta_step_10_reg_lambda_3_num_leaves_128.log) |
+| `645e317f75fe6de8` | max_delta_step_10_reg_lambda_3_learning_rate_003 | ok | 0.8763 | 0.9844 | 0.8043 | 2 | [log](out/autocollie/runs/2026-12-02T23-41-32_20261202T233644-filetypes-perl_max_delta_step_10_reg_lambda_3_learning_rate_003.log) |
+| `8c075e2ed1429dd0` | max_delta_step_10_reg_lambda_3_scale_pos_weight_2 | ok | 0.8818 | 0.9817 | 0.8542 | 1 | [log](out/autocollie/runs/2026-12-02T23-41-37_20261202T233644-filetypes-perl_max_delta_step_10_reg_lambda_3_scale_pos_weight_2.log) |
+| `edb27eb21f46e90b` | max_delta_step_10_reg_lambda_3_hard_negative_02 | ok | 0.9016 | 0.9954 | 0.8172 | 2 | [log](out/autocollie/runs/2026-12-02T23-41-42_20261202T233644-filetypes-perl_max_delta_step_10_reg_lambda_3_hard_negative_02.log) |
+| `0d92fa8cee2058c6` | max_delta_step_10_reg_lambda_3_subsample_08 | dup | 0.8859 | 0.9814 | 0.8421 | 1 | [log](out/autocollie/runs/2026-12-02T23-41-48_20261202T233644-filetypes-perl_max_delta_step_10_reg_lambda_3_subsample_08.log) |
+| `0d92fa8cee2058c6` | max_delta_step_10_reg_lambda_3_col_sample_08 | dup | 0.8859 | 0.9814 | 0.8421 | 1 | [log](out/autocollie/runs/2026-12-02T23-41-53_20261202T233644-filetypes-perl_max_delta_step_10_reg_lambda_3_col_sample_08.log) |
+| `5cd4f5abc49e6a77` | max_delta_step_10_reg_lambda_3_gamma_01 | ok | 0.8841 | 0.9817 | 0.8298 | 2 | [log](out/autocollie/runs/2026-12-02T23-41-58_20261202T233644-filetypes-perl_max_delta_step_10_reg_lambda_3_gamma_01.log) |
+| `3485732c695a6fbb` | max_delta_step_10_reg_lambda_3_reg_alpha_05 | ok | 0.8845 | 0.9801 | 0.8298 | 1 | [log](out/autocollie/runs/2026-12-02T23-42-03_20261202T233644-filetypes-perl_max_delta_step_10_reg_lambda_3_reg_alpha_05.log) |
+| `f75e0157a0e661c7` | max_delta_step_10_reg_lambda_3_min_child_weight_1 | ok | 0.8929 | 0.9812 | 0.8421 | 2 | [log](out/autocollie/runs/2026-12-02T23-42-09_20261202T233644-filetypes-perl_max_delta_step_10_reg_lambda_3_min_child_weight_1.log) |
+
+<details><summary>Spec details</summary>
+
+- **`inherit_from_filetypes_chm_8d95e629`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=5 …` — Sister-route inheritance from filetypes/chm (key=8d95e6298a235cea, recall_at_50_per_100M=1.0000). Tries a known-working config from a related route before letting the LLM propose novel knob combinations.
+- **`max_delta_step_10_reg_lambda_3`** `EXP_MAX_DELTA_STEP=10 EXP_MAX_TEST_SAMPLES=20000 EXP_REG_LAMBDA=3 EXP_TRAIN_SAMPLES=30000` — Combines the two strongest independent training levers (max_delta_step=10 and reg_lambda=3) to test if their regularization effects are additive for improving L25 recall beyond 0.8148.
+- **`max_delta_step_10_reg_lambda_3_seedsearch_3`** `EXP_MAX_DELTA_STEP=10 EXP_MAX_TEST_SAMPLES=20000 EXP_REG_LAMBDA=3 EXP_SEED_SEARCH_K=3 EXP_TRAIN_SAMPLES=30000` — Applies seed search to the combined max_delta_step=10 and reg_lambda=3 configuration to mitigate seed variance and potentially stabilize the high recall observed in single-seed runs.
+- **`max_delta_step_10_reg_lambda_3_min_child_samples_50`** `EXP_MAX_DELTA_STEP=10 EXP_MAX_TEST_SAMPLES=20000 EXP_MIN_CHILD_SAMPLES=50 EXP_REG_LAMBDA=3 EXP_TRAIN_SAMPLES=30000` — Tests if reducing min_child_samples to 50 allows the model to fit more specific patterns when combined with the strong regularization of max_delta_step=10 and reg_lambda=3, aiming to boost L25 recall.
+- **`max_delta_step_10_reg_lambda_3_num_leaves_128`** `EXP_MAX_DELTA_STEP=10 EXP_MAX_TEST_SAMPLES=20000 EXP_NUM_LEAVES=128 EXP_REG_LAMBDA=3 EXP_TRAIN_SAMPLES=30000` — Increases num_leaves to 128 to allow more complex decision boundaries while maintaining the stability of max_delta_step=10 and reg_lambda=3, targeting higher L25 recall.
+- **`max_delta_step_10_reg_lambda_3_learning_rate_003`** `EXP_LEARNING_RATE=0.03 EXP_MAX_DELTA_STEP=10 EXP_MAX_TEST_SAMPLES=20000 EXP_REG_LAMBDA=3 EXP_TRAIN_SAMPLES=30000` — Lowers learning rate to 0.03 to refine the boosting process with the strong regularization settings, potentially improving generalization and L25 recall on the dev set.
+- **`max_delta_step_10_reg_lambda_3_scale_pos_weight_2`** `EXP_MAX_DELTA_STEP=10 EXP_MAX_TEST_SAMPLES=20000 EXP_REG_LAMBDA=3 EXP_SCALE_POS_WEIGHT_MULT=2 EXP_TRAIN_SAMPLES=30000` — Increases scale_pos_weight_mult to 2 to further upweight the minority malware class, testing if this improves L25 recall when combined with the stable max_delta_step and reg_lambda settings.
+- **`max_delta_step_10_reg_lambda_3_hard_negative_02`** `EXP_HARD_NEGATIVE_FRACTION=0.2 EXP_HARD_NEGATIVE_WEIGHT=5 EXP_MAX_DELTA_STEP=10 EXP_MAX_TEST_SAMPLES=20000 EXP_REG_LAMBDA=3 EXP_TRAIN_SAMPLES=30000` — Introduces hard negative mining with a 0.2 fraction to focus the model on difficult benign examples, aiming to reduce false positives and improve L25 recall under the fixed budget.
+- **`max_delta_step_10_reg_lambda_3_subsample_08`** `EXP_MAX_DELTA_STEP=10 EXP_MAX_TEST_SAMPLES=20000 EXP_REG_LAMBDA=3 EXP_SUBSAMPLE=0.8 EXP_TRAIN_SAMPLES=30000` — Applies row subsampling at 0.8 to introduce stochasticity and potentially improve generalization, testing if this boosts L25 recall with the strong regularization baseline.
+- **`max_delta_step_10_reg_lambda_3_col_sample_08`** `EXP_COLSAMPLE_BYTREE=0.8 EXP_MAX_DELTA_STEP=10 EXP_MAX_TEST_SAMPLES=20000 EXP_REG_LAMBDA=3 EXP_TRAIN_SAMPLES=30000` — Applies column subsampling at 0.8 to decorrelate features and reduce overfitting, aiming to improve L25 recall by focusing on the most informative feature subsets.
+- **`max_delta_step_10_reg_lambda_3_gamma_01`** `EXP_GAMMA=0.1 EXP_MAX_DELTA_STEP=10 EXP_MAX_TEST_SAMPLES=20000 EXP_REG_LAMBDA=3 EXP_TRAIN_SAMPLES=30000` — Sets gamma to 0.1 to require a minimum gain for splits, pruning less useful branches and potentially improving L25 recall by reducing noise in the tree structure.
+- **`max_delta_step_10_reg_lambda_3_reg_alpha_05`** `EXP_MAX_DELTA_STEP=10 EXP_MAX_TEST_SAMPLES=20000 EXP_REG_ALPHA=0.5 EXP_REG_LAMBDA=3 EXP_TRAIN_SAMPLES=30000` — Adds L1 regularization with reg_alpha=0.5 to promote sparsity in the model, testing if this improves L25 recall by selecting a more robust subset of features.
+- **`max_delta_step_10_reg_lambda_3_min_child_weight_1`** `EXP_MAX_DELTA_STEP=10 EXP_MAX_TEST_SAMPLES=20000 EXP_MIN_CHILD_WEIGHT=1 EXP_REG_LAMBDA=3 EXP_TRAIN_SAMPLES=30000` — Sets min_child_weight to 1 to control the minimum sum of instance weight in a leaf, testing if this improves L25 recall by preventing overfitting to small, noisy subsets.
+
+</details>
+

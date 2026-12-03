@@ -732,7 +732,8 @@ azoth-profile: venv check-db
 # it per chain, and $(WORKERS) here is the resolved value whether it came from
 # the environment, the command line, or the nproc default — none of which the
 # script could see on its own when the setting arrived via MAKEFLAGS.
-azoth-publish-train: venv check-db
+azoth-publish-train: AUTOCOLLIE_RESEARCH_RUNS_DIR = $(AZOTH_AUTOCOLLIE_RUNS_DIR)
+azoth-publish-train: venv check-db autocollie-import-package-research
 	@echo "azoth-publish-train: starting full k=2 OOF run (general + specialists)."
 	@echo "  3x general + 3x specialists (folds skip benchmark) + OOF merge/route-scores + calibrate + deploy."
 	@# Read once: edits during hours of training must not shift Bash's file offset.
@@ -896,17 +897,9 @@ _azoth-train: azoth-general
 # loudly instead of silently leaving stale SHAP behind. Uses the first seed per
 # route — global importance is stable across seeds.
 AZOTH_SHAP_SCAN_LIMIT ?= 10000
+AZOTH_SHAP_PARALLEL ?= 6
 azoth-shap: venv check-db
-	@for d in $(AZOTH_ROOT)/general $(AZOTH_ROOT)/filegroups/* $(AZOTH_ROOT)/filetypes/*; do \
-		[ -d "$$d" ] || continue; \
-		[ -f "$$d/feature_spec.json" ] || continue; \
-		m="$$d/models/seed_42.txt"; [ -f "$$m" ] || m="$$d/model.txt"; \
-		if [ ! -f "$$m" ]; then echo "azoth-shap: skip $$d (no .txt booster)"; continue; fi; \
-		echo "azoth-shap: $$d"; \
-		$(PYTHON) -m collimator explain --db $(DB) --model "$$m" \
-			--spec "$$d/feature_spec.json" --output "$$d" \
-			--scan-limit $(AZOTH_SHAP_SCAN_LIMIT) || exit 1; \
-	done
+	scripts/azoth_shap_all.sh "$(AZOTH_ROOT)" "$(DB)" "$(AZOTH_SHAP_SCAN_LIMIT)" "$(AZOTH_SHAP_PARALLEL)" "$(PYTHON)"
 	@echo "azoth-shap: wrote per-route shap_importance.json under $(AZOTH_ROOT) (kept in out/, not staged into deploy)"
 
 evaluate: venv check-db
@@ -1764,7 +1757,7 @@ azoth-ship-bundle: venv
 	  ( cd $(LITMUS_DIR) && SCAN_MODELS_DIR="$$_STAGE" cargo test --release --test scan_no_deadlock -- --ignored ) && \
 	  $(PYTHON) scripts/verify_azoth_litmus_runtime.py --litmus-dir $(LITMUS_DIR) --models-dir "$$_STAGE" --required-model az/native --required-model az/elf && \
 	  echo "Running litmus validate (fatal feature-layout + benign-corpus gate) against staged copy..." && \
-	  ( cd $(LITMUS_DIR) && SCAN_MODELS_DIR="$$_STAGE" cargo run --release -- validate --analyze local --no-update ) && \
+	  ( cd $(LITMUS_DIR) && SCAN_MODELS_DIR="$$_STAGE" cargo run --release -- validate --local --no-update ) && \
 	  echo "Checking deploy tuning goal agreement (collimator / bundle / litmus)..." && \
 	  $(PYTHON) scripts/check_severity_level_sync.py --staged "$$_STAGE" --litmus-dir $(LITMUS_DIR) && \
 	  _NOW=$$(md5sum "$$_STAGE/config.json" | cut -d' ' -f1) && \
@@ -1790,7 +1783,7 @@ azoth-ship-bundle: venv
 	    exit 1; \
 	  fi && \
 	  echo "Running litmus default deployed-model check..." && \
-	  ( cd $(LITMUS_DIR) && cargo run --release -- --format json --show all scan /bin/ls --analyze local --no-update ) && \
+	  ( cd $(LITMUS_DIR) && cargo run --release -- --format json --show all --local --no-update path /bin/ls ) && \
 	  echo "Deployed azoth ensemble bundle to $(AZOTH_DEPLOY_DIR)"
 
 # Legacy single-model false/near reports. Source generation is bumped by
@@ -1989,6 +1982,9 @@ TRIAGE_SCOPE      ?= ensemble,specialists,filegroups
 # Optional comma-separated filter, e.g. TRIAGE_FILETYPES=html,npm,tar.
 TRIAGE_FILETYPES  ?=
 TRIAGE_FILETYPES_ARG = $(if $(TRIAGE_FILETYPES),--filetypes "$(TRIAGE_FILETYPES)",)
+# TRIAGE_KEEP_OTHERS=1 replaces only the filetype folders of this run and keeps the
+# others, e.g. `make triage TRIAGE_FILETYPES=javascript TOP=1000 TRIAGE_KEEP_OTHERS=1`.
+TRIAGE_KEEP_OTHERS_ARG = $(if $(TRIAGE_KEEP_OTHERS),--keep-other-filetypes,)
 # No cutoff: every filetype yields its top-N most label-discordant files,
 # ranked by margin. TRIAGE_LEVEL is only the reference the margin is measured
 # against (L50: one calibration FP plus 49 extrapolated FP per 100M), NOT a membership
@@ -2037,6 +2033,7 @@ triage-good: venv
 		--output-dir $(TRIAGE_DIR)/mislabeled-good \
 		--samples-dir $(SAMPLES_DIR) \
 		--kind false-positives \
+		$(TRIAGE_KEEP_OTHERS_ARG) \
 		--group-by-filetype --top $(TRIAGE_TOP)
 
 # triage-bad: per filetype, the top-$(TRIAGE_TOP) malware the ensemble most
@@ -2056,6 +2053,7 @@ triage-bad: venv
 		--output-dir $(TRIAGE_DIR)/mislabeled-bad \
 		--samples-dir $(SAMPLES_DIR) \
 		--kind false-negatives \
+		$(TRIAGE_KEEP_OTHERS_ARG) \
 		--group-by-filetype --top $(TRIAGE_TOP)
 
 near-false-positives-triage: near-false-positives
@@ -2382,7 +2380,15 @@ autocollie-build:
 	@mkdir -p $(AUTOCOLLIE_DIR)/bin
 	go -C $(AUTOCOLLIE_DIR) build -o bin/autocollie ./cmd/autocollie
 
-autocollie-dryrun: autocollie-build
+# Restore the archived L25 research before training or screening.
+# A newly restored record is ineligible for automatic nightly recipe selection.
+AUTOCOLLIE_RESEARCH_RUNS_DIR ?= out/experiments/azoth/runs
+.PHONY: autocollie-import-package-research
+autocollie-import-package-research: venv
+	$(if $(strip $(AUTOCOLLIE_RESEARCH_RUNS_DIR)),$(PYTHON) scripts/autocollie_import_package_research.py --runs-dir "$(AUTOCOLLIE_RESEARCH_RUNS_DIR)" \
+		--source experiments/autocollie/package-l25-history.json --source experiments/autocollie/azoth-l25-history.json,@:)
+
+autocollie-dryrun: autocollie-build autocollie-import-package-research
 	@test -n "$(ROUTES)" || { echo "error: set ROUTES=route1,route2 (or ROUTE=route)"; exit 1; }
 	$(AUTOCOLLIE_BIN) dryrun \
 		--collimator $(CURDIR) \
@@ -2392,7 +2398,7 @@ autocollie-dryrun: autocollie-build
 		--experiments $(EXPERIMENTS)
 
 autocollie-screen: ROUTE_CONCURRENCY = 2
-autocollie-screen: venv check-db autocollie-build
+autocollie-screen: venv check-db autocollie-build autocollie-import-package-research
 	@test -n "$(ROUTES)" || { echo "error: set ROUTES=route1,route2 (or ROUTE=route)"; exit 1; }
 	$(AUTOCOLLIE_BIN) screen \
 		--collimator $(CURDIR) \
@@ -2528,7 +2534,7 @@ autocollie-promote: venv check-db autocollie-build
 # REPLAY_SCREEN_ONLY=1 stops after the fresh screen for a bounded live check.
 # Resolve the baseline for replay and sweep: candidate cloning uses cp -a,
 # which would copy AZOTH_ROOT's symlink and let candidate writes alter the run.
-autocollie-replay: venv check-db autocollie-build
+autocollie-replay: venv check-db autocollie-build autocollie-import-package-research
 	@test -n "$(KEY)" || { echo "error: set KEY=<16-hex historical experiment_key>"; exit 1; }
 	$(AUTOCOLLIE_BIN) replay \
 		--collimator $(CURDIR) \
@@ -2553,7 +2559,7 @@ autocollie-replay: venv check-db autocollie-build
 PASSES ?= 1
 AUTO_ROUTES ?=
 SHUFFLE_ROUTES ?=
-autocollie: venv check-db autocollie-build
+autocollie: venv check-db autocollie-build autocollie-import-package-research
 	@test -n "$(ROUTES)$(AUTO_ROUTES)$(TOP)$(SHUFFLE_ROUTES)" || { echo "error: set ROUTES=route1,route2 (or AUTO_ROUTES=N / TOP=N for top-N weakest, or SHUFFLE_ROUTES=1 for every known route). For a directed knob sweep: TRY=<knob> TOP=N (e.g. TRY=severity_fractions TOP=3)"; exit 1; }
 	$(AUTOCOLLIE_BIN) auto \
 		--collimator $(CURDIR) \

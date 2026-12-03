@@ -23,6 +23,22 @@ def _read(path: Path) -> dict:
     return json.loads(path.read_text())
 
 
+# Auxiliaries are carried forward from the previous deployed bundle's config.json, so
+# an unused one would travel (and be rescored every night) forever. Naming it here
+# ends that: it is dropped from the routing, never copied, and its directory is
+# cleaned by the next training run.
+# It lives at the repo root, not in model-configs/: every stage receipt hashes that
+# directory, so a file there would make a resume rerun (and wipe) finished stages.
+RETIRED_AUXILIARIES = Path("retired-auxiliaries.json")
+
+
+def _retired() -> set[str]:
+    try:
+        return set(json.loads(RETIRED_AUXILIARIES.read_text())["routes"])
+    except FileNotFoundError:
+        return set()
+
+
 def _scopes(config: dict) -> tuple[list[str], dict[str, list[str]]]:
     global_routes = config.get("global_auxiliary_routes", [])
     scoped = config.get("filetype_auxiliary_routes", {})
@@ -39,7 +55,9 @@ def _scopes(config: dict) -> tuple[list[str], dict[str, list[str]]]:
                 raise ValueError("retained auxiliaries must be named filegroups")
     if any(not isinstance(ft, str) or not ft for ft in scoped):
         raise ValueError("invalid auxiliary filetype scope")
-    return global_routes, scoped
+    retired = _retired()
+    kept = {ft: [n for n in names if n not in retired] for ft, names in scoped.items()}
+    return [n for n in global_routes if n not in retired], {ft: n for ft, n in kept.items() if n}
 
 
 def _identity(directory: Path) -> dict:
@@ -210,10 +228,12 @@ def prepare(
     if check_only:
         return fields
     summary = _read(summary_path)
+    retired = _retired()
     kept = [
         row
         for row in summary["results"]
-        if not (row.get("kind") == "filegroup" and "filegroups/" + str(row.get("name")) in planned)
+        if not (row.get("kind") == "filegroup"
+                and "filegroups/" + str(row.get("name")) in set(planned) | retired)
     ]
     for name, (artifact, identity, _) in sorted(planned.items()):
         _copy_artifacts(artifact, root / name, identity)

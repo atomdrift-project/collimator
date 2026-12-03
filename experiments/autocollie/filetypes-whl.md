@@ -533,3 +533,21 @@ Rejected before run:
 
 </details>
 
+## Cycle `20261203T014403-filetypes-whl` — 2026-12-03T01:44:03Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `7da320b9d470b211` | try_min_sample_score_3_min_malware_score_4 | ok | 0.9077 | 0.9833 | 0.8428 | 4821 | [log](out/autocollie/runs/2026-12-03T01-45-25_20261203T014403-filetypes-whl_try_min_sample_score_3_min_malware_score_4.log) |
+| `85acb31fbcddd352` | try_min_sample_score_3_min_malware_score_0 | ok | 0.9334 | 0.9910 | 0.8685 | 4688 | [log](out/autocollie/runs/2026-12-03T03-21-50_20261203T014403-filetypes-whl_try_min_sample_score_3_min_malware_score_0.log) |
+| `e09b2feeb0200113` | try_min_sample_score_0_min_malware_score_4 | ok | 0.9088 | 0.9826 | 0.8443 | 4117 | [log](out/autocollie/runs/2026-12-03T04-54-51_20261203T014403-filetypes-whl_try_min_sample_score_0_min_malware_score_4.log) |
+| `0f2e1d896689488a` | try_min_sample_score_0_min_malware_score_0 | ok | 0.9365 | 0.9917 | 0.8641 | 4775 | [log](out/autocollie/runs/2026-12-03T06-14-38_20261203T014403-filetypes-whl_try_min_sample_score_0_min_malware_score_0.log) |
+
+<details><summary>Spec details</summary>
+
+- **`try_min_sample_score_3_min_malware_score_4`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 …` — Directed knob trial (--try-knobs=min_sample_score=3,min_malware_score=4): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+- **`try_min_sample_score_3_min_malware_score_0`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 …` — Directed knob trial (--try-knobs=min_sample_score=3,min_malware_score=0): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+- **`try_min_sample_score_0_min_malware_score_4`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 …` — Directed knob trial (--try-knobs=min_sample_score=0,min_malware_score=4): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+- **`try_min_sample_score_0_min_malware_score_0`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 …` — Directed knob trial (--try-knobs=min_sample_score=0,min_malware_score=0): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+
+</details>
+

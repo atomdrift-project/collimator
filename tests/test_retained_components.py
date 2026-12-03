@@ -107,6 +107,37 @@ def test_cold_retention_preserves_members_environment_and_full_source_scope(tmp_
     assert len(json.loads(summary.read_text())["results"]) == 2
 
 
+def test_retired_auxiliaries_are_dropped_from_routing_and_never_copied(tmp_path, monkeypatch):
+    source, target = tmp_path / "previous", tmp_path / "next"
+    route, config = source_bundle(source)
+    keep = model(source, "filegroups/keep_recovery", scope=["tar"])
+    config["models"].append(keep)
+    config["filetype_auxiliary_routes"]["tar"].append("filegroups/keep_recovery")
+    config["global_auxiliary_routes"] = [route]
+    write(source / "config.json", config)
+    write(tmp_path / "retired.json", {"routes": [route]})
+    monkeypatch.setattr(retained_components, "RETIRED_AUXILIARIES", tmp_path / "retired.json")
+    summary = destination(target)
+    # An earlier run already added the now-retired route to the summary: it must go too.
+    results = json.loads(summary.read_text())
+    results["results"].append({"name": "archive_recovery", "kind": "filegroup", "retained_artifact": True})
+    summary.write_text(json.dumps(results))
+    fields = retained_components.prepare(target, summary, source)
+    assert [row["name"] for row in json.loads(summary.read_text())["results"]] == [
+        "tar", "keep_recovery"]
+    assert fields["global_auxiliary_routes"] == []
+    assert fields["filetype_auxiliary_routes"] == {"tar": ["filegroups/keep_recovery"]}
+    assert [r["route"] for r in fields["retained_components"]] == ["filegroups/keep_recovery"]
+    assert not (target / route).exists()
+    # When every auxiliary is retired there is nothing to retain at all.
+    config["filetype_auxiliary_routes"] = {"tar": [route]}
+    config["global_auxiliary_routes"] = []
+    write(source / "config.json", config)
+    assert retained_components.prepare(
+        tmp_path / "again", destination(tmp_path / "again"), source, check_only=True
+    ) == {}
+
+
 def test_preflight_validates_without_creating_target(tmp_path):
     source, target = tmp_path / "previous", tmp_path / "next"
     source_bundle(source)

@@ -1368,3 +1368,6 @@ Rejected before run:
 
 </details>
 
+## December 3 L25 campaign
+
+Three historical candidates shared the full dev cohort of 374 malware and 43,556 benign samples. The deployed model caught 152 malware (40.64%) at one FP. The description-plus-context candidate `88f8d0cc6cd7d64e` caught 117 (31.28%) at one FP. The CHM transfer `0811078574bef45d` had scored 70.42% in its subset screen. It caught zero on full dev after Python extraction was corrected to follow the saved key-value vocabulary. The maximum leaf-output cap of 5 (`5be2c46bcdbfc327`) also caught zero. The replays consumed zero fits. [Corrected paired dev results](../../out/experiments/l25-campaign-20261203/xml/replay_kv_spec/)

@@ -245,3 +245,6 @@ Rejected before run:
 
 </details>
 
+## December 3 L25 campaign
+
+The historical 10% hard-negative ensemble `fa159d6a21a5e319` caught six of 27 full-dev malware samples at one FP among 10,138 benign samples. The incumbent and the historical cutoff-1 artifact `538513da16f66429` each caught four at one FP. At zero FPs the old hard-negative ensemble caught four, versus three deployed. Both historical run records now include the broader dev results. These comparisons used zero fits. [Paired dev results](../../out/experiments/l25-campaign-20261203/yaml/replay/)

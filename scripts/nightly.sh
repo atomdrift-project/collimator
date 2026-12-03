@@ -295,11 +295,21 @@ for attempt in 1 2 3 4 5 6; do
   sleep "$delay"
 done
 if [ -n "$snapshot" ]; then
-  printf '%s %s\n' "$db_identity" "$snapshot" > "$state_dir/snapshot.tmp" || exit 1
-  mv "$state_dir/snapshot.tmp" "$state_dir/snapshot" || exit 1
+  # Written only when the snapshot changes: its mtime is when this snapshot was
+  # taken, which prune_caches.py uses as the line between live and dead caches.
+  if [[ ! -f $state_dir/snapshot || $(<"$state_dir/snapshot") != "$db_identity $snapshot" ]]; then
+    printf '%s %s\n' "$db_identity" "$snapshot" > "$state_dir/snapshot.tmp" || exit 1
+    mv "$state_dir/snapshot.tmp" "$state_dir/snapshot" || exit 1
+  fi
   make repin PIN_TO="$snapshot" || exit 1
   export THRESHOLD_MAX_ID="$snapshot"
   export AZOTH_CHECKPOINT_DIR="$state_dir/$db_identity/$snapshot"
+  # Matrices, scratch and checkpoints of earlier snapshots can never be read
+  # again, and left alone they filled the disk (922 GB on 2026-11-27). The
+  # sweep is stopped, so nothing but this run writes caches. Never fatal.
+  echo "== prune caches of earlier snapshots =="
+  .venv/bin/python scripts/prune_caches.py "$state_dir/snapshot" "$AZOTH_CHECKPOINT_DIR" \
+    || echo "nightly($mode): cache prune failed — continuing."
   # Every stage that asks the same pinned corpus question (the three specialist
   # suites repeat ~44 passes over ~64M rows each) reads the first answer. Passes are
   # keyed by pin and filters, saved only when complete, and pruned after 3 days.

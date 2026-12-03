@@ -1168,17 +1168,19 @@ class TieredMerge:
             yield
             return
         db.commit()
-        mode = db.execute("PRAGMA journal_mode").fetchone()[0]
-        synchronous = db.execute("PRAGMA synchronous").fetchone()[0]
+        # Only main: an unqualified journal_mode applies to every attached database,
+        # and on a read-only WAL source (shared fold counts) it fails "disk I/O error".
+        mode = db.execute("PRAGMA main.journal_mode").fetchone()[0]
+        synchronous = db.execute("PRAGMA main.synchronous").fetchone()[0]
         if self.sorter_threads:
             db.execute(f"PRAGMA threads={self.sorter_threads}")
-        db.execute("PRAGMA journal_mode=OFF")
-        db.execute("PRAGMA synchronous=OFF")
+        db.execute("PRAGMA main.journal_mode=OFF")
+        db.execute("PRAGMA main.synchronous=OFF")
         try:
             yield
         finally:
-            db.execute(f"PRAGMA journal_mode={mode}")
-            db.execute(f"PRAGMA synchronous={synchronous}")
+            db.execute(f"PRAGMA main.journal_mode={mode}")
+            db.execute(f"PRAGMA main.synchronous={synchronous}")
 
     def _progress(self) -> None:
         now = time.monotonic()

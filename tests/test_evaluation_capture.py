@@ -123,3 +123,42 @@ def test_postgres_captures_report_and_version_in_one_snapshot(monkeypatch):
     assert result[1]["evaluation_digest"] == cache_identity.evaluation_row_digest(
         [1, "123", digest.hex(), "good", {k: v for k, v in result[1].items() if k != "evaluation_digest"}])
     assert result[1]["score"] == 5
+
+
+def test_row_digests_identify_exactly_which_evaluation_rows_changed(corpus, tmp_path, monkeypatch):
+    path, training, evaluation, spec = corpus
+    monkeypatch.setattr(features, "_feature_batch_size", lambda _: 17)
+    first, second = {}, {}
+    matrices = features.extract_partitioned_from_db(path, training, evaluation, spec, n_workers=1, identity=first)
+    assert len(first["test_row_digests"]) == len(first["test_row_ids"]) == len(evaluation)
+    assert first["test_row_digests"].dtype == np.dtype("<u8")
+    with sqlite3.connect(path) as conn:
+        set_report(conn, evaluation[0][0], {"risk": 11})
+    features.extract_partitioned_from_db(path, training, evaluation, spec, n_workers=1, identity=second)
+    changed = np.flatnonzero(first["test_row_digests"] != second["test_row_digests"])
+    assert changed.tolist() == [0] and first["evaluation_revision"] != second["evaluation_revision"]
+
+    # The digests survive the matrix cache, and a cache written before they existed has none.
+    cache = tmp_path / "cache"
+    experiment._save_matrix_cache(
+        cache, "d", spec, *matrices, np.array(["go"] * len(training)),
+        test_row_ids=first["test_row_ids"], evaluation_revision="r", test_row_digests=first["test_row_digests"])
+    np.testing.assert_array_equal(experiment._load_test_row_digests(cache, "d"), first["test_row_digests"])
+    experiment._save_matrix_cache(
+        cache, "legacy", spec, *matrices, np.array(["go"] * len(training)),
+        test_row_ids=first["test_row_ids"], evaluation_revision="r")
+    assert experiment._load_test_row_digests(cache, "legacy") is None
+    assert experiment._load_test_row_digests(cache, "missing") is None
+
+
+def test_run_json_digests_round_trip_and_refuse_a_misaligned_array():
+    digests = np.array([1, 2**63, 2**64 - 1], dtype="<u8")
+    packed = experiment._digests_for_json(digests, 3)
+    import base64
+    np.testing.assert_array_equal(np.frombuffer(base64.b64decode(packed), dtype="<u8"), digests)
+    assert experiment._digests_for_json(digests, 2) == ""
+    assert experiment._digests_for_json(None, 3) == ""
+    assert features.evaluation_digest_prefixes(bytes(range(32)) * 2, 2).tolist() == [
+        int.from_bytes(bytes(range(8)), "little")] * 2
+    with pytest.raises(ValueError, match="disagree"):
+        features.evaluation_digest_prefixes(b"\x00" * 31, 1)

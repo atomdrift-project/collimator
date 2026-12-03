@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .profiling import timed
 
+import base64
 import fcntl
 import hashlib
 import json
@@ -211,7 +212,8 @@ def _matrix_cache_key(
         "code_revision": cache_identity.code_revision("features"),
         "corpus": corpus_hash,
         "feature_config": cfg_dict,
-        "feature_env": feature_env,
+        "feature_env": {key: value for key, value in feature_env.items()
+                        if key != features.FEATURE_DROP_PREFIXES_ENV},
     }
     # Only add the allowlist content hash when an allowlist is actually set, so
     # configs without one keep their existing cache keys (no needless rebuild).
@@ -300,10 +302,10 @@ def _save_corpus_cache(
     sorted_train = sorted(corpus.train_samples, key=lambda s: s.row_id)
     obj = {
         "train": [{"row_id": s.row_id, "label": s.label, "is_test": s.is_test,
-                    "group_id": s.group_id, "score": s.score}
+                    "group_id": s.group_id, "score": s.score, "file_type": s.file_type}
                    for s in corpus.train_samples],
         "test": [{"row_id": s.row_id, "label": s.label, "is_test": s.is_test,
-                   "group_id": s.group_id, "score": s.score}
+                   "group_id": s.group_id, "score": s.score, "file_type": s.file_type}
                   for s in corpus.test_samples],
         "train_file_types": [
             {"row_id": s.row_id, "file_type": ft}
@@ -356,8 +358,8 @@ def _shared_nightly_corpus(cache_dir, key, db_path, selection, excluded_fold):
         captured = _load_corpus_cache(cache_dir, key)
         if captured is None:
             corpus = sample_partitioned_reports(db_path, **selection, apply_oof_exclusion=False)
-            file_types = _load_primary_file_types(
-                db_path, sorted(sample.row_id for sample in corpus.train_samples))
+            file_types = _selected_train_file_types(
+                sorted(corpus.train_samples, key=lambda sample: sample.row_id))
             _save_corpus_cache(cache_dir, key, corpus, file_types)
         else:
             corpus, file_types = captured
@@ -387,6 +389,7 @@ def _save_matrix_cache(
     train_file_types: np.ndarray,
     test_row_ids: np.ndarray | None = None,
     evaluation_revision: str = "",
+    test_row_digests: np.ndarray | None = None,
 ) -> None:
     """Persist matrices with aligned evaluation IDs and their captured revision."""
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -401,10 +404,28 @@ def _save_matrix_cache(
     }
     if test_row_ids is not None:
         extras["test_row_ids"] = np.asarray(test_row_ids, dtype=np.int64)
+    if test_row_digests is not None:
+        extras["test_row_digests"] = np.asarray(test_row_digests, dtype="<u8")
     np.savez_compressed(str(npz_path), **extras)
     spec.save(cache_dir / f"matrix_{matrix_hash}_spec.json")
     log.info("cached matrices: %s (%d train, %d test, %d features)",
              npz_path, X_train.shape[0], X_test.shape[0], spec.total_features)
+
+
+def _load_test_row_digests(cache_dir: Path, matrix_hash: str) -> np.ndarray | None:
+    """Per-row digests saved beside a cached matrix; None for caches written before they existed."""
+    try:
+        with np.load(str(cache_dir / f"matrix_{matrix_hash}.npz"), allow_pickle=False) as arrays:
+            return arrays["test_row_digests"] if "test_row_digests" in arrays.files else None
+    except (OSError, ValueError):
+        return None
+
+
+def _digests_for_json(digests: np.ndarray | None, rows: int) -> str:
+    """The run JSON's compact form: base64 of the packed little-endian digests, or empty."""
+    if digests is None or len(digests) != rows:
+        return ""
+    return base64.b64encode(np.asarray(digests, dtype="<u8").tobytes()).decode("ascii")
 
 
 def _load_matrix_cache(
@@ -454,6 +475,7 @@ class ExperimentSample:
     is_test: bool
     group_id: str
     score: int
+    file_type: str = "unknown"
 
 
 @dataclass(frozen=True, slots=True)
@@ -565,19 +587,21 @@ def sample_partitioned_reports(
             else:
                 log.warning("ignoring EXP_OOF_FOLD_EXCLUDE=%d (need 0 or 1)", value)
 
-    # min_score=None: stream the FULL labeled population. MIN_SAMPLE_SCORE is
+    # Stream the full labeled population. MIN_SAMPLE_SCORE is
     # a train-side hygiene floor, applied below to train rows only — baked
     # into the stream it also shrank the EVAL benign pool, which changes the
     # FP denominator and can flip the 25k operating-point regime (PE: 24,776
     # vs 25,376 benign = ~10pp of reported L25 recall, pure measurement).
     # Screens must measure the same benign universe deploy calibrates on.
-    for row_id, label, partition, group_id, score in data.stream_partitioned_metadata_grouped(
+    for row in data.stream_corpus(
         db_path,
         limit=total_limit,
         max_id=max_id,
         file_types=route_file_types or None,
-        min_score=None,
+        scores="all" if data.MIN_SAMPLE_SCORE > 0 else "bad",
     ):
+        row_id, label, score = row.row_id, row.label, row.score
+        partition, group_id = row.partition, row.canonical_sha256
         # Locked test partition is reserved for final headline evaluation
         # (azoth-deploy / calibration). Screen experiments operate on
         # train + dev only — dev fills the historical "is_test" eval-slice
@@ -587,7 +611,10 @@ def sample_partitioned_reports(
         if oof_exclude is not None and data.oof_fold_of(group_id) == oof_exclude:
             continue
         is_test = partition == "dev"
-        sample = ExperimentSample(row_id=row_id, label=label, is_test=is_test, group_id=group_id, score=score)
+        sample = ExperimentSample(
+            row_id=row_id, label=label, is_test=is_test, group_id=group_id,
+            score=score, file_type=row.file_type,
+        )
         key = (is_test, label)
 
         if not is_test:
@@ -816,17 +843,10 @@ def recall_at_per_100M(
     return out
 
 
-def _load_primary_file_types(db_path: Path | str, row_ids: list[int]) -> np.ndarray:
-    """Load primary file types for a set of row IDs (data.fetch_file_types)."""
-    file_types_by_row = data.fetch_file_types(db_path, row_ids)
-
-    # Canonicalize so old and new spellings collapse to one label before the
-    # array feeds stratification and per-filetype reporting.
+def _selected_train_file_types(sorted_train: list[ExperimentSample]) -> np.ndarray:
+    """Canonical training types in matrix order, from the corpus selection pass."""
     return np.asarray(
-        [
-            data.canonicalize_filetype(file_types_by_row.get(row_id, "unknown"))
-            for row_id in row_ids
-        ],
+        [data.canonicalize_filetype(sample.file_type or "unknown") for sample in sorted_train],
         dtype=object,
     )
 
@@ -911,6 +931,12 @@ def run_experiment(
 
     feature_cfg = features.feature_config_from_env()
     feature_env = _collimator_env()
+    if drop_feature_prefixes is None:
+        drop_feature_prefixes = features.configured_feature_drop_prefixes(feature_env)
+    if drop_feature_prefixes:
+        feature_env[features.FEATURE_DROP_PREFIXES_ENV] = ",".join(drop_feature_prefixes)
+    else:
+        feature_env.pop(features.FEATURE_DROP_PREFIXES_ENV, None)
     route_file_types = _route_file_types(route)
     train_config = {
         "n_folds": int(n_folds),
@@ -1042,9 +1068,11 @@ def run_experiment(
     # Evaluation IDs/revisions describe the extracted inputs, even if the live
     # database changes later. Old caches without this evidence are rebuilt.
     test_row_ids: np.ndarray | None = None
+    test_row_digests: np.ndarray | None = None
     cached_matrices = _load_matrix_cache(cache_dir, matrix_hash) if cache_dir else None
     if cached_matrices is not None:
         spec, X_train, y_train, X_test, y_test, train_file_types, test_row_ids, eval_revision = cached_matrices
+        test_row_digests = _load_test_row_digests(cache_dir, matrix_hash)
         spec.bind_metric_contract()
         print(f"\nEXPERIMENT (cached matrices: {X_train.shape[0]} train, {X_test.shape[0]} test)")
     else:
@@ -1080,7 +1108,7 @@ def run_experiment(
                 evaluation_seed=evaluation_seed,
             )
             sorted_train = sorted(corpus.train_samples, key=lambda s: s.row_id)
-            train_file_types = _load_primary_file_types(db_path, [s.row_id for s in sorted_train])
+            train_file_types = _selected_train_file_types(sorted_train)
             if cache_dir and (pinned_cohort or cache_identity.database_revision(db_path) == db_revision):
                 _save_corpus_cache(cache_dir, corpus_hash, corpus, train_file_types)
         _print_dataset_summary(corpus)
@@ -1134,6 +1162,7 @@ def run_experiment(
             identity=extracted_identity,
         )
         test_row_ids = extracted_identity["test_row_ids"]
+        test_row_digests = extracted_identity.get("test_row_digests")
         eval_revision = extracted_identity["evaluation_revision"]
         # Deleted/invalid reports are dropped by extraction. Keep training
         # file-type weights aligned with the actual matrix rows as well.
@@ -1152,7 +1181,7 @@ def run_experiment(
             _save_matrix_cache(
                 cache_dir, matrix_hash, spec, X_train, y_train, X_test, y_test,
                 train_file_types, test_row_ids=test_row_ids,
-                evaluation_revision=eval_revision,
+                evaluation_revision=eval_revision, test_row_digests=test_row_digests,
             )
 
     # Experiment 38: Semantic Clustering.
@@ -1425,6 +1454,10 @@ def run_experiment(
             [int(x) for x in test_row_ids.tolist()]
             if test_row_ids is not None else []
         ),
+        # One 8-byte digest per row above (base64, little-endian): lets a later run measure
+        # how much of this evaluation cohort has changed instead of only whether it has.
+        "test_sample_row_digests": _digests_for_json(
+            test_row_digests, 0 if test_row_ids is None else len(test_row_ids)),
         # When deploy_averaged, this is the threshold re-picked on the
         # AVERAGED ensemble's probabilities (matches what the deployment
         # would actually classify at). Otherwise it's the single trained

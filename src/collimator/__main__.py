@@ -633,7 +633,7 @@ def main() -> None:
     p_exp.add_argument("--beta", type=float, default=1.0, help="F-beta for threshold selection (default: 1.0)")
     p_exp.add_argument("--threshold-mode", choices=["fbeta", "max_recall_at_fpr"], default="fbeta", help="Threshold selection strategy")
     p_exp.add_argument("--threshold-fpr-target", type=float, default=None, help="Max FPR target when threshold-mode=max_recall_at_fpr")
-    p_exp.add_argument("--drop-feature-prefixes", default="", help="Comma-separated feature prefixes to drop after extraction")
+    p_exp.add_argument("--drop-feature-prefixes", help="Comma-separated feature groups or qualified prefixes to exclude")
     p_exp.add_argument("--hard-negative-fraction", type=float, default=0.0, help="Fraction of benign train rows to upweight as hard negatives")
     p_exp.add_argument("--hard-negative-weight", type=float, default=1.0, help="Sample weight applied to hard benign negatives")
     p_exp.add_argument(
@@ -902,7 +902,8 @@ def main() -> None:
             test_natural_prevalence=args.test_natural_prevalence,
             total_limit=args.total_limit,
             max_id=args.max_id,
-            drop_feature_prefixes=_parse_csv_list(args.drop_feature_prefixes),
+            drop_feature_prefixes=(_parse_csv_list(args.drop_feature_prefixes)
+                                   if args.drop_feature_prefixes is not None else None),
             monotone_constraints=json.loads(args.monotone_json) if args.monotone_json else None,
             min_malware_training_score=args.min_malware_score,
             refresh_cache_snapshot=args.refresh_cache_snapshot,

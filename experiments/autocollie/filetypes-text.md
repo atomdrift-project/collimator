@@ -1555,3 +1555,7 @@ Rejected before run:
 
 </details>
 
+## December 3 L25 campaign
+
+The historical depth-2 context artifact `3864341e987bdc1b` reached 9.87% on 1,256 malware and 74,917 benign dev samples, versus 35.27% for the deployed plain-text specialist. Both used one FP. The replay consumed zero fits. [Paired results](../../out/experiments/l25-campaign-20261203/text/replay/)
+

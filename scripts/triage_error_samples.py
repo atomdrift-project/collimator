@@ -33,6 +33,8 @@ from typing import Any
 from archive_error_samples import _rows, _sample_path
 
 DEFAULT_HOPPER_URL = "http://hopper-api:8081"
+# hopper answers HTTP 400 user_agent_required to a client that does not name itself.
+USER_AGENT = "collimator-triage/1.0"
 
 
 def _hopper_token() -> str:
@@ -108,7 +110,7 @@ def _fetch_from_hopper(
     if not sha256:
         return "unservable", "no sha256 in row"
     url = f"{hopper_url.rstrip('/')}/v1/files/{sha256}"
-    request = urllib.request.Request(url)
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     token = _hopper_token()
     if token:
         request.add_header("Authorization", f"Bearer {token}")
@@ -179,8 +181,11 @@ def _under_temp_root(resolved: Path) -> bool:
     return False
 
 
-def _clear_directory(path: Path) -> None:
+def _clear_directory(path: Path, only: set[str] | None = None) -> None:
     """Empty ``path`` for a fresh triage run, refusing anything not ours.
+
+    With ``only``, remove just those child directories (the filetypes being
+    re-triaged) and leave every other filetype's folder as it was.
 
     Accepts a directory that doesn't exist yet, is empty, carries our marker
     from a previous run, or lives under a temp root — anywhere on the
@@ -201,6 +206,8 @@ def _clear_directory(path: Path) -> None:
                 "--output-dir somewhere else."
             )
         for child in contents:
+            if only is not None and child.name not in only:
+                continue
             if child.is_dir() and not child.is_symlink():
                 shutil.rmtree(child)
             else:
@@ -406,11 +413,18 @@ def copy_report(
     group_by_filetype: bool = False,
     fetch_delay: float = 0.0,
     error_report: Path | None = None,
+    keep_other_filetypes: bool = False,
 ) -> dict[str, Any]:
     with open(report_path) as f:
         payload = json.load(f)
 
-    _clear_directory(output_dir)
+    if keep_other_filetypes:
+        if not group_by_filetype:
+            raise ValueError("--keep-other-filetypes needs --group-by-filetype")
+        _clear_directory(
+            output_dir, only={str(r.get("filetype") or "unknown") for r in _rows(payload, kind)})
+    else:
+        _clear_directory(output_dir)
 
     landed: dict[str, Path] = {}  # sha256 -> first on-disk path, deduped run-wide
     copied: list[str] = []
@@ -517,6 +531,13 @@ def main() -> None:
     )
     parser.add_argument("--top", type=int, default=100)
     parser.add_argument(
+        "--keep-other-filetypes",
+        action="store_true",
+        help="With --group-by-filetype, replace only the filetype folders in this "
+             "report and keep the rest of --output-dir, so one filetype can be "
+             "re-triaged with a larger --top.",
+    )
+    parser.add_argument(
         "--group-by-filetype",
         action="store_true",
         help="Write each sample under <output-dir>/<filetype>/ and treat "
@@ -568,6 +589,7 @@ def main() -> None:
         group_by_filetype=args.group_by_filetype,
         fetch_delay=args.fetch_delay,
         error_report=args.error_report,
+        keep_other_filetypes=args.keep_other_filetypes,
     )
     if summary["grouped_by_filetype"]:
         print(

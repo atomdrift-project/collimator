@@ -1396,3 +1396,6 @@ _No specs ran._
 
 </details>
 
+## December 3 L25 chronological verification
+
+The published Native group caught 663 of 1,175 later SHA-test malware (56.43%) with zero FPs across 2,044 benign files with standalone reports. The original dev cohort set the fixed cutoff, which caught 181,746 of 223,299 dev malware with one FP. The comparison used zero new fits. [Frozen cutoff and later assessment](../../out/experiments/l25-campaign-20261203/published-temporal/filegroups/native/result.json)

@@ -1898,3 +1898,10 @@ Rejected before run:
 
 </details>
 
+## December 3 L25 campaign
+
+On 2,855 malware and 131,026 benign dev rows, the deployed group reached 73.49% at one FP. The historical BMP transfer `cf484498991e9e38` fell from 90.06% in its smaller screen to 47.71% on full dev. The confirmed rule-plus-description recipe `a3beb52955e78629` fell from 85.04% to 35.87%. Both challengers used one FP. The replays consumed zero fits. [Paired dev results](../../out/experiments/l25-campaign-20261203/config/replay/)
+
+The first fitted pair tested JSON's key-value settings with shape features. The experiment inherited a disabled-group list that still included `kv`. Both emitted layouts contained zero key-value columns and scored 62.42% at one FP. Both fits count toward the limit. A control retry ended during vocabulary extraction and also counts as an attempt. [First pair artifacts](../../out/experiments/l25-campaign-20261203/config/kv_shape/)
+
+The corrected fit `f26f36919c024442` removed `kv` from the disabled-group list and emitted 460 key-value columns, including shape and split-value tokens. It scored 59.12% at one FP, versus 62.42% for the original control and 73.49% deployed on the same 133,881 dev rows. The corrected fit and earlier control used different screening revisions. The full-dev comparison used one shared revision, and both recipes are saved in autocollie research history. Four of 15 attempts have been used. [Corrected full-dev results](../../out/experiments/l25-campaign-20261203/config/kv_enabled/)

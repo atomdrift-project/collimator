@@ -2812,3 +2812,27 @@ _No specs ran._
 
 </details>
 
+## Cycle `20261129T213626-filetypes-pe` — 2026-11-29T21:36:26Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `63c6217bc26623ec` | try_trait_path_depth | ok | 0.9996 | 0.9996 | 0.9927 | 1249 | [log](out/autocollie/runs/2026-11-29T21-39-41_20261129T213626-filetypes-pe_try_trait_path_depth.log) |
+
+<details><summary>Spec details</summary>
+
+- **`try_trait_path_depth`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=trait_path_depth=5): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+
+</details>
+
+## Cycle `20261129T233214-filetypes-pe` — 2026-11-29T23:32:14Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `0291f5c2db91900d` | try_keyword_min_freq_keyword_selection_keyword_vocab_max_rule_description_keywords | ok | 0.9996 | 0.9996 | 0.9927 | 1516 | [log](out/autocollie/runs/2026-11-29T23-36-03_20261129T233214-filetypes-pe_try_keyword_min_freq_keyword_selection_keyword_vocab_max_rule_description_keywords.log) |
+
+<details><summary>Spec details</summary>
+
+- **`try_keyword_min_freq_keyword_selection_keyword_vocab_max_rule_description_keywords`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=rule_description_keywords=true,keyword_selection=balanced_mi,keyword_vocab_max=5000,keyword_min_freq=5): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+
+</details>
+

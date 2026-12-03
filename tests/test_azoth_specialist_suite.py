@@ -15,6 +15,7 @@ from scipy import sparse
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import azoth_specialist_suite as suite  # noqa: E402
+import azoth_train_best as train_best  # noqa: E402
 
 from collimator import train  # noqa: E402
 from collimator.model import create_classifier  # noqa: E402
@@ -24,6 +25,28 @@ from collimator.demo import add_sample, create_schema  # noqa: E402
 class _FakeModel:
     def __init__(self, *, constant: bool = False) -> None:
         self.constant = constant
+
+
+def test_nightly_selection_skips_research_only_screens(tmp_path):
+    route = "filegroups/text"
+    candidate = {
+        "route": route,
+        "experiment_key": "screen",
+        "train_config": {"num_leaves": 32},
+        "feature_env": {"COLLIMATOR_CONTEXT_KEYWORDS": "1"},
+        "sampled_test_metrics": {
+            "avg_precision": 1.0, "roc_auc": 1.0,
+            "n_malware_holdout": 100, "n_benign_holdout": 100,
+        },
+    }
+    record = tmp_path / "screen.json"
+    targets = [{"name": "text", "kind": "filegroup"}]
+    record.write_text(json.dumps(candidate))
+    assert train_best._select_best_run(tmp_path, route)
+    assert route in suite._load_autocollie_best_per_route(tmp_path, targets)[0]
+    record.write_text(json.dumps({**candidate, "research_only": True}))
+    assert train_best._select_best_run(tmp_path, route) is None
+    assert suite._load_autocollie_best_per_route(tmp_path, targets) == ({}, {}, {})
 
 
 def test_missing_route_allowlist_fails_before_discovery_and_restores_env(tmp_path, monkeypatch):
@@ -134,19 +157,24 @@ def test_rar_preflight_skips_seed_training_and_records_fallback(tmp_path, monkey
     monkeypatch.setattr(experiment,'_collimator_env',snapshot)
     labels = np.r_[np.zeros(47), np.ones(16334)].astype(np.float32)
     matrix = sparse.csr_matrix((len(labels), 1), dtype=np.float32)
-    spec = suite.features.FeatureSpec(total_features=1, feature_names=["test"])
-    spec.save = lambda path: None
+    spec = suite.features.FeatureSpec(total_features=2, feature_names=["test", "struct:inner_file_ratio"])
     monkeypatch.setattr(suite.cache_identity, "database_revision", lambda _: "test")
     monkeypatch.setattr(suite, "_fetch_rows", lambda *a, **k: [])
     monkeypatch.setattr(suite, "_ids_labels", lambda *a, **k: list(enumerate(labels)))
     monkeypatch.setattr(suite, "_align_train_file_types", lambda *a, **k: ["rar"] * len(labels))
     monkeypatch.setattr(suite.features, "build_vocab_from_db", lambda *a, **k: spec)
-    monkeypatch.setattr(suite.features, "extract_partitioned_from_db", _fake_extract(matrix, labels))
+    def extract(db, train_ids, benchmark_ids, selected_spec, **kwargs):
+        assert selected_spec.feature_names == ["test"]
+        return _fake_extract(matrix, labels)(db, train_ids, benchmark_ids, selected_spec, **kwargs)
+
+    monkeypatch.setattr(suite.features, "extract_partitioned_from_db", extract)
     monkeypatch.setattr(suite.train, "train", lambda *a, **k: pytest.fail("must not fit any seeds"))
     result = suite._train_one(
         db_path="unused", name="rar", kind="filetype", file_types=("rar",),
         output_dir=tmp_path, general_spec_path=tmp_path/"unused", general_spec=spec,
-        mask_spec_path=None, feature_env={'COLLIMATOR_TEXT_METRICS_FULL':'1'}, config=train.TrainConfig(learner="azoth"),
+        mask_spec_path=None, feature_env={'COLLIMATOR_TEXT_METRICS_FULL':'1',
+                                         'COLLIMATOR_DROP_FEATURE_PREFIXES': 'struct:inner_file_ratio'},
+        config=train.TrainConfig(learner="azoth"),
         workers=1, max_id=1, filegroup_score_filter=False, skip_benchmark=True, n_seed_extras=2,
     )
     assert result["skip_reason"] == "unsplittable_initial_hessian"
@@ -734,3 +762,22 @@ def test_align_train_file_types_describes_dropped_rows(tmp_path, caplog):
         suite._align_train_file_types(rows, extracted, name="js", db_path=db)
     assert "dropped row 2 now:" in caplog.text
     assert "'detail_null': True" in caplog.text
+
+
+def test_shared_vocabulary_options_need_a_directory_and_a_fold_for_every_row(monkeypatch, tmp_path):
+    rows = suite._FetchedRows()
+    rows.folds.update({1: 0, 2: 1, 3: None})
+    ids_labels = [(1, 0), (2, 1)]
+    monkeypatch.delenv("COLLIMATOR_SHARED_VOCAB_DIR", raising=False)
+    assert suite._shared_vocabulary_options(rows, ids_labels) == {}
+    monkeypatch.setenv("COLLIMATOR_SHARED_VOCAB_DIR", str(tmp_path))
+    assert suite._shared_vocabulary_options(rows, ids_labels) == {
+        "shared_cache_dir": tmp_path, "row_folds": [0, 1]}
+    assert suite._shared_vocabulary_options(rows, [(1, 0), (3, 1)]) == {}   # a test row has no fold
+    assert suite._shared_vocabulary_options([(1, 0, False, "go")], ids_labels) == {}  # plain list: no folds
+
+
+def test_fetched_rows_are_still_a_plain_list_of_tuples():
+    rows = suite._FetchedRows()
+    rows.append((1, 0, False, "go"))
+    assert rows == [(1, 0, False, "go")] and suite._ids_labels(rows, test=False) == [(1, 0)]

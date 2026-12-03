@@ -84,6 +84,16 @@ def _make_report_v5(
     }
 
 
+def test_saved_kv_vocabulary_controls_extraction(monkeypatch):
+    for suffix in ("KV_VOCAB", "KV_SHAPE_FEATURES", "KV_VALUE_SPLIT"):
+        monkeypatch.setenv(f"COLLIMATOR_{suffix}", "0")
+    tokens = ["config.name:exists", "config.name=part:Alpha", "config.name=part:Gamma"]
+    spec = FeatureSpec(kv_vocab=tokens, feature_names=[f"kv:{token}" for token in tokens], total_features=3)
+    report = _make_report(metrics={"config": {"name": "Alpha Beta"}})
+
+    np.testing.assert_array_equal(extract(report, spec), [1.0, 1.0, 0.0])
+
+
 def _finding_v4_to_v7(finding: dict) -> dict:
     """Translate a v4 short-key finding to the cleave v7 long-key form."""
     mapping = {"i": "id", "c": "conf", "l": "crit", "a": "atk", "m": "mbc"}
@@ -2120,3 +2130,21 @@ def test_the_two_spellings_agree_on_the_same_archive():
 
     for name in ("struct:max_nesting_depth_log", "struct:inner_file_ratio"):
         assert new[index[name]] == pytest.approx(old[index[name]]), name
+
+
+def test_drop_feature_prefixes_removes_qualified_names_and_legacy_groups():
+    import scipy.sparse as sp
+    from collimator.features import FeatureSpec, drop_feature_prefixes
+
+    names = ["struct:depth", "struct:size", "metrics:region_bytes", "metrics:region_entropy", "ext:png"]
+    spec = FeatureSpec(feature_names=names, total_features=len(names))
+    matrix = sp.csr_matrix([[1, 2, 3, 4, 5]])
+
+    reduced, pruned = drop_feature_prefixes(matrix, spec, ["struct:depth", "metrics:region_"])
+    assert pruned.feature_names == ["struct:size", "ext:png"]
+    assert reduced.toarray().tolist() == [[2, 5]]
+    assert spec.feature_names == names
+
+    reduced, pruned = drop_feature_prefixes(matrix, spec, ["struct:"])
+    assert pruned.feature_names == names[2:]
+    assert reduced.toarray().tolist() == [[3, 4, 5]]

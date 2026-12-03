@@ -1422,3 +1422,34 @@ Rejected before run:
 
 </details>
 
+## Cycle `20261129T223203-filetypes-zip` — 2026-11-29T22:32:03Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `5be3527e4220b478` | try_trait_path_depth | ok | 0.9967 | 0.9968 | 0.9733 | 1773 | [log](out/autocollie/runs/2026-11-29T22-33-31_20261129T223203-filetypes-zip_try_trait_path_depth.log) |
+
+<details><summary>Spec details</summary>
+
+- **`try_trait_path_depth`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=trait_path_depth=5): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+
+</details>
+
+## Cycle `20261130T000239-filetypes-zip` — 2026-11-30T00:02:39Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `e8a2e352c8d1d249` | try_keyword_min_freq_keyword_selection_keyword_vocab_max_rule_description_keywords | ok | 0.9976 | 0.9976 | 0.9789 | 3140 | [log](out/autocollie/runs/2026-11-30T00-03-42_20261130T000239-filetypes-zip_try_keyword_min_freq_keyword_selection_keyword_vocab_max_rule_description_keywords.log) |
+
+<details><summary>Spec details</summary>
+
+- **`try_keyword_min_freq_keyword_selection_keyword_vocab_max_rule_description_keywords`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=rule_description_keywords=true,keyword_selection=balanced_mi,keyword_vocab_max=5000,keyword_min_freq=5): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle.
+
+</details>
+
+## December 3 L25 campaign
+
+On a fixed dev pilot of 4,000 malware and 4,000 benign samples, the sparse hard-negative artifact `1025b1b1df6a14a8` caught 2,502 malware (62.55%) at one FP. The published model caught 2,082 (52.05%), and the cap-5 artifact `820c45cbf912e94e` caught 1,186 (29.65%) on the same rows and at the same budget. This replay consumed zero fits. The sparse hard-negative artifact is the only one of these two candidates advancing to full-dev replay. [Paired pilot](../../out/experiments/l25-campaign-20261203/zip/replay_pilot/)
+
+On 14,015 malware and 18,542 benign full-dev rows, the sparse hard-negative artifact caught 1,731 malware (12.35%) and the published model caught 5,694 (40.63%). Both used one FP. The pilot gain disappeared once the full benign pool set the cutoff. The paired result is recorded under the original artifact key for Autocollie. [Full-dev comparison](../../out/experiments/l25-campaign-20261203/zip/replay_sparse_full/)
+
+Of the candidate's ten highest-scoring full-dev benign files, just two were in the pilot. All ten had standalone reports. The existing ranking would catch 80% of dev malware with 50 FPs for the candidate or 25 for the published artifact. [Benign-tail audit](../../out/experiments/l25-campaign-20261203/zip/replay_sparse_full/benign-tail.json)

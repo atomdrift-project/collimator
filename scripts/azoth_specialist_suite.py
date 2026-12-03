@@ -370,6 +370,18 @@ def _read_oof_exclude() -> int | None:
     return value
 
 
+class _FetchedRows(list):
+    """Corpus rows as ``_fetch_rows`` always returned them, plus each row's OOF fold.
+
+    ``folds[row_id]`` is 0 or 1 for a train or dev row and None for a test row. It
+    is what lets the fold and production trainers share vocabulary counts.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.folds: dict[int, int | None] = {}
+
+
 def _fetch_rows(
     db_path: Path | str,
     *,
@@ -393,7 +405,7 @@ def _fetch_rows(
     # untouched by this filter (they're already excluded from training via
     # _ids_labels(test=False)).
     oof_exclude = _read_oof_exclude()
-    rows: list[tuple[int, int, bool, str]] = []
+    rows = _FetchedRows()
     for row in data.stream_corpus(
         db_path, max_id=max_id, file_types=file_types, min_score=min_score,
         scores="bad" if min_malware_score is not None else "none",
@@ -410,6 +422,7 @@ def _fetch_rows(
                 and row.score < min_malware_score):
             continue
         rows.append((row.row_id, row.label, is_test_val, row.file_type))
+        rows.folds[row.row_id] = data.oof_fold_of(split_key)
     return rows
 
 
@@ -819,7 +832,7 @@ def _load_autocollie_best_per_route(
         except (OSError, json.JSONDecodeError):
             continue
         route = run.get("route")
-        if route not in targeted_routes:
+        if route not in targeted_routes or run.get("research_only") is True:
             continue
         if route in promoted_runs:
             continue  # promoted baseline wins; don't bother evaluating screens
@@ -1165,6 +1178,24 @@ def _mask_sparse_columns(x_matrix: sp.spmatrix, allowed_mask: np.ndarray | None)
     )
 
 
+def _shared_vocabulary_options(train_rows, train_ids_labels) -> dict[str, Any]:
+    """Let fold and production trainers count each training fold once.
+
+    Fold A trains on one half of the rows, fold B on the other and production on
+    both, and discovery counts add over disjoint rows. The pipeline exports
+    COLLIMATOR_SHARED_VOCAB_DIR; without it, or without a fold for every training
+    row, the vocabulary is built independently as before.
+    """
+    shared = os.environ.get("COLLIMATOR_SHARED_VOCAB_DIR", "").strip()
+    folds = getattr(train_rows, "folds", None)
+    if not shared or folds is None:
+        return {}
+    row_folds = [folds.get(row_id) for row_id, _label in train_ids_labels]
+    if any(fold not in (0, 1) for fold in row_folds):
+        return {}
+    return {"shared_cache_dir": Path(shared), "row_folds": row_folds}
+
+
 def _train_one(
     *,
     db_path: Path | str,
@@ -1225,10 +1256,17 @@ def _train_one(
         LOG.info("%s: building route vocabulary from %d training rows (%d env overrides)", name, len(train_ids_labels), len(feature_env))
         spec = model_config.pinned_feature_spec(feature_env_metadata)
         if spec is None:
-            spec = features.build_vocab_from_db(db_path, train_ids_labels, n_workers=workers)
+            spec = features.build_vocab_from_db(
+                db_path, train_ids_labels, n_workers=workers,
+                **_shared_vocabulary_options(train_rows, train_ids_labels))
         else:
             feature_spec_policy = 'accepted_pinned'
             LOG.info('%s: replaying accepted vocabulary (%d features)', name, spec.total_features)
+        spec, kept_columns = features.prune_feature_spec(
+            spec, features.configured_feature_drop_prefixes(feature_env_metadata),
+        )
+        if kept_columns is not None:
+            LOG.info("%s: applied saved feature exclusions (%d features remain)", name, spec.total_features)
         spec.bind_metric_contract()
         spec_path = output_dir / "feature_spec.json"
         # Cache lookup hashes this file; persist it before extracting matrices.

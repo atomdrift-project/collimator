@@ -70,6 +70,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
 
+import orjson
 import zstandard
 
 from .profiling import timed
@@ -495,6 +496,13 @@ def _connect(dsn: Path | str, *, repeatable_read: bool = False) -> Iterator[Any]
             "-c default_transaction_read_only=on",
             "-c timezone=UTC",
             f"-c max_parallel_workers_per_gather={PG_PARALLEL_WORKERS}",
+            # A server-side cursor (_stream) is planned for its first tenth by
+            # default, which favors an ordered walk that needs no sort. Every
+            # cursor here is a corpus pass read to the end, so plan for all of
+            # it: otherwise a route of several file-type spellings walked all
+            # of samples_pkey rather than read samples_labeled_route and sort
+            # (estimated 15.3M against 5.4M on the primary, 2026-11-28).
+            "-c cursor_tuple_fraction=1",
         ]
         snapshot = os.environ.get("COLLIMATOR_PG_SNAPSHOT", "")
         if snapshot and os.environ.get("COLLIMATOR_PG_SNAPSHOT_DATABASE") != str(dsn):
@@ -575,19 +583,24 @@ def _array(value: Any) -> list[Any]:
 # frame decoder reads them.
 # ---------------------------------------------------------------------------
 
-_decompressor: zstandard.ZstdDecompressor | None = None
-
-
 def decode_report(detail: bytes | memoryview | None) -> dict[str, Any] | None:
-    """A stored report as a dict; None when absent, undecodable or not an object."""
-    global _decompressor
+    """A stored report as a dict; None when absent, undecodable or not an object.
+
+    Safe to call from any thread. A ZstdDecompressor must not be shared between
+    threads (concurrent calls segfault in ZSTD_DCtx_selectFrameDDict or return
+    corrupt output), and making one per call costs nothing next to parsing.
+
+    Parsing reports is most of the time training spends reading the corpus, so
+    it uses orjson; json, which also accepts NaN and Infinity, reads the rest.
+    """
     if detail is None:
         return None
-    if _decompressor is None:
-        _decompressor = zstandard.ZstdDecompressor()
     try:
-        raw = _decompressor.decompress(bytes(detail), max_output_size=MAX_REPORT_BYTES)
-        report = json.loads(raw)
+        raw = zstandard.ZstdDecompressor().decompress(bytes(detail), max_output_size=MAX_REPORT_BYTES)
+        try:
+            report = orjson.loads(raw)
+        except orjson.JSONDecodeError:
+            report = json.loads(raw)
     except (zstandard.ZstdError, ValueError):
         return None
     return report if isinstance(report, dict) else None
@@ -1493,10 +1506,14 @@ def snapshot_max_id(db_path: Path | str) -> int:
     or ``partition_row_ids``. A pin needs only to bound the ids, so the
     Python-side filters (filler members, score floors) are not applied.
     """
-    query = f"SELECT MAX(s.id) FROM {CORPUS_FROM} WHERE {LABELED_WHERE}"
+    # Newest first with a LIMIT, not MAX(): PostgreSQL rewrites MAX() into an
+    # index probe only over a single table, so over the join it hashed all of
+    # samples and verdicts (217 s a call on galadriel, 2026-11-28). Walking
+    # samples_pkey down stops at the first usable row: 0.4 s.
+    query = f"SELECT s.id FROM {CORPUS_FROM} WHERE {LABELED_WHERE} ORDER BY s.id DESC LIMIT 1"
     with _connect(db_path) as conn:
         for (max_id,) in _execute(conn, query):
-            return int(max_id) if max_id is not None else 0
+            return int(max_id)
     return 0
 
 

@@ -29,8 +29,9 @@ def main() -> int:
     env = os.environ.copy()
     env["SCAN_MODELS_DIR"] = str(args.models_dir)
     env["SCAN_NO_UPDATE"] = "1"
-    # Ask for the JSON envelope and read route scores from `ml.mods[].rte`.
-    # scan v2 only prints the terminal `models:` line for process scans, so
+    # Ask for the full per-file result (newline-delimited JSON: a header, then one
+    # record per file) and read route scores from its `ml.mods[].rte`.
+    # scan only prints the terminal `models:` line for process scans, so
     # the structured output is the reliable source for per-route presence.
     cmd = [
         "cargo",
@@ -38,12 +39,12 @@ def main() -> int:
         "--release",
         "--",
         "--format",
-        "json",
-        "scan",
-        str(args.sample),
-        "--analyze", "local",
+        "json-full",
         "--mode", "slow",
+        "--local",
         "--no-update",
+        "path",
+        str(args.sample),
     ]
     proc = subprocess.run(
         cmd,
@@ -63,10 +64,18 @@ def main() -> int:
         raise SystemExit(proc.returncode)
 
     try:
-        report = json.loads(stdout)
+        # Split on newlines only: str.splitlines() also breaks on U+2028, form feeds and
+        # other characters that scanned file contents carry raw inside JSON strings.
+        records = [json.loads(line) for line in stdout.split("\n") if line.strip()]
     except json.JSONDecodeError as exc:
         print(stdout)
         print(f"error: could not parse scan JSON output: {exc}")
+        return 1
+    # The record for the scanned file is the one that carries the model scores.
+    report = next((r for r in records if isinstance(r, dict) and "ml" in r), None)
+    if report is None:
+        print(stdout)
+        print("error: scan output has no per-file record with model scores")
         return 1
 
     ml = report.get("ml") or {}

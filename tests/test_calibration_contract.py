@@ -412,8 +412,10 @@ def test_general_cache_averages_ensemble_preserves_unordered_canonical_rows_and_
     monkeypatch.setattr(_inspect.data, "stream_labeled_metadata_full", lambda *a, **k: iter(rows))
     monkeypatch.setattr(features, "extract_labeled_metadata_from_db_batches_unordered",
                         lambda *a, **k: iter([(rows[::-1], sp.csr_matrix((2, 1)), np.array([0, 1]), {})]))
-    revision = ["db1"]
-    monkeypatch.setattr(cache_identity, "database_revision", lambda db: revision[0])
+    version = ["1"]
+    monkeypatch.setattr(cache_identity, "pipeline_version", lambda: version[0])
+    # The live database snapshot differs on every call here; a pinned run must not care.
+    monkeypatch.setattr(cache_identity, "database_revision", lambda db: f"snapshot-{len(calls)}")
     cache = tmp_path / "scores.npz"
     options = dict(model_path=root, spec_path=spec_path, cache_path=cache)
     for _ in range(2):
@@ -425,7 +427,7 @@ def test_general_cache_averages_ensemble_preserves_unordered_canonical_rows_and_
     with np.load(cache) as stored:
         assert str(stored["model_revision"]) == cache_identity.model_revision(root)
         assert stored["canonical_shas"].tolist() == ["parent00", "parent20"]
-    revision[0] = "db2"
+    version[0] = "2"
     _inspect._score_labeled_corpus("db", **options)
     assert len(calls) == 2
     (root / "models" / "seed_43.onnx").write_bytes(b"new seed")
@@ -777,3 +779,38 @@ def test_export_calibrate_select_and_report_end_to_end(tmp_path, monkeypatch):
     assert report["n_rows_evaluated"] == 200
     assert report["filetypes"]["vsix"]["ensemble_strategy"] == "deployed_policy"
     assert validate._calibration_errors(tmp_path, changed, selected) == []
+
+
+def test_rows_deleted_during_extraction_are_dropped_with_their_scores_and_indices():
+    rows = [(10 + i, i % 2) for i in range(5000)]
+    indices = np.arange(1000, 6000)
+    before = np.asarray([f"{i:032d}".encode() for i in range(5000)], dtype="V32")
+    deleted = {7, 4001, 4999}
+    keep = [i for i in range(5000) if i not in deleted]
+    kept = [np.asarray([10 + i for i in keep[:2500]], dtype=np.int64),
+            np.asarray([10 + i for i in keep[2500:]], dtype=np.int64)]
+    labels = np.asarray([rows[i][1] for i in keep], dtype=np.float32)
+    out_rows, out_indices, out_before = calibrate._align_to_extracted_rows(
+        "filegroups/x", rows, indices, before, kept, labels)
+    assert out_rows == [rows[i] for i in keep]
+    assert out_indices.tolist() == [1000 + i for i in keep]
+    assert np.array_equal(out_before, before[keep])
+
+
+def test_misaligned_or_massively_missing_extraction_still_refuses():
+    rows = [(i, i % 2) for i in range(2000)]
+    indices = np.arange(2000)
+    labels = np.asarray([i % 2 for i in range(2000)], dtype=np.float32)
+    # extracted rows out of order: refuse
+    with pytest.raises(ValueError, match="ordered subset"):
+        calibrate._align_to_extracted_rows(
+            "filegroups/x", rows, indices, None, [np.asarray([1, 0] + list(range(2, 1999)))],
+            labels[:1999][[1, 0] + list(range(2, 1999))])
+    # labels that disagree with the requested rows: refuse
+    with pytest.raises(ValueError, match="ordered subset"):
+        calibrate._align_to_extracted_rows(
+            "filegroups/x", rows, indices, None, [np.arange(1999)], 1 - labels[:1999])
+    # more than 0.1% of the rows gone: refuse
+    with pytest.raises(ValueError, match="vanished"):
+        calibrate._align_to_extracted_rows(
+            "filegroups/x", rows, indices, None, [np.arange(1990)], labels[:1990])

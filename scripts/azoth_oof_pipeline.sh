@@ -542,12 +542,19 @@ if stage_active 3 || stage_active 6; then
 fi
 # Stage 3 (~37 min) finishes long before stage 6 (~84 min), which then had the
 # box alone on half the workers (2026-11-05). Give stage 6 the rest of the
-# scoring budget; 64 DB fetchers in total stay under postgres's 100 connections.
+# scoring budget; the DB fetchers in total stay under postgres's 100 connections.
+# 48 in total, not 64: at 64 (40 here beside stage 3's 24) the 2026-12-02 merge held 170 GiB,
+# against 102 GiB at 24 workers, and the host ran out of memory (global OOM at 05:57).
 STAGE6_ARGS=("${PAR_ARGS[@]}")
 if [[ "$PARALLEL_CHAINS" = "1" ]] && stage_active 3; then
-    STAGE6_WORKERS=$(( ${AZOTH_OOF_SCORING_WORKERS:-64} - CHAIN_WORKERS ))
+    # The pool is sized for the whole budget and each process shares it by the live share
+    # count (COLLIMATOR_SPLIT_WORKERS_BY_SHARES): half while stage 3 runs beside it, all of
+    # it once stage 3 releases the share. A fixed split left 24 of 48 slots idle for the
+    # last 2.5 h of the 2026-12-02 merge. Measured on zip (40k rows), fetch throughput rose
+    # almost linearly to 36 workers and fell by a third at 64, so 48 is the ceiling, not more.
+    STAGE6_WORKERS=${AZOTH_OOF_SCORING_WORKERS:-48}
     (( STAGE6_WORKERS < CHAIN_WORKERS )) && STAGE6_WORKERS=$CHAIN_WORKERS
-    STAGE6_ARGS=("WORKERS=$STAGE6_WORKERS")
+    STAGE6_ARGS=("WORKERS=$STAGE6_WORKERS" "COLLIMATOR_SPLIT_WORKERS_BY_SHARES=1")
 fi
 if stage_active 3; then
     banner 3 "Merge OOF general predictions -> ${OOF_ROUTE_SCORES_DIR}/general/threshold_scores.npz"
@@ -630,13 +637,18 @@ if stage_active 7; then
     # the cores (2026-11-05: load ~28 on 128, 2h+). Four concurrent routes peak
     # near 80 GiB (two peaked at 39) and 64 fetchers stay well under postgres's
     # 100 connections.
+    # Publication rescoring every route is deliberate. NIGHTLY_REUSE_SCORES=1 resumes a
+    # failed stage 7 of the same pinned snapshot with the route scores it already finished.
+    # It is not AZOTH_REFRESH_SCORES itself because AZOTH_* variables are part of the
+    # stage receipts' fingerprint, and changing one would rerun and wipe finished stages.
+    if [[ ${NIGHTLY_REUSE_SCORES:-0} == 1 ]]; then refresh_scores=0; else refresh_scores=${AZOTH_REFRESH_SCORES:-1}; fi
     time timed_stage validation make "$deploy_target" \
         AZOTH_CALIBRATE_PARALLELISM=${AZOTH_PUBLISH_CALIBRATE_PARALLELISM:-4} \
         AZOTH_CALIBRATE_WORKERS=${AZOTH_PUBLISH_CALIBRATE_WORKERS:-64} \
         AZOTH_THRESHOLD_WORKERS=${AZOTH_PUBLISH_THRESHOLD_WORKERS:-64} \
         AZOTH_CALIBRATE_PARTITION=dev \
         AZOTH_USE_OOF_ROUTE_SCORES=0 \
-        AZOTH_REFRESH_SCORES=${AZOTH_REFRESH_SCORES:-1} || { report_mem_watch; exit 1; }
+        AZOTH_REFRESH_SCORES=$refresh_scores || { report_mem_watch; exit 1; }
 else
     skipped 7 "azoth-deploy"
 fi

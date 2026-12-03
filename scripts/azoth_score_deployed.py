@@ -54,6 +54,7 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 from collimator import bundle, cache_identity, data as collimator_data, features  # noqa: E402
+from collimator.corpus_snapshot import frozen_corpus  # noqa: E402
 from collimator.experiment import recall_at_per_100M  # noqa: E402
 
 LOG = logging.getLogger("azoth_score_deployed")
@@ -112,33 +113,43 @@ def _require_held_out(db: str, model_dir: Path, row_ids: list[int]) -> None:
         raise ValueError("evaluation rows were deleted, relabeled or skipped; rerun screening")
 
 
-def _score_subset(args, model_dir: Path) -> int:
+def _score_subset(args, model_dir: Path, comparisons: list[tuple[Path, Path]] | None = None) -> int:
     ids = sorted({int(x) for x in args.row_ids_file.read_text().split()})
     if not ids:
         raise ValueError("evaluation row list is empty")
-    _require_held_out(args.db, model_dir, ids)
-    revision = cache_identity.evaluation_revision(args.db, ids)
-    identity = _deployed_model_hash(model_dir)
-    key = hashlib.sha256((identity + revision).encode()).hexdigest()
-    path = args.cache_root / _route_slug(args.route) / f"subset_{key}.npz"
-    if path.exists():
-        with np.load(path) as cached:
-            if cached["row_ids"].tolist() != ids:
-                raise ValueError("cached evaluation row IDs disagree")
-            probs = cached["probs"]
-    else:
-        probs = _extract_and_predict(
-            route_dir=model_dir, db_path=args.db, row_ids=ids, workers=args.workers,
-        )
-    metrics = _metrics(np.asarray(ids), probs, db_path=args.db, subset_ids=None)
-    if cache_identity.evaluation_revision(args.db, ids) != revision:
-        raise ValueError("evaluation rows changed during baseline scoring; retry")
-    if metrics["n_rows"] != len(ids):
-        raise ValueError("baseline evaluation lost rows")
-    if not path.exists():
-        _save_cache(path, np.asarray(ids), probs)
-    metrics.update(held_out=True, evaluation_revision=revision, model_hash_used=identity, route=args.route)
-    bundle.atomic_write_json(args.output, _strip_nan(metrics))
+    targets = [(model_dir, args.output), *(comparisons or [])]
+    if len({output.resolve() for _, output in targets}) != len(targets):
+        raise ValueError("paired evaluation outputs must be distinct")
+    row_ids = np.asarray(ids)
+    with frozen_corpus(args.db) as snapshot:
+        for directory, _ in targets:
+            _require_held_out(args.db, directory, ids)
+        revision = cache_identity.evaluation_revision(args.db, ids)
+        # PostgreSQL workers and label reads import the same exported snapshot.
+        has_pg_snapshot = bool(snapshot) and collimator_data._is_pg(args.db)
+        for directory, output in targets:
+            identity = _deployed_model_hash(directory)
+            key = hashlib.sha256((identity + revision).encode()).hexdigest()
+            path = args.cache_root / _route_slug(args.route) / f"subset_{key}.npz"
+            cached_predictions = path.exists()
+            if cached_predictions:
+                with np.load(path) as cached:
+                    if not np.array_equal(cached["row_ids"], row_ids):
+                        raise ValueError("cached evaluation row IDs disagree")
+                    probs = cached["probs"]
+            else:
+                probs = _extract_and_predict(
+                    route_dir=directory, db_path=args.db, row_ids=ids, workers=args.workers,
+                )
+            metrics = _metrics(row_ids, probs, db_path=args.db, subset_ids=None)
+            if not has_pg_snapshot and cache_identity.evaluation_revision(args.db, ids) != revision:
+                raise ValueError("evaluation rows changed during baseline scoring; retry")
+            if metrics["n_rows"] != len(ids):
+                raise ValueError("baseline evaluation lost rows")
+            if not cached_predictions:
+                _save_cache(path, row_ids, probs)
+            metrics.update(held_out=True, evaluation_revision=revision, model_hash_used=identity, route=args.route)
+            bundle.atomic_write_json(output, _strip_nan(metrics))
     return 0
 
 
@@ -558,12 +569,18 @@ def main() -> int:
     p.add_argument("--workers", type=int, default=0,
                    help="Feature extraction workers (0 = auto).")
     p.add_argument("--output", required=True, type=Path)
+    p.add_argument(
+        "--compare", nargs=2, action="append", default=[], type=Path, metavar=("ROOT", "OUTPUT"),
+        help="Also score this bundle root on the same row IDs and corpus snapshot (repeatable).",
+    )
     p.add_argument("--log-level", default="INFO")
     args = p.parse_args()
     logging.basicConfig(level=args.log_level, format="%(asctime)s %(levelname)s %(message)s")
 
     if not args.db:
         raise SystemExit("--db required (or set DB env)")
+    if args.compare and args.row_ids_file is None:
+        p.error("--compare requires --row-ids-file")
 
     route_dir = _resolve_route_dir(args.deploy_root, args.route)
     if not route_dir.is_dir():
@@ -591,7 +608,8 @@ def main() -> int:
         model_dir = general_dir
 
     if args.row_ids_file is not None:
-        return _score_subset(args, model_dir)
+        comparisons = [(_resolve_route_dir(root, args.route), report) for root, report in args.compare]
+        return _score_subset(args, model_dir, comparisons)
 
     file_types = args.file_type or _file_types_for_route(args.route, route_dir, args.deploy_root)
     db_revision = cache_identity.database_revision(args.db)

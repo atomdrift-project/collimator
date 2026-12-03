@@ -102,6 +102,7 @@ def _op_recall(metrics: dict[str, Any] | None) -> float | None:
 
 # train_config field -> EXP_* env var the Makefile experiment target accepts.
 _TRAIN_CONFIG_TO_EXP_ENV: dict[str, str] = {
+    "learner":                "LEARNER",
     "n_estimators":           "EXP_ESTIMATORS",
     "max_depth":              "EXP_MAX_DEPTH",
     "learning_rate":          "EXP_LEARNING_RATE",
@@ -287,7 +288,7 @@ def _select_best_run(
                 run = json.load(f)
         except (OSError, json.JSONDecodeError):
             continue
-        if run.get("route") != route:
+        if run.get("route") != route or run.get("research_only") is True:
             continue
         metrics = run.get("sampled_test_metrics") or {}
         ap = metrics.get("avg_precision")
@@ -376,20 +377,26 @@ def _select_best_run(
 def _resolve_env(run: dict[str, Any], extra: dict[str, str]) -> dict[str, str]:
     """Build the EXP_*/COLLIMATOR_* env layered as: train_config -> feature_env -> extra (caller wins)."""
     env: dict[str, str] = {}
-    for field, value in (run.get("train_config") or {}).items():
+    train_config = run.get("train_config") or {}
+    for field, value in train_config.items():
         if value is None:
             continue
         exp_name = _TRAIN_CONFIG_TO_EXP_ENV.get(field)
         if exp_name is None:
             continue
         env[exp_name] = _format_env_value(value)
+    benign_weights = train_config.get("benign_filetype_weights")
+    if benign_weights:
+        env["EXP_BENIGN_FILETYPE_WEIGHT"] = ",".join(
+            f"{filetype}={_format_env_value(weight)}" for filetype, weight in sorted(benign_weights.items())
+        )
     cutoff = replay_malware_score(run)
     if cutoff is not None:
         env["EXP_MIN_MALWARE_SCORE"] = str(cutoff)
-    # Top-level fields the experiment spec carries explicitly.
-    if isinstance(run.get("seed"), int):
-        env["SEED"] = _format_env_value(run["seed"])
     spec = run.get("experiment_spec") or {}
+    seed = run.get("seed", spec.get("seed"))
+    if type(seed) is int:
+        env["SEED"] = _format_env_value(seed)
     for src_key, env_name in (
         ("train_samples", "EXP_TRAIN_SAMPLES"),
         ("max_test_samples", "EXP_MAX_TEST_SAMPLES"),

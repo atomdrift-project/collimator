@@ -108,3 +108,23 @@ def test_qualified_counts_handle_lower_cutoffs_and_new_local_counts(tmp_path):
         assert counts.count_at_least("trigram",10)==3
         counts.increment("trigram",("a","b","x"),n=5)
         assert counts.top("trigram",1,10)==["a + b + x"]
+
+
+def test_bulk_merge_into_a_consumer_of_read_only_wal_sources(tmp_path):
+    # Published fold counts are durable (WAL) and attached read-only. Switching the
+    # journal off for the bulk load must touch only the consumer's own database.
+    published = tmp_path/"published.sqlite"
+    with VocabularyCounts(str(published),durable=True) as counts:
+        counts.group_combinations("trigram",["a","b","c"],3,n=6)
+        counts.record_batch("shared:0",None,16)
+    shard = tmp_path/"shard.sqlite"
+    with VocabularyCounts(str(shard)) as counts:
+        counts.increment("benign_trigram",("a","b","c"),n=2)
+    with VocabularyCounts(str(tmp_path/"consumer.sqlite"),durable=True) as counts:
+        counts.attach_shared(CountView(str(published),"trigram"))
+        assert counts.top("trigram",1,1)==["a + b + c"]  # reading attaches the source
+        merge = vocabulary.TieredMerge(counts)
+        merge.add(CountView(str(shard),"benign_trigram"))
+        merge.finish()
+        assert dict(counts.view("benign_trigram").items())=={"a + b + c":2}
+        assert counts.db.execute("PRAGMA main.journal_mode").fetchone()[0]=="wal"

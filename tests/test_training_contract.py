@@ -40,10 +40,11 @@ def db(tmp_path):
 def test_training_knobs_and_seed_cannot_change_evaluation_cohort(monkeypatch, natural):
     rows = []
     for i in range(500):
-        rows.extend((i * 4 + j, label, partition, str(i * 4 + j), i % 5)
-                    for j, label, partition in ((1, 1, "train"), (2, 0, "train"),
-                                                 (3, 1, "dev"), (4, 0, "dev")))
-    monkeypatch.setattr(experiment.data, "stream_partitioned_metadata_grouped",
+        rows.extend(
+            experiment.data.CorpusRow(i * 4 + j, f"{i * 4 + j:062x}{bucket}", label, "go", i % 5, "", 0)
+            for j, label, bucket in ((1, 1, "80"), (2, 0, "80"), (3, 1, "20"), (4, 0, "20"))
+        )
+    monkeypatch.setattr(experiment.data, "stream_corpus",
                         lambda *a, **kw: iter(rows))
     def sample(seed, cap, cutoff):
         return experiment.sample_partitioned_reports(
@@ -256,12 +257,14 @@ def test_experiment_artifacts_cache_and_database_mutation(tmp_path, monkeypatch,
     )
     # Compare the deployed artifact on precisely the screened dev rows, then reuse
     # its score cache. Both paths must preserve the cohort and held-out proof.
-    for _ in range(2):
-        assert baseline._score_subset(baseline_args, output) == 0
+    comparison_output = tmp_path / "comparison.json"
+    for comparisons in (None, [(output, comparison_output)]):
+        assert baseline._score_subset(baseline_args, output, comparisons) == 0
         metrics = json.loads(baseline_output.read_text())
         assert metrics["evaluation_revision"] == first["evaluation_revision"]
         assert metrics["held_out"] is True
         assert metrics["n_rows"] == len(first["test_sample_row_ids"])
+    assert json.loads(comparison_output.read_text()) == metrics
     # Cache reuse must restore the keyed artifact without fitting another model.
     with monkeypatch.context() as patch:
         def unexpected_fit(*args, **kwargs):

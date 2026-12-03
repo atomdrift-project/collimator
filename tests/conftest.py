@@ -8,6 +8,12 @@ _REAL_ITER = data.iter_cleave_results
 
 
 @pytest.fixture(autouse=True)
+def _no_shared_fit_history(monkeypatch):
+    """Keep tests from reading or appending to the repository's measured-fit history."""
+    monkeypatch.setenv("COLLIMATOR_FIT_HISTORY_FILE", "")
+
+
+@pytest.fixture(autouse=True)
 def _iteration_follows_a_patched_fetch(monkeypatch):
     """Tests stub the database by patching ``data.fetch_cleave_results``.
 

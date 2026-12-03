@@ -152,6 +152,16 @@ def test_accepted_membership_survives_replay_default_and_make_translation():
     assert translated['EXP_ENSEMBLE_SEEDS']=='42,44'
 
 
+def test_accepted_single_seed_and_filetype_weights_reach_make() -> None:
+    run = {
+        "train_config": {"benign_filetype_weights": {"zip": 1.5, "pe": 3.0}},
+        "experiment_spec": {"seed": 44},
+    }
+    env = _mod._translate_env_for_make(_mod._resolve_env(run, {}))
+    assert env["SEED"] == "44"
+    assert env["EXP_BENIGN_FILETYPE_WEIGHT"] == "pe=3,zip=1.5"
+
+
 def test_keyword_settings_survive_full_training_make_replay() -> None:
     values = {"RULE_KEYWORDS": "0", "DESCRIPTION_KEYWORDS": "1",
               "KEYWORD_VOCAB_MAX": "50000", "KEYWORD_MIN_FREQ": "2"}

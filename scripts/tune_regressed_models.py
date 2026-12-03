@@ -31,7 +31,7 @@ from collimator.fit_resources import estimate_fit_gb, fit_reservation
 
 LOG = logging.getLogger('regressed_models')
 ROUTES = ['filetypes/apk_android', 'filetypes/rust', 'filetypes/kotlin',
-          'filetypes/go', 'filetypes/html', 'filegroups/portable']
+          'filetypes/go', 'filetypes/html', 'filegroups/bytecode']
 VARIANTS = {
     'control': {},
     'cap5': {'max_delta_step': 5.0},
@@ -66,7 +66,7 @@ def profile(labels, probability, filetypes, route):
         str(ft): study.metrics(labels[filetypes == ft], probability[filetypes == ft])
         for ft in np.unique(filetypes)
     }
-    target = np.isin(filetypes, list(PYTHON_BYTECODE)) if route == 'filegroups/portable' else np.ones(len(labels), bool)
+    target = np.isin(filetypes, list(PYTHON_BYTECODE)) if route == 'filegroups/bytecode' else np.ones(len(labels), bool)
     result['target'] = study.metrics(labels[target], probability[target])
     return result
 
@@ -186,7 +186,7 @@ def run_route(args, route):
     # No assessment values participate in this choice, including seed admission.
     freeze(root / 'frozen-winner.json', {'winner': winner, 'current': current, 'comparisons': records})
     assessment = ~selection
-    target = np.isin(filetypes, list(PYTHON_BYTECODE)) if route == 'filegroups/portable' else np.ones(len(yd), bool)
+    target = np.isin(filetypes, list(PYTHON_BYTECODE)) if route == 'filegroups/bytecode' else np.ones(len(yd), bool)
     reports = {}
     for entry in [current, winner]:
         p = predictions[entry['key']]

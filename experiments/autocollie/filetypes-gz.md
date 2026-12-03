@@ -722,3 +722,27 @@ _No specs ran._
 
 </details>
 
+## Cycle `20261129T212702-filetypes-gz` — 2026-11-29T21:27:02Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `9c5fd6d32c369a75` | try_trait_path_depth | ok | 0.6009 | 0.7538 | 0.7018 | 400 | [log](out/autocollie/runs/2026-11-29T21-27-53_20261129T212702-filetypes-gz_try_trait_path_depth.log) |
+
+<details><summary>Spec details</summary>
+
+- **`try_trait_path_depth`** `EXP_AIR_GAP_SIGNAL=1 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=250 EXP_BLINDFOLD=1 …` — Directed knob trial (--try-knobs=trait_path_depth=5): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle. Seeded from archived full-train 31e11cc657d0978f (2026-06-14T23:39:10Z).
+
+</details>
+
+## Cycle `20261129T232135-filetypes-gz` — 2026-11-29T23:21:35Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `b5754e2af306b12c` | try_keyword_min_freq_keyword_selection_keyword_vocab_max_rule_description_keywords | ok | 0.5973 | 0.7785 | 0.6796 | 579 | [log](out/autocollie/runs/2026-11-29T23-22-35_20261129T232135-filetypes-gz_try_keyword_min_freq_keyword_selection_keyword_vocab_max_rule_description_keywords.log) |
+
+<details><summary>Spec details</summary>
+
+- **`try_keyword_min_freq_keyword_selection_keyword_vocab_max_rule_description_keywords`** `EXP_AIR_GAP_SIGNAL=1 EXP_ARCHIVE_MEMBER_CONTEXT=0 EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=2 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=250 …` — Directed knob trial (--try-knobs=rule_description_keywords=true,keyword_selection=balanced_mi,keyword_vocab_max=5000,keyword_min_freq=5): forced onto this route's best-known config to measure the knob's isolated effect vs the deployed bundle. Starting run: 9c5fd6d32c369a75 (same recent evaluation cohort).
+
+</details>
+

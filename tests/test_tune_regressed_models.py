@@ -23,11 +23,11 @@ def test_tail_selection_uses_one_fp_recall_and_preserves_overall_ranking():
     assert tuning.choose(candidates, current)['variant'] == 'tail_gain'
 
 
-def test_portable_objective_measures_python_bytecode_separately():
+def test_bytecode_objective_measures_python_bytecode_separately():
     labels = np.array([0, 0, 1, 1, 0, 1])
     probability = np.array([.8, .7, .9, .6, .1, .95], dtype=np.float32)
     filetypes = np.array(['pyc'] * 4 + ['java_class'] * 2)
-    value = tuning.profile(labels, probability, filetypes, 'filegroups/portable')
+    value = tuning.profile(labels, probability, filetypes, 'filegroups/bytecode')
     assert value['target']['rows'] == 4
     assert value['target']['malware'] == 2
     assert value['rows'] == 6

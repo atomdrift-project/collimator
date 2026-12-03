@@ -282,20 +282,122 @@ def _diagnosis():
         return 'diagnosis unavailable'
 
 
-def estimate_fit_gb(matrix, config):
-    # The original matrix is already accounted for by current memory usage.
-    # Budget another split, native learner storage, and temporary work. CV
-    # needs an extra subset. Never use row count alone for sparse matrices.
+def _fit_shape(matrix, config):
+    """(kind, matrix GiB, histogram GiB, default multiplier) of one fit."""
     if hasattr(matrix, 'indptr'):
         size = sum(a.nbytes for a in (matrix.data, matrix.indices, matrix.indptr))
     else:
         size = matrix.nbytes
-    multiplier = 3.5 if config is None or config.n_folds >= 2 else 2.5
+    cv = config is None or config.n_folds >= 2
     # More threads can require more histogram workspace even at the same nnz.
     # Bound an additional 256-bin gradient/hessian workspace per feature/thread.
     threads = max(1, getattr(config, 'num_threads', None) or 8)
     histogram = matrix.shape[1] * 256 * 16 * threads / 2**30
-    return 2.0 + multiplier * size / 2**30 + histogram
+    return ('cv' if cv else 'single'), size / 2**30, histogram, (3.5 if cv else 2.5)
+
+
+# Learning the multiplier from measured peaks. Matrices below this size are
+# dominated by the fixed allowance, so their ratios say nothing about scaling.
+_HISTORY_MIN_MATRIX_GB = 0.5
+_HISTORY_MIN_RECORDS = 3
+_HISTORY_RECENT = 20
+_HISTORY_SAFETY = 1.25
+_HISTORY_FLOOR = 1.0
+
+
+def _history_path():
+    """Where measured fit peaks accumulate across runs, or None when not recorded.
+
+    COLLIMATOR_FIT_HISTORY_FILE names the file ('' turns recording and learning
+    off). Without it, coordinated runs (COLLIMATOR_FIT_RESOURCE_DIR set) share
+    out/cache/fit-history.jsonl in the repository; ad-hoc fits record nothing.
+    """
+    value = os.getenv('COLLIMATOR_FIT_HISTORY_FILE')
+    if value is not None:
+        return Path(value) if value else None
+    if os.getenv('COLLIMATOR_FIT_RESOURCE_DIR'):
+        return Path(__file__).resolve().parents[2] / 'out' / 'cache' / 'fit-history.jsonl'
+    return None
+
+
+def learned_multiplier(kind, default):
+    """The matrix multiplier recent measured fits of this kind justify.
+
+    The largest per-GiB peak among the most recent fits, with a safety margin,
+    never above the static default (history can only tighten the estimate) and
+    never below the floor. The default until enough fits have been measured.
+    """
+    path = _history_path()
+    if path is None:
+        return default
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return default
+    ratios = []
+    for line in lines:
+        try:
+            record = json.loads(line)
+            if record['kind'] == kind and record['matrix_gb'] >= _HISTORY_MIN_MATRIX_GB:
+                # Charge the whole peak beyond the histogram to the matrix: the
+                # fixed allowance then stays as extra margin.
+                ratios.append(max(0.0, record['peak_gb'] - record['histogram_gb']) / record['matrix_gb'])
+        except (ValueError, KeyError, TypeError, ZeroDivisionError):
+            continue
+    if len(ratios) < _HISTORY_MIN_RECORDS:
+        return default
+    return min(default, max(_HISTORY_FLOOR, max(ratios[-_HISTORY_RECENT:]) * _HISTORY_SAFETY))
+
+
+def estimate_fit_gb(matrix, config):
+    # The original matrix is already accounted for by current memory usage.
+    # Budget another split, native learner storage, and temporary work. CV
+    # needs an extra subset. Never use row count alone for sparse matrices.
+    kind, size, histogram, default = _fit_shape(matrix, config)
+    return 2.0 + learned_multiplier(kind, default) * size + histogram
+
+
+def _reset_peak():
+    """Restart this process's peak-RSS counter; its current RSS in GiB, or None."""
+    try:
+        Path('/proc/self/clear_refs').write_text('5')
+        return _status_gib('VmRSS:')
+    except OSError:
+        return None
+
+
+def _status_gib(field):
+    try:
+        for line in Path('/proc/self/status').read_text().splitlines():
+            if line.startswith(field):
+                return int(line.split()[1]) / 2**20
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _record_peak(matrix, config, estimate, base):
+    """Log a finished fit's measured peak growth and add it to the history."""
+    peak = _status_gib('VmHWM:')
+    if base is None or peak is None:
+        return
+    kind, size, histogram, _ = _fit_shape(matrix, config)
+    growth = max(0.0, peak - base)
+    log.info('fit peak: %.1f GiB above its starting RSS; budgeted %.1f GiB (%s fit, %.1f GiB matrix)',
+             growth, estimate, kind, size)
+    path = _history_path()
+    if path is None:
+        return
+    record = dict(time=round(time.time()), kind=kind, matrix_gb=round(size, 4),
+                  histogram_gb=round(histogram, 4), estimate_gb=round(estimate, 2),
+                  peak_gb=round(growth, 3))
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # One short line per append; O_APPEND keeps concurrent writers' lines whole.
+        with path.open('a') as history:
+            history.write(json.dumps(record) + '\n')
+    except OSError as error:
+        log.warning('could not record fit peak in %s: %s', path, error)
 
 
 @contextmanager
@@ -367,10 +469,15 @@ def fit_reservation(need):
 def budgeted_fit(fn):
     @wraps(fn)
     def wrapped(X, y, config=None, *args, **kwargs):
-        with fit_reservation(estimate_fit_gb(X, config)):
+        estimate = estimate_fit_gb(X, config)
+        with fit_reservation(estimate):
+            base = _reset_peak()
             try:
-                return fn(X, y, config, *args, **kwargs)
+                result = fn(X, y, config, *args, **kwargs)
             finally:
                 if os.getenv('COLLIMATOR_FIT_RESOURCE_DIR'):
                     release_unused_memory('after fit')
+            # Only a fit that finished says what a fit of this size needs.
+            _record_peak(X, config, estimate, base)
+            return result
     return wrapped

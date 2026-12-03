@@ -674,3 +674,9 @@ _No specs ran._
 
 </details>
 
+## December 3 L25 campaign
+
+Python scoring initially omitted key-value inputs present in the saved model layouts. After correcting extraction, all artifacts were scored on the same 261 malware and 2,410 benign dev rows. At one FP, the historical relative-rule model `f26664c90e331151` caught 173 malware (66.28%), the context lead 158 (60.54%), and the sparse hard-negative lead 155 (59.39%). The full refit `e1b8775d5520e883` caught 108 (41.38%), versus 79 (30.27%) for deployed. The corrected evidence supersedes the earlier reports in autocollie. [Paired results](../../out/experiments/l25-campaign-20261203/crx/replay_kv_spec/)
+
+With policy cuts locked before scoring, substituting the historical relative-rule artifact caught 165 of 245 test malware (67.35%) with six FPs among 2,360 benign samples. The published policy caught 123 with four FPs. A recalibration of the incumbent caught 135 with four FPs. The replacement exceeded both the one-FP allowance and the published count. [Locked policy assessment](../../out/experiments/l25-campaign-20261203/crx/archived-policy-assessment/result.json)
+

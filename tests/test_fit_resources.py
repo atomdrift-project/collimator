@@ -155,6 +155,78 @@ def test_estimate_scales_with_matrix_threads_and_cv():
                                      SimpleNamespace(n_folds=0, num_threads=8)) > small
 
 
+def _history(path, *records):
+    path.write_text(''.join(json.dumps(dict(kind='cv', histogram_gb=1.0, estimate_gb=0, time=0) | r) + '\n'
+                            for r in records))
+
+
+def test_measured_peaks_tighten_the_multiplier(tmp_path, monkeypatch):
+    path = tmp_path / 'fit-history.jsonl'
+    monkeypatch.setenv('COLLIMATOR_FIT_HISTORY_FILE', str(path))
+    assert resources.learned_multiplier('cv', 3.5) == 3.5  # no history yet
+    # Peaks 1.0/1.2/1.1 GiB per matrix GiB beyond the histogram; the largest, plus margin.
+    _history(path, dict(matrix_gb=10, peak_gb=11), dict(matrix_gb=10, peak_gb=13),
+             dict(matrix_gb=20, peak_gb=23))
+    assert resources.learned_multiplier('cv', 3.5) == pytest.approx(1.2 * 1.25)
+    assert resources.learned_multiplier('single', 2.5) == 2.5  # other kinds keep the default
+
+
+def test_history_never_loosens_or_trusts_too_little(tmp_path, monkeypatch):
+    path = tmp_path / 'fit-history.jsonl'
+    monkeypatch.setenv('COLLIMATOR_FIT_HISTORY_FILE', str(path))
+    # Two measured fits are not enough, and tiny matrices do not count.
+    _history(path, dict(matrix_gb=10, peak_gb=11), dict(matrix_gb=10, peak_gb=11),
+             dict(matrix_gb=0.1, peak_gb=1.1), dict(matrix_gb=0.1, peak_gb=1.1))
+    assert resources.learned_multiplier('cv', 3.5) == 3.5
+    # A fit that needed more than the default never raises the estimate above it.
+    _history(path, *[dict(matrix_gb=10, peak_gb=60)] * 3)
+    assert resources.learned_multiplier('cv', 3.5) == 3.5
+    # A history of near-zero peaks still leaves the floor.
+    _history(path, *[dict(matrix_gb=10, peak_gb=1)] * 3)
+    assert resources.learned_multiplier('cv', 3.5) == 1.0
+    path.write_text('not json\n{"kind": "cv"}\n')
+    assert resources.learned_multiplier('cv', 3.5) == 3.5
+
+
+def test_history_is_off_when_disabled_and_for_ad_hoc_fits(monkeypatch):
+    monkeypatch.setenv('COLLIMATOR_FIT_HISTORY_FILE', '')
+    assert resources._history_path() is None
+    monkeypatch.delenv('COLLIMATOR_FIT_HISTORY_FILE')
+    monkeypatch.delenv('COLLIMATOR_FIT_RESOURCE_DIR', raising=False)
+    assert resources._history_path() is None
+    monkeypatch.setenv('COLLIMATOR_FIT_RESOURCE_DIR', '/nonexistent')
+    assert resources._history_path().name == 'fit-history.jsonl'
+
+
+@pytest.mark.skipif(not Path('/proc/self/clear_refs').exists(), reason='peaks are measured through /proc')
+def test_a_finished_fit_records_its_measured_peak(tmp_path, monkeypatch):
+    import numpy as np
+    from types import SimpleNamespace
+    path = tmp_path / 'fit-history.jsonl'
+    monkeypatch.setenv('COLLIMATOR_FIT_HISTORY_FILE', str(path))
+    monkeypatch.setenv('COLLIMATOR_FIT_RESOURCE_DIR', str(tmp_path / 'state'))
+    monkeypatch.setattr(resources, '_available', lambda: 100)
+
+    @resources.budgeted_fit
+    def fit(X, y, config):
+        workspace = np.ones(64 * 2**20 // 8)  # 64 MiB, touched
+        return float(workspace.sum())
+
+    fit(np.zeros((100, 20), dtype=np.float32), np.zeros(100), SimpleNamespace(n_folds=5, num_threads=1))
+    record = json.loads(path.read_text())
+    # Kernel RSS counters are batched per CPU, so small peaks read a little low.
+    assert record['kind'] == 'cv' and record['peak_gb'] >= 0.03
+    assert record['estimate_gb'] > record['peak_gb']
+
+    @resources.budgeted_fit
+    def failing(X, y, config):
+        raise RuntimeError('boom')
+
+    with pytest.raises(RuntimeError):
+        failing(np.zeros((100, 20), dtype=np.float32), np.zeros(100), SimpleNamespace(n_folds=5, num_threads=1))
+    assert len(path.read_text().splitlines()) == 1  # a failed fit teaches nothing
+
+
 @pytest.mark.skipif(not Path('/proc/self/stat').exists(), reason='fit reservations identify processes through /proc')
 def test_parallel_fit_admission_is_atomic_and_recovers_killed_owner(tmp_path):
     script = '''

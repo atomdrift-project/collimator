@@ -84,6 +84,7 @@ from .profiling import timed
 import collections
 import faulthandler
 import fcntl
+import gc
 import hashlib
 import json
 import logging
@@ -98,6 +99,7 @@ import time
 import tempfile
 from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -1033,15 +1035,27 @@ def feature_config_from_env() -> FeatureConfig:
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _alias(obj: dict[str, Any], *keys: str) -> Any:
+def _alias(obj: dict[str, Any], first: str, second: str | None = None, third: str | None = None, *more: str) -> Any:
     """First non-None value among key aliases (new key first, old fallbacks).
 
     Bridges cleave's v7 long keys (`files`, `find`, `conf`, `crit`, …) with the
     legacy short keys (`fs`, `ts`, `c`, `l`, …) so collimator parses old stored
     reports and new cleave output alike. Mirrors prism's parse-old/emit-new
     handling: both schemes are read; only the new scheme is emitted.
+
+    Called several hundred times per file, nearly always with two or three keys, so
+    those are positional parameters: no tuple is built or iterated per call.
     """
-    for key in keys:
+    value = obj.get(first)
+    if value is not None or second is None:
+        return value
+    value = obj.get(second)
+    if value is not None or third is None:
+        return value
+    value = obj.get(third)
+    if value is not None:
+        return value
+    for key in more:
         value = obj.get(key)
         if value is not None:
             return value
@@ -1212,15 +1226,44 @@ def _metric_equivalents() -> tuple[tuple[tuple[str, str], ...], ...]:
 _METRIC_EQUIVALENTS = _metric_equivalents()
 
 
+def _metric_rename_index() -> tuple[dict[str, frozenset[str]], dict[tuple[str, str], tuple[int, ...]]]:
+    """Which equivalence groups each (metric group, field) spelling can start.
+
+    A group only does anything when at least one of its spellings is present, and
+    a stored report spells a handful of the ~110 groups, so finding the present
+    ones from the report's own keys is far cheaper than testing all of them.
+    """
+    fields: dict[str, set[str]] = {}
+    starts: dict[tuple[str, str], list[int]] = {}
+    for index, equivalents in enumerate(_METRIC_EQUIVALENTS):
+        for group, field in equivalents:
+            fields.setdefault(group, set()).add(field)
+            starts.setdefault((group, field), []).append(index)
+    return ({group: frozenset(names) for group, names in fields.items()},
+            {key: tuple(indexes) for key, indexes in starts.items()})
+
+
+_METRIC_RENAME_FIELDS, _METRIC_RENAME_STARTS = _metric_rename_index()
+
+
 def _backfill_renamed_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
     """Read old/new spellings symmetrically without mutating stored reports.
 
     Explicit values (including zero/null) and malformed groups win. Only
     missing aliases are filled; genuinely absent facts remain absent.
     """
+    present: set[int] = set()
+    for group, original in metrics.items():
+        names = _METRIC_RENAME_FIELDS.get(group)
+        if names is not None and isinstance(original, dict):
+            for field in original.keys() & names:
+                present.update(_METRIC_RENAME_STARTS[(group, field)])
+    if not present:
+        return metrics
     result = metrics
     copied_groups: set[str] = set()
-    for equivalents in _METRIC_EQUIVALENTS:
+    for index in sorted(present):
+        equivalents = _METRIC_EQUIVALENTS[index]
         source = next(((group, field) for group, field in equivalents
                        if isinstance(metrics.get(group), dict) and field in metrics[group]), None)
         if source is None:
@@ -1431,10 +1474,26 @@ def file_risk(file_entry: dict[str, Any]) -> Any:
     return _alias(file_entry, "risk", "x")
 
 
+# A report lists a finding's id under its trained name several times (summary, n-grams,
+# presence), and the ids are a vocabulary of a few thousand traits, so the translation
+# is remembered. Bounded: cleared when full.
+_TRAINED_FINDING_IDS: dict[str, str] = {}
+_TRAINED_FINDING_IDS_MAX = 65_536
+
+
 def finding_id(finding: dict[str, Any]) -> Any:
     """Return a finding's id (v7 `id`, else v4 `i`), under its trained name."""
-    fid = _alias(finding, "id", "i")
-    return legacy_finding_id(fid) if isinstance(fid, str) else fid
+    fid = finding.get("id")
+    if fid is None:
+        fid = finding.get("i")
+    if isinstance(fid, str):
+        trained = _TRAINED_FINDING_IDS.get(fid)
+        if trained is None:
+            if len(_TRAINED_FINDING_IDS) >= _TRAINED_FINDING_IDS_MAX:
+                _TRAINED_FINDING_IDS.clear()
+            trained = _TRAINED_FINDING_IDS[fid] = legacy_finding_id(fid)
+        return trained
+    return fid
 
 
 def finding_conf(finding: dict[str, Any]) -> Any:
@@ -1465,8 +1524,34 @@ def _float(value: Any, default: float = 0.0) -> float:
         return default
 
 
+def _normalize_str_token(value: str, max_len: int) -> str:
+    """Strip, collapse whitespace runs to one space, and cap at max_len characters.
+
+    A string that is printable and has no leading, trailing or doubled space is already
+    normal: every whitespace character other than U+0020 is non-printable, so str.split()
+    would find nothing to collapse. That is almost every symbol name (415 of 417k unique
+    call targets and members in an archives batch changed), so it skips the split and
+    join, and needs no cache: the memo it replaced missed on 22% of calls.
+    """
+    if value and value.isprintable() and value[0] != " " and value[-1] != " " and "  " not in value:
+        return value if len(value) <= max_len else value[:max_len]
+    token = value.strip()
+    if not token:
+        return ""
+    token = " ".join(token.split())
+    if len(token) > max_len:
+        token = token[:max_len]
+    return token
+
+
 def _normalize_vocab_token(value: Any, *, max_len: int = 96) -> str:
-    """Normalize report strings for bounded experimental vocabularies."""
+    """Normalize report strings for bounded experimental vocabularies.
+
+    Symbol and import names repeat across millions of findings, so the string
+    case, which is nearly all of them, is memoized.
+    """
+    if type(value) is str:
+        return _normalize_str_token(value, max_len)
     token = str(value or "").strip()
     if not token:
         return ""
@@ -1474,6 +1559,41 @@ def _normalize_vocab_token(value: Any, *, max_len: int = 96) -> str:
     if len(token) > max_len:
         token = token[:max_len]
     return token
+
+
+def _all_normal_names(names: Any) -> bool:
+    """True when `names` is a list of strings that normalization would leave as they are.
+
+    Each must be 2 to 96 characters, printable, with no leading, trailing or doubled
+    space (see _normalize_str_token). Checked on the "|"-joined text in C: a space next
+    to a "|" is a leading or trailing space of some name, and "|" inside a name can only
+    make this say False, which sends the list through the per-name loop instead.
+    """
+    if type(names) is not list or not names or set(map(type, names)) != {str}:
+        return False
+    if min(map(len, names)) < 2 or max(map(len, names)) > 96:
+        return False
+    joined = "|".join(names)
+    return (joined.isprintable() and "  " not in joined and " |" not in joined
+            and "| " not in joined and joined[0] != " " and joined[-1] != " ")
+
+
+# Imports repeat across files (3.8x in an archives batch), so what `_file_symbols`
+# takes from one [lib, name] pair is remembered. Bounded: cleared when full.
+_IMPORT_PAIR_SYMBOLS: dict[tuple[str, str], tuple[str, ...]] = {}
+_IMPORT_PAIR_SYMBOLS_MAX = 131_072
+
+
+def _import_pair_symbols(lib: str, name: str) -> tuple[str, ...]:
+    """The symbols an import listed as [lib, name] (both strings) contributes."""
+    found = []
+    name_sym = _normalize_str_token(name, 96)
+    if len(name_sym) >= 2:
+        found.append(name_sym)
+    sym = _normalize_str_token(f"{lib}!{name}" if lib and name else name or lib, 96)
+    if len(sym) >= 2:
+        found.append(sym)
+    return tuple(found)
 
 
 def _file_symbols(file_entry: dict[str, Any]) -> set[str]:
@@ -1489,40 +1609,59 @@ def _file_symbols(file_entry: dict[str, Any]) -> set[str]:
     `ff.ct`/`ff.mc` only appear in cleave's newer (filefacts-backed)
     schema; on older reports `facts.get("ct")` returns None and the
     loop is a no-op. So the read is naturally graceful — no gate.
+
+    This runs once per file and each file lists ~100 symbols, so the common shapes
+    (string names, [lib, name] lists of strings) take straight-line paths; anything
+    else goes through the general code, which defines the result.
     """
     symbols: set[str] = set()
+    add = symbols.add
+    pairs = _IMPORT_PAIR_SYMBOLS
+    normalize = _normalize_str_token
     for raw in file_imports(file_entry):
+        if type(raw) is list and len(raw) > 1 and type(raw[0]) is str and type(raw[1]) is str:
+            key = (raw[0], raw[1])
+            found = pairs.get(key)
+            if found is None:
+                found = _import_pair_symbols(raw[0], raw[1])
+                if len(pairs) >= _IMPORT_PAIR_SYMBOLS_MAX:
+                    pairs.clear()
+                pairs[key] = found
+            symbols.update(found)
+            continue
         if isinstance(raw, (list, tuple)):
             lib = _tuple_string(raw, 0)
             name = _tuple_string(raw, 1)
             name_sym = _normalize_vocab_token(name)
             if len(name_sym) >= 2:
-                symbols.add(name_sym)
+                add(name_sym)
             raw = f"{lib}!{name}" if lib and name else name or lib
         if isinstance(raw, dict):
             raw = raw.get("n") or raw.get("name") or raw.get("symbol")
         sym = _normalize_vocab_token(raw)
         if len(sym) >= 2:
-            symbols.add(sym)
+            add(sym)
     facts = file_facts(file_entry)
     for raw in _alias(facts, "exp", "x") or []:
-        name = _tuple_string(raw, 0) if isinstance(raw, (list, tuple)) else raw
-        sym = _normalize_vocab_token(name)
+        name = raw[0] if type(raw) is list and raw and type(raw[0]) is str else (
+            _tuple_string(raw, 0) if isinstance(raw, (list, tuple)) else raw)
+        sym = normalize(name, 96) if type(name) is str else _normalize_vocab_token(name)
         if len(sym) >= 2:
-            symbols.add(sym)
+            add(sym)
     for raw in (facts.get("funcs") or facts.get("fn")) or []:
-        name = _tuple_string(raw, 0) if isinstance(raw, (list, tuple)) else raw
-        sym = _normalize_vocab_token(name)
+        name = raw[0] if type(raw) is list and raw and type(raw[0]) is str else (
+            _tuple_string(raw, 0) if isinstance(raw, (list, tuple)) else raw)
+        sym = normalize(name, 96) if type(name) is str else _normalize_vocab_token(name)
         if len(sym) >= 2:
-            symbols.add(sym)
-    for raw in _alias(facts, "tgt", "ct") or []:
-        sym = _normalize_vocab_token(raw)
-        if len(sym) >= 2:
-            symbols.add(sym)
-    for raw in _alias(facts, "mbr", "mc") or []:
-        sym = _normalize_vocab_token(raw)
-        if len(sym) >= 2:
-            symbols.add(sym)
+            add(sym)
+    for names in (_alias(facts, "tgt", "ct") or [], _alias(facts, "mbr", "mc") or []):
+        if _all_normal_names(names):
+            symbols.update(names)
+            continue
+        for raw in names:
+            sym = normalize(raw, 96) if type(raw) is str else _normalize_vocab_token(raw)
+            if len(sym) >= 2:
+                add(sym)
     return symbols
 
 
@@ -2531,11 +2670,49 @@ _Z85_DIGITS = {char: i for i, char in enumerate(
     "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#")}
 
 
+_Z85_LUT = np.full(256, 255, dtype=np.uint8)
+for _char, _digit in _Z85_DIGITS.items():
+    _Z85_LUT[ord(_char)] = _digit
+
+
+def _decode_z85_fast(legacy: str) -> bytes | None:
+    """Decode well-formed Z85 with numpy; None sends anything else to the exact loop below."""
+    try:
+        raw = legacy.encode("latin-1")
+    except UnicodeEncodeError:
+        return None
+    digits = _Z85_LUT[np.frombuffer(raw, dtype=np.uint8)]
+    if (digits == 255).any():
+        return None
+    full, remainder = divmod(len(raw), 5)
+    out = b""
+    if full:
+        groups = digits[:full * 5].reshape(full, 5).astype(np.uint64)
+        values = groups[:, 0]
+        for column in range(1, 5):
+            values = values * 85 + groups[:, column]
+        if (values > 0xffffffff).any():
+            return None
+        out = values.astype(">u4").tobytes()
+    if remainder:
+        value = 0
+        for digit in digits[full * 5:].tolist():
+            value = value * 85 + digit
+        for _ in range(5 - remainder):
+            value = value * 85 + 84
+        if value > 0xffffffff:
+            return None
+        out += value.to_bytes(4, "big")[:remainder - 1]
+    return out
+
+
 def _decode_context_window(window):
     """Read byte text, arbitrary-length Z85, or schema 7's plain text.
 
     Decode only on demand. Missing windows contribute zero words; malformed
     encoded windows fail explicitly rather than becoming encoded-text features.
+    The common well-formed cases take vectorized paths; everything else runs the
+    original character loops, so malformed input raises exactly what it always did.
     """
     text, legacy, plain = window.get("s"), window.get("b"), window.get("t")
     if sum(value is not None for value in (text, legacy, plain)) != 1:
@@ -2547,12 +2724,23 @@ def _decode_context_window(window):
     if text is not None:
         if not isinstance(text, str):
             raise ValueError("context byte text must be a string")
+        try:
+            raw = text.encode("latin-1")
+        except UnicodeEncodeError:
+            raw = None  # U+0100 stands for a zero byte; anything higher is invalid
+        if raw is not None:
+            if b"\0" in raw:
+                raise ValueError("invalid context byte text")
+            return raw
         values = [ord(char) for char in text]
         if any(value == 0 or value > 256 for value in values):
             raise ValueError("invalid context byte text")
         return bytes(0 if value == 256 else value for value in values)
     if not isinstance(legacy, str) or len(legacy) % 5 == 1:
         raise ValueError("invalid context Z85 input")
+    fast = _decode_z85_fast(legacy)
+    if fast is not None:
+        return fast
     output = bytearray()
     for start in range(0, len(legacy), 5):
         chunk = legacy[start:start + 5]
@@ -2621,21 +2809,78 @@ def _keyword_sources():
     ) if enabled and source not in {group.strip() for group in disabled})
 
 
-def _count_keyword_reports(reports, counters):
-    """Tap a bounded report stream, counting once per report across all files."""
-    missing = collections.Counter()
-    for item in reports:
-        raw = item.get("cleave_result") if isinstance(item, dict) and "cleave_result" in item else item
-        report = _coerce_report(raw)
-        if report is not None:
-            for source, words in _report_keywords(
-                    report_files(report), counters, missing_counts=missing).items():
-                counters[source].update(words)
-        yield item
+def _tally_keyword_report(item, counters, missing) -> None:
+    """Add one report's keyword document frequencies (each word once per report)."""
+    raw = item.get("cleave_result") if isinstance(item, dict) and "cleave_result" in item else item
+    report = _coerce_report(raw)
+    if report is not None:
+        for source, words in _report_keywords(
+                report_files(report), counters, missing_counts=missing).items():
+            counters[source].update(words)
+
+
+def _log_missing_keywords(missing) -> None:
     if missing:
         log.info("description keywords: skipped missing/invalid description text for "
                  "%d findings across %d reports; other features retained",
                  missing["findings"], missing["reports"])
+
+
+def _count_keyword_reports(reports, counters):
+    """Tap a bounded report stream, counting once per report across all files."""
+    missing = collections.Counter()
+    for item in reports:
+        _tally_keyword_report(item, counters, missing)
+        yield item
+    _log_missing_keywords(missing)
+
+
+_KEYWORD_BATCH_ROWS = 500
+# Starting worker processes costs seconds; below this the parent is faster.
+_MIN_POOL_ROWS = 1500
+
+
+def _keyword_count_worker(args):
+    """Count the keyword document frequencies of one batch of rows, in a worker."""
+    from . import data  # noqa: PLC0415 — deferred to avoid circular import in workers
+
+    dsn, ids, sources = args
+    counters = {source: collections.Counter() for source in sources}
+    missing = collections.Counter()
+    for item in data.fetch_cleave_results(dsn, ids).values():
+        _tally_keyword_report(item, counters, missing)
+    return counters, missing
+
+
+def count_keyword_documents(db_path, row_ids_labels, sources, n_workers: int = 0):
+    """Document frequency of every keyword source over the whole training cohort.
+
+    The same counts as feeding each report through ``_count_keyword_reports``,
+    but batches are fetched, decoded and tallied in worker processes. A report's
+    words depend only on that report and counts are sums, so batch order and
+    grouping cannot change the result. Done in the parent this was one core
+    decoding every training report, hours on the large routes.
+    """
+    counters = {source: collections.Counter() for source in sources}
+    missing = collections.Counter()
+    tasks = [(db_path, [rid for rid, _label in batch], tuple(sources))
+             for batch in _batched(row_ids_labels, _KEYWORD_BATCH_ROWS)]
+    nw = min(resolve_worker_count(n_workers), len(tasks))
+    if nw > 1 and len(row_ids_labels) >= _MIN_POOL_ROWS:
+        with _feature_worker_pool(nw) as pool:
+            results = _memory_budgeted_unordered_iter(pool, _keyword_count_worker, iter(tasks), n_workers=nw)
+            for part, part_missing in results:
+                for source, counts in part.items():
+                    counters[source].update(counts)
+                missing.update(part_missing)
+    else:
+        for task in tasks:
+            part, part_missing = _keyword_count_worker(task)
+            for source, counts in part.items():
+                counters[source].update(counts)
+            missing.update(part_missing)
+    _log_missing_keywords(missing)
+    return counters
 
 
 def _add_keyword_vocab(spec, counters):
@@ -2788,7 +3033,7 @@ class _ExtractContext:
         "bigram_lookup_pair", "synergy_lookup_pair", "trigram_lookup_triple", "trigrams_by_first",
         "trait_path_depth", "ranked_ngrams", "tiered_slots", "fact_profiles",
         "bigrams_by_first", "tiered_by_first",
-        "keyword_lookups",
+        "keyword_lookups", "kv_lookup", "kv_shape", "kv_split",
         "metric_contract",
     )
 
@@ -2838,6 +3083,11 @@ class _ExtractContext:
                       if f"{source}:{word}" in name_to_idx}
             if lookup:
                 self.keyword_lookups[source] = lookup
+        self.kv_lookup = {name.removeprefix("kv:"): slot for name, slot in name_to_idx.items()
+                          if name.startswith("kv:")}
+        # Match Scan's interpretation of shape and split tokens in the saved vocabulary.
+        self.kv_shape = any(":" in token.partition("=")[0] for token in spec.kv_vocab)
+        self.kv_split = any("=part:" in token for token in spec.kv_vocab)
         # Fact profiles already checked or warned about for this layout.
         self.fact_profiles: set[str] = set()
 
@@ -4103,15 +4353,13 @@ def _apply_kv_vocab_features(
     vec: np.ndarray,
 ) -> None:
     """Experimental categorical ms.* key/value vocabulary features."""
-    lookup = ctx.absolute_lookup
-    config = feature_config_from_env()
     for file_entry in files:
         for token in _metric_kv_tokens(
             file_entry,
-            include_shape=config.include_kv_shape_features,
-            split_string_values=config.include_kv_value_split,
+            include_shape=ctx.kv_shape,
+            split_string_values=ctx.kv_split,
         ):
-            _assign(vec, lookup.get(f"kv:{token}"), 1.0)
+            _assign(vec, ctx.kv_lookup.get(token), 1.0)
 
 
 def _apply_mbc_id_features(
@@ -4954,7 +5202,7 @@ def _extract_into_at_depth(
     # features (its closest sibling) live there too.
     if "agg" in config.enabled_groups and config.include_mbc_id_vocab:
         _apply_mbc_id_features(files, ctx, vec)
-    if "kv" in config.enabled_groups and config.include_kv_vocab:
+    if ctx.kv_lookup:
         _apply_kv_vocab_features(files, ctx, vec)
     # Experimental feature batch + ATT&CK + targeted n-grams.
     if any((config.include_attack_features,
@@ -5286,6 +5534,8 @@ def _init_extract_worker(spec: FeatureSpec) -> None:
 # 13 GB RSS). Recycling bounds that to the peak of its last N tasks. A task is
 # ~1s and a respawn ~1s, so 500 costs well under 1% of throughput.
 _EXTRACT_TASKS_PER_WORKER = 500
+# How many times one extraction may replace a pool whose worker died before it fails.
+_EXTRACT_POOL_RESTARTS = int(os.getenv("COLLIMATOR_EXTRACTION_POOL_RESTARTS", "3"))
 
 
 @contextmanager
@@ -5342,6 +5592,73 @@ def _extract_batch_worker(
     return rows, cols, vals, labels
 
 
+_OOM_SCORE_ADJ_FILE = "/proc/self/oom_score_adj"
+_WORKER_OOM_SCORE_ADJ = 300
+
+
+def _prefer_worker_for_oom_kill(path: str = _OOM_SCORE_ADJ_FILE) -> int | None:
+    """Raise this process's oom_score_adj so the kernel kills a worker first.
+
+    The 2026-12-02 global OOM killed the systemd user manager (and the nightly with
+    it) while thousands of worker processes held the memory. oom_score is about
+    665 + 0.667 x oom_score_adj, nearly independent of size, so an extraction worker
+    (adj 0) ranked below dbus-broker (adj 200) and the user manager (adj 100). A
+    worker killed this way is restarted by the extraction pool's retry. Only raises
+    (an unprivileged process may not lower it); COLLIMATOR_WORKER_OOM_SCORE_ADJ sets
+    the value, and an empty string or "off" leaves the inherited value. Returns the
+    value now in effect, or None when it could not be read or written.
+    """
+    setting = os.getenv("COLLIMATOR_WORKER_OOM_SCORE_ADJ", str(_WORKER_OOM_SCORE_ADJ)).strip()
+    if setting.lower() in ("", "off"):
+        return None
+    try:
+        target = max(-1000, min(1000, int(setting)))
+        with open(path) as f:
+            current = int(f.read().strip())
+        if current >= target:
+            return current
+        with open(path, "w") as f:
+            f.write(str(target))
+        return target
+    except (OSError, ValueError):
+        return None
+
+
+# A worker holds every report of its fetch (up to ~20k files, millions of dicts and lists)
+# until the batch is done. With the default generation-0 threshold of 2000 the collector
+# runs constantly and keeps re-walking that live set: orjson.loads costs 217 us per
+# report against 95 us with the collector off, and an archives batch spends ~25% of its
+# CPU in it. Reports are acyclic trees, so there is nothing for it to find. Raising
+# the threshold keeps the collector (cyclic garbage is still reclaimed) but makes it
+# rare: measured on 600 archives rows, 12.9-14.2 s CPU -> 10.6-10.8 s for +4% peak RSS.
+_WORKER_GC_THRESHOLD = 300_000
+
+
+def _tune_worker_gc() -> int | None:
+    """Raise this worker's generation-0 GC threshold; returns it, or None when left alone.
+
+    COLLIMATOR_WORKER_GC_THRESHOLD sets the value; "0", "off" or an empty string keeps
+    the interpreter default. Workers only: the parent keeps the default.
+    """
+    setting = os.getenv("COLLIMATOR_WORKER_GC_THRESHOLD", str(_WORKER_GC_THRESHOLD)).strip().lower()
+    if setting in ("", "0", "off"):
+        return None
+    threshold = int(setting)
+    if threshold < 0:
+        raise ValueError("COLLIMATOR_WORKER_GC_THRESHOLD must not be negative")
+    _, gen1, gen2 = gc.get_threshold()
+    gc.set_threshold(threshold, gen1, gen2)
+    return threshold
+
+
+def _init_worker_oom(initializer: Callable | None, initargs: tuple) -> None:
+    """Spawn-safe pool initializer: prefer this worker for the OOM killer, quiet its GC, then chain."""
+    _prefer_worker_for_oom_kill()
+    _tune_worker_gc()
+    if initializer is not None:
+        initializer(*initargs)
+
+
 @contextmanager
 def _feature_worker_pool(
     n_workers: int, spec: FeatureSpec | None = None,
@@ -5368,6 +5685,7 @@ def _feature_worker_pool(
         initializer, initargs = _init_extract_worker, (spec,)
     if os.environ.get("COLLIMATOR_PROFILE_DIR"):
         initializer, initargs = initialize_worker, (initializer, initargs)
+    initializer, initargs = _init_worker_oom, (initializer, initargs)
     try:
         for name in thread_vars:
             os.environ[name] = "1"
@@ -6005,8 +6323,14 @@ def _memory_budgeted_unordered_iter(pool, fn, it, *, n_workers: int) -> Iterator
                                                   allow_zero=True, running=running,
                                                   per_worker_gb=per_worker,
                                                   held_per_worker_gb=held)
+        if os.getenv("COLLIMATOR_SPLIT_WORKERS_BY_SHARES") == "1":
+            # Concurrent stages (OOF merge: general scores beside route scores) share one
+            # Postgres, and throughput stops rising near 36-48 fetch workers in total, so
+            # each takes its share of the ceiling while a sibling runs and the whole of
+            # it once the pipeline releases the share (memory-shares file).
+            admitted = min(admitted, -(-n_workers // max(1, memory_shares(1))))
         if admitted != previous:
-            log.info("vocab worker budget: %s -> %d/%d workers; rechecking every %.0fs "
+            log.info("worker budget: %s -> %d/%d workers; rechecking every %.0fs "
                      "(%d running, %.2f GiB per worker)",
                      previous if previous is not None else "initial", admitted, n_workers,
                      _WORKER_BUDGET_REFRESH_SECONDS, running,
@@ -6139,6 +6463,18 @@ def _stream_rows(dsn, rows, key, found, **kwargs):
             yield row, item
 
 
+def evaluation_digest_prefixes(digests: bytes, rows: int) -> np.ndarray:
+    """One 8-byte prefix per evaluated row, from the concatenated 32-byte row digests.
+
+    Enough to tell which rows changed between two runs (a false match has probability
+    2**-64 per row); the full-length digests are what the evaluation revision hashes.
+    """
+    if len(digests) != 32 * rows:
+        raise ValueError("evaluation digests and row ids disagree")
+    return (np.frombuffer(digests, dtype=np.uint8).reshape(rows, 32)[:, :8]
+            .copy().view("<u8").reshape(rows))
+
+
 def _extract_partitioned_db_batch_worker(
     args: tuple[int, int, Path | str, list[tuple[int, int, bool]], FeatureSpec]
     | tuple[int, int, Path | str, list[tuple[int, int, bool]], FeatureSpec, bool],
@@ -6220,15 +6556,21 @@ def _check_missing_cleave_rows(ids: list[int], reports_map: dict[int, Any]) -> N
 
 def _extract_labeled_db_batch_worker(
     args: tuple[int, Path | str, list[tuple[int, int]], FeatureSpec],
-    *, context: _ExtractContext | None = None,
+    *, context: _ExtractContext | None = None, kept_out: list[int] | None = None,
 ) -> tuple[list[int], list[int], list[float], list[int]]:
-    """Fetch and extract one labeled batch from the DB."""
+    """Fetch and extract one labeled batch from the DB.
+
+    Rows deleted since the id list was taken are skipped; ``kept_out``, when given,
+    receives the id of every row that was extracted, in output order.
+    """
     offset, dsn, batch_ids, spec = args
     ids = [rid for rid, _label in batch_ids]
     found: set[int] = set()
 
     def rows():
-        for (_rid, label), item in _stream_rows(dsn, batch_ids, lambda row: row[0], found):
+        for (rid, label), item in _stream_rows(dsn, batch_ids, lambda row: row[0], found):
+            if kept_out is not None:
+                kept_out.append(rid)
             yield item, label
 
     result = _extract_batch_worker((offset, rows(), spec), context=context)
@@ -6248,13 +6590,18 @@ def _extract_labeled_db_csr_worker(args):
     if spec is None:
         raise RuntimeError("extraction worker has no initialized feature spec")
     context = _context(spec)
-    blocks, labels = [], []
-    diagnostic_seconds = float(os.getenv("COLLIMATOR_EXTRACTION_STALL_SECONDS", "120"))
+    blocks, labels, kept = [], [], []
+    # Off by default: the watchdog dumps every thread's stack from its own C thread
+    # while this one runs Python, and that read races with objects being freed.
+    # Workers crashed in _PyObject_IsFreed (libpython3.14, general protection
+    # fault) while it was on, killing a calibrate that had run for hours.
+    diagnostic_seconds = float(os.getenv("COLLIMATOR_EXTRACTION_STALL_SECONDS", "0"))
     if diagnostic_seconds > 0:
         faulthandler.dump_traceback_later(diagnostic_seconds, repeat=True)
     try:
         for batch in _batched(batch_ids, 64):
-            rows, cols, vals, y = _extract_labeled_db_batch_worker((0, dsn, batch, spec), context=context)
+            rows, cols, vals, y = _extract_labeled_db_batch_worker(
+                (0, dsn, batch, spec), context=context, kept_out=kept)
             blocks.append(sp.csr_matrix(
                 (np.asarray(vals, dtype=np.float32),
                  (np.asarray(rows, dtype=np.int32), np.asarray(cols, dtype=np.int32))),
@@ -6264,7 +6611,7 @@ def _extract_labeled_db_csr_worker(args):
             del rows, cols, vals, y
         matrix = (sp.vstack(blocks, format="csr") if blocks else
                   sp.csr_matrix((0, spec.total_features), dtype=np.float32))
-        return matrix, np.asarray(labels, dtype=np.float32)
+        return matrix, np.asarray(labels, dtype=np.float32), np.asarray(kept, dtype=np.int64)
     finally:
         if diagnostic_seconds > 0:
             faulthandler.cancel_dump_traceback_later()
@@ -6330,11 +6677,16 @@ def extract_labeled_from_db_batches(
     *,
     n_workers: int = 0,
     batch_size: int | None = None,
+    kept_ids: list[np.ndarray] | None = None,
 ) -> Iterator[tuple[sp.csr_matrix, np.ndarray]]:
     """Yield feature batches for labeled DB row IDs.
 
     Workers fetch raw JSON directly from the DB, avoiding a single parent
     process parsing and pickling every report before feature extraction.
+
+    A row deleted from the database since ``row_ids_labels`` was taken is skipped,
+    so a batch can be shorter than its ids. Pass a list as ``kept_ids`` to learn
+    which rows survived: one int64 array per yielded batch, in output row order.
     """
     nw = resolve_worker_count(n_workers)
     eff_batch_size = batch_size if batch_size is not None and batch_size > 0 else max(
@@ -6348,17 +6700,41 @@ def extract_labeled_from_db_batches(
         eff_batch_size,
     )
     if nw > 1:
-        with _extract_pool(nw, spec) as pool:
-            tasks = ((db_path, batch, None) for batch in _batched(row_ids_labels, eff_batch_size))
-            yield from _bounded_ordered_dynamic_iter(
-                pool, _extract_labeled_db_csr_worker, tasks, _extraction_budget(nw),
-                describe=lambda task: (f"rows={len(task[1])} "
-                                       f"ids={task[1][0][0]}..{task[1][-1][0]}"),
-            )
-        return
+        # Batches come back in order, so the number handed back is where to resume
+        # if a worker dies (a crash in a worker, or the kernel killing one): a new
+        # pool takes over there rather than losing hours of a route's extraction.
+        handed_back = restarts = 0
+        while True:
+            remaining = row_ids_labels[handed_back * eff_batch_size:]
+            try:
+                with _extract_pool(nw, spec) as pool:
+                    tasks = ((db_path, batch, None) for batch in _batched(remaining, eff_batch_size))
+                    for matrix, labels, kept in _bounded_ordered_dynamic_iter(
+                        pool, _extract_labeled_db_csr_worker, tasks, _extraction_budget(nw),
+                        describe=lambda task: (f"rows={len(task[1])} "
+                                               f"ids={task[1][0][0]}..{task[1][-1][0]}"),
+                    ):
+                        if kept_ids is not None:
+                            kept_ids.append(kept)
+                        handed_back += 1
+                        yield matrix, labels
+                return
+            except BrokenProcessPool:
+                restarts += 1
+                if restarts > _EXTRACT_POOL_RESTARTS:
+                    raise
+                log.warning(
+                    "extraction worker died after %d of %d batches; restarting the pool "
+                    "from batch %d (restart %d of %d)",
+                    handed_back, -(-len(row_ids_labels) // eff_batch_size), handed_back + 1,
+                    restarts, _EXTRACT_POOL_RESTARTS,
+                )
 
     for batch in _batched(row_ids_labels, eff_batch_size):
-        yield _extract_labeled_db_csr_worker((db_path, batch, spec))
+        matrix, labels, kept = _extract_labeled_db_csr_worker((db_path, batch, spec))
+        if kept_ids is not None:
+            kept_ids.append(kept)
+        yield matrix, labels
 
 
 def extract_labeled_metadata_from_db_batches_unordered(
@@ -6443,20 +6819,23 @@ def extract_labeled_metadata_from_db_batches_unordered(
     if worker_pool is not None:
         import pickle
         identity = hashlib.sha256(pickle.dumps(spec, protocol=5)).digest()
-        for result in _bounded_unordered_iter(
+        # The pool size is a ceiling: live workers follow available memory (see
+        # _memory_budgeted_unordered_iter), so a pool larger than the machine can
+        # feed at some moment grows into free memory and backs off under pressure.
+        for result in _memory_budgeted_unordered_iter(
             worker_pool.pool, _extract_persistent_metadata_worker,
-            ((identity, task) for task in batch_args), max_inflight=2 * nw,
+            ((identity, task) for task in batch_args), n_workers=nw,
         ):
             yield _to_matrix(result)
         return
 
     if nw > 1:
         with _extract_pool(nw, spec) as pool:
-            for result in _bounded_unordered_iter(
+            for result in _memory_budgeted_unordered_iter(
                 pool,
                 _extract_initialized_metadata_worker,
                 ((dsn, metadata) for dsn, metadata, _spec in batch_args),
-                max_inflight=2 * nw,
+                n_workers=nw,
             ):
                 yield _to_matrix(result)
         return
@@ -6770,8 +7149,39 @@ def vocabulary_identity(db_path: Path | str, row_ids_labels: Iterable[tuple[int,
         {name: getattr(config, name) for name in config.__dataclass_fields__},
         sort_keys=True, default=sorted,
     ).encode())
+    # Some settings that shape counting are read outside FeatureConfig. Key on
+    # all of them: an extra key costs a recount, a missing one reuses wrong counts.
+    identity.update(json.dumps(sorted(
+        (name, value) for name, value in os.environ.items()
+        if name.startswith("COLLIMATOR_") and not _RESOURCE_SETTING.search(name)
+    )).encode())
     identity.update(code_revision("features").encode())
     return identity.hexdigest()
+
+
+# Settings that change how fast or where counting runs, never what it counts.
+_RESOURCE_SETTING = re.compile(
+    r"MEM|WORKER|THREAD|PARALLEL|CONCURRENT|CHECKPOINT|RESUME|PROFILE|STALL|TMPDIR|_DIR$|"
+    r"MERGE|FANIN|SORTER|SHARD_BATCHES|BATCH_BYTES")
+
+
+# Benign prevalence is a fraction, so a sample measures it: at 50,000 rows a 1%
+# prevalence is estimated to within 0.1 percentage points (two standard errors).
+BENIGN_PREVALENCE_SAMPLE = 50_000
+
+
+def _benign_prevalence_rows(benign_ids: list[int], fraction: float) -> list[int]:
+    """The benign rows trigram filtering reads to measure a prevalence fraction.
+
+    A stable sample of at most BENIGN_PREVALENCE_SAMPLE rows (all of them when
+    there are fewer). Every shortlist round rereads these rows, so on large
+    routes this bounds each round. A zero fraction means "never in a benign
+    file", which no sample can show: then every row.
+    """
+    if fraction <= 0:
+        return benign_ids
+    return sorted(rid for rid, _ in _stable_vocab_scan_rows(
+        [(rid, 0) for rid in benign_ids], limit=BENIGN_PREVALENCE_SAMPLE))
 
 
 @timed('vocabulary.sample')
@@ -6804,11 +7214,260 @@ def _stable_vocab_scan_rows(row_ids_labels, limit=5000, *, chunk_size=262144):
 
 
 @timed('vocabulary.total')
+def _scan_metric_keys(report, acc) -> None:
+    """Count, once per report, each numeric metric key the report carries."""
+    report_metric_keys: set[str] = set()
+    for file_entry in report_files(report):
+        ms = file_metrics(file_entry)
+        for group, fields in ms.items():
+            if not isinstance(fields, dict):
+                continue
+            for k, v in fields.items():
+                if isinstance(v, (int, float)):
+                    report_metric_keys.add(f"{group}_{k}")
+    for mk in report_metric_keys:
+        acc["metrics"][mk] = acc["metrics"].get(mk, 0) + 1
+
+
+def _scan_crit_categories(report, is_benign, config, acc) -> None:
+    sp: dict[str, int] = {}
+    for fe in report_files(report):
+        for finding in file_findings(fe):
+            fid = finding_id(finding) or ""
+            if not fid or _float(finding_conf(finding), MISSING_CONF) < MIN_CONFIDENCE:
+                continue
+            for path in _finding_paths(fid, config.trait_path_depth):
+                crit_ord = finding_crit(finding) or 0
+                if crit_ord > sp.get(path, -1):
+                    sp[path] = crit_ord
+    tokens = _crit_category_tokens(sp)
+    uni, bi_counts, tri_counts = acc["crit_uni"], acc["crit_bi"], acc["crit_tri"]
+    bi_benign, tri_benign = acc["crit_bi_benign"], acc["crit_tri_benign"]
+    for t in tokens:
+        uni[t] = uni.get(t, 0) + 1
+    for i, t1 in enumerate(tokens):
+        for t2 in tokens[i + 1:]:
+            bi = f"{t1} + {t2}"
+            if not is_benign:
+                bi_counts[bi] = bi_counts.get(bi, 0) + 1
+            if is_benign:
+                bi_benign[bi] = bi_benign.get(bi, 0) + 1
+        for j in range(i + 1, len(tokens)):
+            t2 = tokens[j]
+            for t3 in tokens[j + 1:]:
+                tri = f"{t1} + {t2} + {t3}"
+                if not is_benign:
+                    tri_counts[tri] = tri_counts.get(tri, 0) + 1
+                if is_benign:
+                    tri_benign[tri] = tri_benign.get(tri, 0) + 1
+
+
+def _scan_attack_codes(report, is_benign, config, acc) -> None:
+    attacks: set[str] = set()
+    mbcs: set[str] = set()
+    for fe in report_files(report):
+        for finding in file_findings(fe):
+            a = finding_attack(finding)
+            if a:
+                attacks.add(a)
+            m = finding_mbc(finding)
+            if m:
+                mbcs.add(m)
+    if config.include_mbc_id_vocab:
+        for mid in mbcs:
+            acc["mbc_uni"][mid] = acc["mbc_uni"].get(mid, 0) + 1
+    if not config.include_attack_code_ngrams:
+        return
+    atk_bi_counts, atk_tri_counts, atk_bi_benign = acc["atk_bi"], acc["atk_tri"], acc["atk_bi_benign"]
+    mbc_bi_counts, mbc_tri_counts, mbc_bi_benign = acc["mbc_bi"], acc["mbc_tri"], acc["mbc_bi_benign"]
+    sorted_a = sorted(attacks)
+    for i, a1 in enumerate(sorted_a):
+        for j in range(i + 1, len(sorted_a)):
+            a2 = sorted_a[j]
+            bi = f"{a1} + {a2}"
+            if not is_benign:
+                atk_bi_counts[bi] = atk_bi_counts.get(bi, 0) + 1
+            if is_benign:
+                atk_bi_benign[bi] = atk_bi_benign.get(bi, 0) + 1
+            for a3 in sorted_a[j + 1:]:
+                tri = f"{a1} + {a2} + {a3}"
+                if not is_benign:
+                    atk_tri_counts[tri] = atk_tri_counts.get(tri, 0) + 1
+    sorted_m = sorted(mbcs)
+    for i, m1 in enumerate(sorted_m):
+        for j in range(i + 1, len(sorted_m)):
+            m2 = sorted_m[j]
+            bi = f"{m1} + {m2}"
+            if not is_benign:
+                mbc_bi_counts[bi] = mbc_bi_counts.get(bi, 0) + 1
+            if is_benign:
+                mbc_bi_benign[bi] = mbc_bi_benign.get(bi, 0) + 1
+            for m3 in sorted_m[j + 1:]:
+                tri = f"{m1} + {m2} + {m3}"
+                if not is_benign:
+                    mbc_tri_counts[tri] = mbc_tri_counts.get(tri, 0) + 1
+
+
+def _scan_symbols(report, is_malware, config, acc):
+    """Tally symbol, symbol n-gram and key-value tokens; return the tiered quadgram tokens, if any."""
+    report_symbols: set[str] = set()
+    report_symbol_bigrams: set[str] = set()
+    report_symbol_trigrams: set[str] = set()
+    report_kvs: set[str] = set()
+    for file_entry in report_files(report):
+        if config.include_symbol_vocab:
+            report_symbols.update(_file_symbols(file_entry))
+        if config.include_symbol_bigrams and is_malware:
+            report_symbol_bigrams.update(_file_symbol_bigrams(file_entry))
+        if config.include_symbol_trigrams and is_malware:
+            report_symbol_trigrams.update(_file_symbol_trigrams(file_entry))
+        if config.include_kv_vocab:
+            report_kvs.update(
+                _metric_kv_tokens(
+                    file_entry,
+                    include_shape=config.include_kv_shape_features,
+                    split_string_values=config.include_kv_value_split,
+                )
+            )
+    quad_tokens = None
+    if (is_malware and config.include_tiered_crit_quadgrams
+            and config.tiered_quadgram_max > 0):
+        # Tiered quadgrams: one per report (not per file). Use the
+        # already-summarized sample_paths via _summarize_report_files.
+        quad_summary = _summarize_report_files(report_files(report))
+        quad_tokens = _ranked_tiered_tokens(
+            quad_summary.sample_paths, quad_summary.path_scores, order=4,
+            min_crit=config.tiered_quadgram_min_crit,
+            branch_min_crit=_parse_branch_min_crit_overrides(config.tiered_bigram_branch_min_crit),
+        )
+    for sym in report_symbols:
+        acc["symbol"][sym] = acc["symbol"].get(sym, 0) + 1
+    for bi in report_symbol_bigrams:
+        acc["symbol_bi"][bi] = acc["symbol_bi"].get(bi, 0) + 1
+    for tri in report_symbol_trigrams:
+        acc["symbol_tri"][tri] = acc["symbol_tri"].get(tri, 0) + 1
+    for kv in report_kvs:
+        acc["kv"][kv] = acc["kv"].get(kv, 0) + 1
+    return quad_tokens
+
+
+_VOCAB_SCAN_KEYS = (
+    "metrics", "crit_uni", "crit_bi", "crit_tri", "crit_bi_benign", "crit_tri_benign",
+    "atk_bi", "atk_tri", "mbc_bi", "mbc_tri", "mbc_uni", "atk_bi_benign", "mbc_bi_benign",
+    "symbol", "symbol_bi", "symbol_tri", "kv",
+)
+_VOCAB_SCAN_BATCH_ROWS = 500
+
+
+def _vocab_scan_worker(args):
+    """Decode each sampled report once and run every enabled vocabulary scan on it."""
+    from . import data  # noqa: PLC0415 — deferred to avoid circular import in workers
+
+    dsn, rows, flags = args
+    config = feature_config_from_env()
+    labels = dict(rows)
+    acc = {key: {} for key in _VOCAB_SCAN_KEYS}
+    quads: list[tuple[int, Any]] = []
+    for rid, item in data.fetch_cleave_results(dsn, [rid for rid, _label in rows]).items():
+        report = _coerce_report(item["cleave_result"])
+        if report is None:
+            continue
+        label = labels[rid]
+        if flags["metrics"]:
+            _scan_metric_keys(report, acc)
+        if flags["crit"]:
+            _scan_crit_categories(report, label == 0, config, acc)
+        if flags["attack"]:
+            _scan_attack_codes(report, label == 0, config, acc)
+        if flags["symbols"]:
+            tokens = _scan_symbols(report, label == 1, config, acc)
+            if tokens is not None:
+                quads.append((rid, tokens))
+    return acc, quads
+
+
+def run_vocab_scans(db_path, scan_rows, flags, n_workers, counts):
+    """Run the sampled-report scans once, over workers, and merge their counts.
+
+    The four scans (extended metrics, crit-category n-grams, ATT&CK/MBC codes,
+    symbols and key values) each read the same sampled reports, and each used to
+    fetch and decode them again in the parent: one core, minutes per scan. Every
+    tally is a per-report document count, so batch order cannot change a sum.
+    The tiered quadgram family is the one shared on-disk count; its tokens come
+    back with the batch and are applied here in sampled-row order, as before.
+    """
+    merged = {key: {} for key in _VOCAB_SCAN_KEYS}
+    tasks = [(db_path, batch, flags) for batch in _batched(scan_rows, _VOCAB_SCAN_BATCH_ROWS)]
+    nw = min(resolve_worker_count(n_workers), len(tasks))
+    if nw > 1 and len(scan_rows) >= _MIN_POOL_ROWS:
+        with _feature_worker_pool(nw) as pool:
+            indexed = ((index, task) for index, task in enumerate(tasks))
+            results = dict(_memory_budgeted_unordered_iter(
+                pool, _indexed_vocab_scan_worker, indexed, n_workers=nw))
+    else:
+        results = {index: _vocab_scan_worker(task) for index, task in enumerate(tasks)}
+    for index in range(len(tasks)):
+        acc, quads = results[index]
+        for key in _VOCAB_SCAN_KEYS:
+            target = merged[key]
+            for name, n in acc[key].items():
+                target[name] = target.get(name, 0) + n
+        for rid, tokens in quads:
+            _count_ngrams(tokens, 4, counts, "tiered_quadgram", rid)
+    return merged
+
+
+def _indexed_vocab_scan_worker(args):
+    index, task = args
+    return index, _vocab_scan_worker(task)
+
+
+def _shared_keyword_counts(db_path, rows, row_folds, sources, n_workers, root):
+    """Keyword document frequencies per training fold, counted once and summed.
+
+    A document frequency adds over disjoint rows, so production's counts are fold
+    0's plus fold 1's, and each fold trainer's are its own half. The cohort key is
+    the discovery-count key (rows, labels, configuration, environment, feature
+    code), so a different configuration never reads another's counts. The first
+    trainer to need a cohort counts and publishes it atomically; the others wait
+    on the lock and reuse it.
+    """
+    by_fold = {0: [], 1: []}
+    for row, fold in zip(rows, row_folds, strict=True):
+        if fold not in by_fold:
+            raise ValueError("shared vocabulary requires training folds 0 or 1")
+        by_fold[fold].append(row)
+    total = {source: collections.Counter() for source in sources}
+    for fold, selected in by_fold.items():
+        if not selected:
+            continue
+        key = vocabulary_identity(db_path, selected)
+        directory = Path(root) / key
+        directory.mkdir(parents=True, exist_ok=True)
+        published = directory / "keywords.json"
+        with (directory / "keywords.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            values = json.loads(published.read_text()) if published.is_file() else None
+            if values is None or set(values) != set(sources):
+                counted = count_keyword_documents(db_path, selected, sources, n_workers)
+                values = {source: dict(counts) for source, counts in counted.items()}
+                temporary = published.with_suffix(".tmp")
+                temporary.write_text(json.dumps(values))
+                os.replace(temporary, published)
+                log.info("shared keywords: counted fold %d (%d rows, %s)", fold, len(selected), key[:12])
+            else:
+                log.info("shared keywords: reuse fold %d (%d rows, %s)", fold, len(selected), key[:12])
+        for source in sources:
+            total[source].update(values[source])
+    return total
+
+
 def build_vocab_from_db(db_path: Path | str, row_ids_labels: list[tuple[int, int]],
                         n_workers: int = 0, *, checkpoint_dir: Path | None = None,
                         shared_cache_dir: Path | None = None, row_folds: Iterable[int] | None = None) -> FeatureSpec:
     if (shared_cache_dir is None) != (row_folds is None):
         raise ValueError("shared vocabulary requires both cache directory and row folds")
+    folds = list(row_folds) if row_folds is not None else None
     with _vocabulary_counts(checkpoint_dir) as (counts, scratch):
         if checkpoint_dir is not None:
             expected = vocabulary_identity(db_path, row_ids_labels)
@@ -6825,18 +7484,17 @@ def build_vocab_from_db(db_path: Path | str, row_ids_labels: list[tuple[int, int
             log.info("resuming completed vocabulary: %s", spec_path)
             return FeatureSpec.load(spec_path)
         spec = _build_vocab_from_db(db_path, row_ids_labels, n_workers, counts, scratch,
-                                   shared_cache_dir=shared_cache_dir, row_folds=row_folds)
-        keywords = {source: collections.Counter() for source in _keyword_sources()}
-        if keywords:
+                                   shared_cache_dir=shared_cache_dir, row_folds=folds)
+        sources = _keyword_sources()
+        if sources:
             # Full training cohort, both classes. Evaluation rows never enter
-            # discovery. Keep the extra read opt-in and bounded to 500 reports.
-            from . import data
-            def reports():
-                for batch in _batched(row_ids_labels, 500):
-                    yield from data.fetch_cleave_results(db_path, [rid for rid, _ in batch]).values()
-            for _ in _count_keyword_reports(reports(), keywords):
-                pass
-            spec = _add_keyword_vocab(spec, keywords)
+            # discovery. Opt-in; read in batches of 500 reports by the workers.
+            if shared_cache_dir is not None:
+                counters = _shared_keyword_counts(
+                    db_path, row_ids_labels, folds, sources, n_workers, shared_cache_dir)
+            else:
+                counters = count_keyword_documents(db_path, row_ids_labels, sources, n_workers)
+            spec = _add_keyword_vocab(spec, counters)
         if spec_path is not None:
             temporary = spec_path.with_suffix(".tmp")
             spec.save(temporary)
@@ -7215,6 +7873,18 @@ def _build_vocab_from_db(db_path, row_ids_labels, n_workers, counts, scratch, *,
     scan_digest = hashlib.sha256(np.asarray([r[0] for r in scan_rows], dtype="<u8").tobytes()).hexdigest()
     log.info("auxiliary vocabulary sample: %d rows, ID digest=%s", len(scan_rows), scan_digest)
 
+    # One decode of each sampled report feeds every enabled scan below.
+    scan_flags = {
+        "metrics": bool(config.include_extended_metrics),
+        "crit": bool(config.include_crit_category_ngrams),
+        "attack": bool(config.include_attack_code_ngrams or config.include_mbc_id_vocab),
+        "symbols": bool(config.include_symbol_vocab or config.include_symbol_bigrams
+                        or config.include_symbol_trigrams or config.include_kv_vocab
+                        or config.include_tiered_crit_quadgrams),
+    }
+    scan_acc = (run_vocab_scans(db_path, scan_rows, scan_flags, nw, counts)
+                if any(scan_flags.values()) else {})
+
     presence_vocab = sorted(k for k, c in presence_counts.items() if c >= MIN_PATH_FREQ)
     filetype_vocab = sorted(filetypes)
     element_vocab = sorted(k for k, c in element_counts.items() if c >= MIN_PATH_FREQ)
@@ -7223,9 +7893,13 @@ def _build_vocab_from_db(db_path, row_ids_labels, n_workers, counts, scratch, *,
     bigram_vocab = counts.top("bigram", config.bigram_max, config.bigram_min_freq)
     skeleton_vocab = sorted(k for k, c in skeleton_counts.items() if c >= 100)
 
-    trigram_benign_ceil = int(config.trigram_max_benign_frac * benign_total) if config.trigram_max_benign_frac > 0 else 0
+    prevalence_rows = _benign_prevalence_rows(
+        [rid for rid, label in row_ids_labels if label == 0], config.trigram_max_benign_frac)
+    trigram_benign_ceil = int(config.trigram_max_benign_frac * len(prevalence_rows))
+    log.info("trigram benign prevalence: %d of %d benign rows, ceiling %d",
+             len(prevalence_rows), benign_total, trigram_benign_ceil)
     trigram_vocab = _select_trigram_vocabulary(
-        db_path, [rid for rid, label in row_ids_labels if label == 0], nw, counts, scratch,
+        db_path, prevalence_rows, nw, counts, scratch,
         limit=config.trigram_max, minimum=config.trigram_min_freq,
         benign_ceiling=trigram_benign_ceil, batch_size=batch_size,
     )
@@ -7249,28 +7923,9 @@ def _build_vocab_from_db(db_path, row_ids_labels, n_workers, counts, scratch, *,
     # (reuses the same DB connection pattern as vocab workers).
     metric_vocab: list[str] = []
     if config.include_extended_metrics:
-        from . import data as _data  # noqa: PLC0415
-        metric_key_counts: dict[str, int] = {}
-        # Scan a random subset for speed (5000 rows is enough to find common keys).
+        metric_key_counts: dict[str, int] = scan_acc["metrics"]
+        # Scanned in run_vocab_scans: a sample of 5000 rows is enough to find common keys.
         scan_ids = [rid for rid, _l in scan_rows]
-        for start in range(0, len(scan_ids), 500):
-            chunk = scan_ids[start:start + 500]
-            for _rid, item in _data.fetch_cleave_results(db_path, chunk).items():
-                report = _coerce_report(item["cleave_result"])
-                if report is None:
-                    continue
-                report_metric_keys: set[str] = set()
-                for file_entry in report_files(report):
-                    ms = file_metrics(file_entry)
-                    for group, fields in ms.items():
-                        if not isinstance(fields, dict):
-                            continue
-                        for k, v in fields.items():
-                            if isinstance(v, (int, float)):
-                                mk = f"{group}_{k}"
-                                report_metric_keys.add(mk)
-                for mk in report_metric_keys:
-                    metric_key_counts[mk] = metric_key_counts.get(mk, 0) + 1
         # Keep keys appearing above a frequency threshold. Exclude keys already in KEY_METRICS.
         # Default 5%; override via COLLIMATOR_METRIC_MIN_FREQ_PCT for experiments.
         # When `extended_metrics_include` is set, restrict to keys matching one of
@@ -7314,50 +7969,13 @@ def _build_vocab_from_db(db_path, row_ids_labels, n_workers, counts, scratch, *,
     crit_bigram_vocab: list[str] = []
     crit_trigram_vocab: list[str] = []
     if config.include_crit_category_ngrams:
-        from . import data as _data  # noqa: PLC0415
-        crit_uni_counts: dict[str, int] = {}
-        crit_bi_counts: dict[str, int] = {}
-        crit_tri_counts: dict[str, int] = {}
-        crit_bi_benign: dict[str, int] = {}
-        crit_tri_benign: dict[str, int] = {}
+        crit_uni_counts = scan_acc["crit_uni"]
+        crit_bi_counts = scan_acc["crit_bi"]
+        crit_tri_counts = scan_acc["crit_tri"]
+        crit_bi_benign = scan_acc["crit_bi_benign"]
+        crit_tri_benign = scan_acc["crit_tri_benign"]
         scan_ids_labels = scan_rows
         benign_scan_ids = {rid for rid, label in scan_ids_labels if label == 0}
-        for start in range(0, len(scan_ids_labels), 500):
-            chunk_ids = [rid for rid, _l in scan_ids_labels[start:start + 500]]
-            for rid, item in _data.fetch_cleave_results(db_path, chunk_ids).items():
-                report = _coerce_report(item["cleave_result"])
-                if report is None:
-                    continue
-                # Build sample_paths from all findings
-                sp: dict[str, int] = {}
-                for fe in report_files(report):
-                    for finding in file_findings(fe):
-                        fid = finding_id(finding) or ""
-                        if not fid or _float(finding_conf(finding), MISSING_CONF) < MIN_CONFIDENCE:
-                            continue
-                        for path in _finding_paths(fid, config.trait_path_depth):
-                            crit_ord = finding_crit(finding) or 0
-                            if crit_ord > sp.get(path, -1):
-                                sp[path] = crit_ord
-                tokens = _crit_category_tokens(sp)
-                is_benign = rid in benign_scan_ids
-                for t in tokens:
-                    crit_uni_counts[t] = crit_uni_counts.get(t, 0) + 1
-                for i, t1 in enumerate(tokens):
-                    for t2 in tokens[i + 1:]:
-                        bi = f"{t1} + {t2}"
-                        if not is_benign:
-                            crit_bi_counts[bi] = crit_bi_counts.get(bi, 0) + 1
-                        if is_benign:
-                            crit_bi_benign[bi] = crit_bi_benign.get(bi, 0) + 1
-                    for j in range(i + 1, len(tokens)):
-                        t2 = tokens[j]
-                        for t3 in tokens[j + 1:]:
-                            tri = f"{t1} + {t2} + {t3}"
-                            if not is_benign:
-                                crit_tri_counts[tri] = crit_tri_counts.get(tri, 0) + 1
-                            if is_benign:
-                                crit_tri_benign[tri] = crit_tri_benign.get(tri, 0) + 1
 
         n_scan = len(scan_ids_labels)
         benign_frac = 0.01  # allow ≤1% benign
@@ -7393,66 +8011,15 @@ def _build_vocab_from_db(db_path, row_ids_labels, n_workers, counts, scratch, *,
     mbc_id_vocab: list[str] = []
     needs_attack_scan = config.include_attack_code_ngrams or config.include_mbc_id_vocab
     if needs_attack_scan:
-        from . import data as _data  # noqa: PLC0415
-        atk_bi_counts: dict[str, int] = {}
-        atk_tri_counts: dict[str, int] = {}
-        mbc_bi_counts: dict[str, int] = {}
-        mbc_tri_counts: dict[str, int] = {}
-        mbc_unigram_counts: dict[str, int] = {}
-        atk_bi_benign: dict[str, int] = {}
-        mbc_bi_benign: dict[str, int] = {}
+        atk_bi_counts = scan_acc["atk_bi"]
+        atk_tri_counts = scan_acc["atk_tri"]
+        mbc_bi_counts = scan_acc["mbc_bi"]
+        mbc_tri_counts = scan_acc["mbc_tri"]
+        mbc_unigram_counts = scan_acc["mbc_uni"]
+        atk_bi_benign = scan_acc["atk_bi_benign"]
+        mbc_bi_benign = scan_acc["mbc_bi_benign"]
         scan_ids_labels = scan_rows
         benign_scan = {rid for rid, label in scan_ids_labels if label == 0}
-        for start in range(0, len(scan_ids_labels), 500):
-            chunk_ids = [rid for rid, _l in scan_ids_labels[start:start + 500]]
-            for rid, item in _data.fetch_cleave_results(db_path, chunk_ids).items():
-                report = _coerce_report(item["cleave_result"])
-                if report is None:
-                    continue
-                is_benign = rid in benign_scan
-                attacks: set[str] = set()
-                mbcs: set[str] = set()
-                for fe in report_files(report):
-                    for finding in file_findings(fe):
-                        a = finding_attack(finding)
-                        if a:
-                            attacks.add(a)
-                        m = finding_mbc(finding)
-                        if m:
-                            mbcs.add(m)
-                if config.include_mbc_id_vocab:
-                    for mid in mbcs:
-                        mbc_unigram_counts[mid] = mbc_unigram_counts.get(mid, 0) + 1
-                if not config.include_attack_code_ngrams:
-                    continue
-                # ATT&CK bigrams/trigrams
-                sorted_a = sorted(attacks)
-                for i, a1 in enumerate(sorted_a):
-                    for j in range(i + 1, len(sorted_a)):
-                        a2 = sorted_a[j]
-                        bi = f"{a1} + {a2}"
-                        if not is_benign:
-                            atk_bi_counts[bi] = atk_bi_counts.get(bi, 0) + 1
-                        if is_benign:
-                            atk_bi_benign[bi] = atk_bi_benign.get(bi, 0) + 1
-                        for a3 in sorted_a[j + 1:]:
-                            tri = f"{a1} + {a2} + {a3}"
-                            if not is_benign:
-                                atk_tri_counts[tri] = atk_tri_counts.get(tri, 0) + 1
-                # MBC bigrams/trigrams
-                sorted_m = sorted(mbcs)
-                for i, m1 in enumerate(sorted_m):
-                    for j in range(i + 1, len(sorted_m)):
-                        m2 = sorted_m[j]
-                        bi = f"{m1} + {m2}"
-                        if not is_benign:
-                            mbc_bi_counts[bi] = mbc_bi_counts.get(bi, 0) + 1
-                        if is_benign:
-                            mbc_bi_benign[bi] = mbc_bi_benign.get(bi, 0) + 1
-                        for m3 in sorted_m[j + 1:]:
-                            tri = f"{m1} + {m2} + {m3}"
-                            if not is_benign:
-                                mbc_tri_counts[tri] = mbc_tri_counts.get(tri, 0) + 1
 
         n_benign_scan = len(benign_scan)
         benign_ceil = int(0.01 * n_benign_scan)
@@ -7504,57 +8071,11 @@ def _build_vocab_from_db(db_path, row_ids_labels, n_workers, counts, scratch, *,
         or config.include_symbol_trigrams
     )
     if needs_symbol_scan or config.include_kv_vocab or config.include_tiered_crit_quadgrams:
-        from . import data as _data  # noqa: PLC0415
-        symbol_counts: dict[str, int] = {}
-        symbol_bigram_counts: dict[str, int] = {}
-        symbol_trigram_counts: dict[str, int] = {}
-        kv_counts: dict[str, int] = {}
+        symbol_counts = scan_acc["symbol"]
+        symbol_bigram_counts = scan_acc["symbol_bi"]
+        symbol_trigram_counts = scan_acc["symbol_tri"]
+        kv_counts = scan_acc["kv"]
         scan_ids = [rid for rid, _l in scan_rows]
-        malware_scan_ids = {rid for rid, label in scan_rows if label == 1}
-        for start in range(0, len(scan_ids), 500):
-            chunk = scan_ids[start:start + 500]
-            for _rid, item in _data.fetch_cleave_results(db_path, chunk).items():
-                report = _coerce_report(item["cleave_result"])
-                if report is None:
-                    continue
-                report_symbols: set[str] = set()
-                report_symbol_bigrams: set[str] = set()
-                report_symbol_trigrams: set[str] = set()
-                report_kvs: set[str] = set()
-                for file_entry in report_files(report):
-                    if config.include_symbol_vocab:
-                        report_symbols.update(_file_symbols(file_entry))
-                    if config.include_symbol_bigrams and _rid in malware_scan_ids:
-                        report_symbol_bigrams.update(_file_symbol_bigrams(file_entry))
-                    if config.include_symbol_trigrams and _rid in malware_scan_ids:
-                        report_symbol_trigrams.update(_file_symbol_trigrams(file_entry))
-                    if config.include_kv_vocab:
-                        report_kvs.update(
-                            _metric_kv_tokens(
-                                file_entry,
-                                include_shape=config.include_kv_shape_features,
-                                split_string_values=config.include_kv_value_split,
-                            )
-                        )
-                if (_rid in malware_scan_ids and config.include_tiered_crit_quadgrams
-                        and config.tiered_quadgram_max > 0):
-                    # Tiered quadgrams: one per report (not per file). Use the
-                    # already-summarized sample_paths via _summarize_report_files.
-                    quad_summary = _summarize_report_files(report_files(report))
-                    tokens = _ranked_tiered_tokens(
-                        quad_summary.sample_paths, quad_summary.path_scores, order=4,
-                        min_crit=config.tiered_quadgram_min_crit,
-                        branch_min_crit=_parse_branch_min_crit_overrides(config.tiered_bigram_branch_min_crit),
-                    )
-                    _count_ngrams(tokens, 4, counts, "tiered_quadgram", _rid)
-                for sym in report_symbols:
-                    symbol_counts[sym] = symbol_counts.get(sym, 0) + 1
-                for bi in report_symbol_bigrams:
-                    symbol_bigram_counts[bi] = symbol_bigram_counts.get(bi, 0) + 1
-                for tri in report_symbol_trigrams:
-                    symbol_trigram_counts[tri] = symbol_trigram_counts.get(tri, 0) + 1
-                for kv in report_kvs:
-                    kv_counts[kv] = kv_counts.get(kv, 0) + 1
         if config.include_symbol_vocab:
             symbol_vocab = sorted(
                 k for k, c in sorted(symbol_counts.items(), key=lambda x: (-x[1], x[0]))[:config.symbol_vocab_max]
@@ -7759,6 +8280,7 @@ def extract_partitioned_from_db(
         from .cache_identity import evaluation_hasher
 
         train_ids, test_ids = array("q"), array("q")
+        test_digests = bytearray()
         revision = evaluation_hasher(db_path)
 
         def capture_batches():
@@ -7768,12 +8290,14 @@ def extract_partitioned_from_db(
                 train_ids.extend(train_rows)
                 test_ids.extend(test_rows)
                 revision.update(digests)
+                test_digests.extend(digests)
                 yield matrices
 
         matrices = _assemble_partitioned_matrices(capture_batches(), spec.total_features)
         identity.update(
             train_row_ids=np.frombuffer(train_ids, dtype=np.int64),
             test_row_ids=np.frombuffer(test_ids, dtype=np.int64),
+            test_row_digests=evaluation_digest_prefixes(bytes(test_digests), len(test_ids)),
             evaluation_revision=revision.hexdigest(),
         )
         return matrices
@@ -7814,29 +8338,28 @@ def feature_group_indices(spec: FeatureSpec) -> dict[str, list[int]]:
     return groups
 
 
-def drop_feature_prefixes(
-    X: sp.spmatrix,
-    spec: FeatureSpec,
-    prefixes: Iterable[str],
-) -> tuple[sp.csr_matrix, FeatureSpec]:
-    """Return a matrix/spec with feature-name prefixes removed.
+FEATURE_DROP_PREFIXES_ENV = "COLLIMATOR_DROP_FEATURE_PREFIXES"
 
-    Prefixes are matched against the part of a feature name before ``:``.
-    Vocabularies are intentionally retained so extraction with the pruned spec
-    remains compatible: dropped feature lookups simply do not resolve to an
-    output column.
-    """
+
+def configured_feature_drop_prefixes(env: dict[str, str]) -> list[str]:
+    """Read the feature exclusions saved with a replayable model recipe."""
+    return [item.strip() for item in env.get(FEATURE_DROP_PREFIXES_ENV, "").split(",") if item.strip()]
+
+
+def prune_feature_spec(
+    spec: FeatureSpec, prefixes: Iterable[str],
+) -> tuple[FeatureSpec, list[int] | None]:
+    """Drop bare groups or qualified feature-name prefixes, retaining the vocabularies."""
     drop_prefixes = {prefix.strip().rstrip(":") for prefix in prefixes if prefix.strip()}
     if not drop_prefixes:
-        return X.tocsr(), spec
-    if X.shape[1] != spec.total_features:
-        raise ValueError(f"matrix has {X.shape[1]} columns but spec has {spec.total_features} features")
+        return spec, None
+    qualified = tuple(prefix for prefix in drop_prefixes if ":" in prefix)
     keep_indices = [
         idx for idx, name in enumerate(spec.feature_names)
-        if name.split(":", 1)[0] not in drop_prefixes
+        if name.split(":", 1)[0] not in drop_prefixes and not name.startswith(qualified)
     ]
     if len(keep_indices) == spec.total_features:
-        return X.tocsr(), spec
+        return spec, None
     pruned_spec = replace(
         spec,
         feature_names=[spec.feature_names[idx] for idx in keep_indices],
@@ -7844,4 +8367,19 @@ def drop_feature_prefixes(
         feature_means=None,
         feature_stds=None,
     )
+    return pruned_spec, keep_indices
+
+
+def drop_feature_prefixes(
+    X: sp.spmatrix,
+    spec: FeatureSpec,
+    prefixes: Iterable[str],
+) -> tuple[sp.csr_matrix, FeatureSpec]:
+    """Remove the same columns from the matrix and its feature specification."""
+    prefixes = tuple(prefixes)
+    if X.shape[1] != spec.total_features and any(prefix.strip().rstrip(":") for prefix in prefixes):
+        raise ValueError(f"matrix has {X.shape[1]} columns but spec has {spec.total_features} features")
+    pruned_spec, keep_indices = prune_feature_spec(spec, prefixes)
+    if keep_indices is None:
+        return X.tocsr(), spec
     return X[:, keep_indices].tocsr(), pruned_spec

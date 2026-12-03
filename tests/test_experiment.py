@@ -162,8 +162,13 @@ def test_nightly_selection_identity_separates_database_and_sampling(tmp_path, mo
 def test_common_nightly_cohort_is_captured_once_and_keeps_folds_isolated(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from collimator import experiment, data
-    samples = [experiment.ExperimentSample(i, i % 2, i >= 16, f'{i:062x}' + ('ff' if i < 16 else '30'), i % 6)
-               for i in range(24)]
+    samples = [
+        experiment.ExperimentSample(
+            i, i % 2, i >= 16, f'{i:062x}' + ('ff' if i < 16 else '30'), i % 6,
+            file_type='tgz' if i % 2 else 'text',
+        )
+        for i in range(24)
+    ]
     corpus = experiment.ExperimentCorpus(samples[:16][::-1], samples[16:])
     calls = []
     def select(db, **kwargs):
@@ -171,8 +176,7 @@ def test_common_nightly_cohort_is_captured_once_and_keeps_folds_isolated(tmp_pat
         calls.append(db)
         return corpus
     monkeypatch.setattr(experiment, 'sample_partitioned_reports', select)
-    monkeypatch.setattr(experiment, '_load_primary_file_types',
-                        lambda db, ids: np.asarray([f'type-{i}' for i in ids]))
+    monkeypatch.setattr(data, 'fetch_file_types', lambda *args: pytest.fail('rescanned file types'))
     selection = dict(train_samples=0, max_test_samples=0, total_limit=0)
     def run(exclude):
         return experiment._shared_nightly_corpus(tmp_path, 'common', 'db', selection, exclude)
@@ -184,7 +188,10 @@ def test_common_nightly_cohort_is_captured_once_and_keeps_folds_isolated(tmp_pat
     for excluded, (fold, types) in enumerate((fold_a, fold_b)):
         assert fold.train_samples == [s for s in corpus.train_samples if data.oof_fold_of(s.group_id) != excluded]
         assert fold.test_samples == [s for s in corpus.test_samples if data.oof_fold_of(s.group_id) != excluded]
-        assert list(types) == [f'type-{s.row_id}' for s in sorted(fold.train_samples, key=lambda s:s.row_id)]
+        assert list(types) == [
+            'tar' if s.row_id % 2 else 'text'
+            for s in sorted(fold.train_samples, key=lambda s: s.row_id)
+        ]
     assert set(s.row_id for s in fold_a[0].train_samples).isdisjoint(s.row_id for s in fold_b[0].train_samples)
     assert len(fold_a[0].train_samples) + len(fold_b[0].train_samples) == len(prod.train_samples)
     # A later live-label change cannot mutate the captured manifest.

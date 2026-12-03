@@ -445,3 +445,7 @@ Rejected before run:
 
 </details>
 
+## December 3 L25 campaign
+
+Two historical cutoff-0 artifacts consumed zero fits. The older one caught four of eight dev malware with one FP among 3,031 benign samples. The newer artifact and the deployed model each caught one malware with one FP. The positive count limits what this comparison establishes. [Paired results](../../out/experiments/l25-campaign-20261203/deb/replay/)
+

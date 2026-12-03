@@ -172,3 +172,15 @@ def test_invalid_fold_assignments_rejected_before_counting(corpus,tmp_path,folds
     with pytest.raises(ValueError):
         features.build_vocab_from_db(path,rows,n_workers=1,shared_cache_dir=tmp_path/"shared",row_folds=folds)
     assert not list((tmp_path/"shared").glob("*/discovery.sqlite"))
+
+
+def test_shared_discovery_with_workers_and_no_checkpoint_matches_unshared(corpus, tmp_path):
+    # How the specialist suite calls it: a worker pool (background shard merges into
+    # a consumer whose counts live in attached read-only fold databases), no checkpoint.
+    path, rows = corpus
+    shared = tmp_path/"shared"
+    for selected in (rows, [r for r in rows if r[0]%2 == 1]):
+        expected = asdict(features.build_vocab_from_db(path, selected, n_workers=2))
+        actual = features.build_vocab_from_db(path, selected, n_workers=2, shared_cache_dir=shared,
+                                              row_folds=[rid%2 for rid, _ in selected])
+        assert asdict(actual) == expected

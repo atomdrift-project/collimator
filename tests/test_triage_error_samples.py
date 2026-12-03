@@ -309,3 +309,36 @@ def test_report_without_current_label_still_fetches(tmp_path: Path, monkeypatch)
     )
     assert calls == ["S1"]
     assert summary["copied"] == 1
+
+
+def test_hopper_requests_name_the_client(tmp_path: Path, monkeypatch) -> None:
+    """hopper rejects an anonymous client with HTTP 400 user_agent_required."""
+    import io
+    import urllib.error
+
+    seen = []
+
+    def urlopen(request, timeout=None):
+        seen.append(request.get_header("User-agent"))
+        raise urllib.error.HTTPError(request.full_url, 404, "not found", {}, io.BytesIO(b"{}"))
+
+    monkeypatch.setattr(tes.urllib.request, "urlopen", urlopen)
+    status, _detail = tes._fetch_from_hopper("a" * 64, tmp_path / "sample", "http://hopper.test")
+    assert status == "unservable"
+    assert seen == [tes.USER_AGENT] and tes.USER_AGENT.startswith("collimator-triage/")
+
+
+def test_keep_other_filetypes_replaces_only_the_retriaged_folders(tmp_path: Path) -> None:
+    out = tmp_path / "mislabeled-good"
+    for name in ("javascript", "pe", "zip"):
+        (out / name).mkdir(parents=True)
+        (out / name / "old-sample").write_text(name)
+    (out / tes._MARKER).write_text("ours")
+    tes._clear_directory(out, only={"javascript"})
+    assert not (out / "javascript").exists()
+    assert (out / "pe" / "old-sample").read_text() == "pe"
+    assert (out / "zip" / "old-sample").read_text() == "zip"
+    assert (out / tes._MARKER).exists()
+    # Without `only` the whole directory is still cleared for a fresh run.
+    tes._clear_directory(out)
+    assert not (out / "pe").exists() and (out / tes._MARKER).exists()

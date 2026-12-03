@@ -106,6 +106,28 @@ def _score_samples(
     return np.concatenate(pred_batches) if pred_batches else np.array([], dtype=np.float32)
 
 
+def _model_and_spec_revisions(model_path: Path, spec_path: Path) -> tuple[str, str]:
+    model_revision = (cache_identity.model_revision(model_path) if model_path.is_dir() else
+                      hashlib.sha256(hashlib.sha256(model_path.read_bytes()).digest()).hexdigest())
+    return model_revision, hashlib.sha256(spec_path.read_bytes()).hexdigest()
+
+
+def corpus_score_identity(
+    db_path: Path | str, model_path: Path, spec_path: Path, partitions: tuple[str, ...] | None = None,
+) -> str:
+    """What a cached corpus score is valid for: the model, its spec, the pipeline version and corpus.
+
+    The snapshot max_id is checked separately by the cache reader. Code edits do not
+    change this; PIPELINE_VERSION does (see cache_identity.pipeline_version).
+    """
+    model_revision, spec_revision = _model_and_spec_revisions(model_path, spec_path)
+    identity = hashlib.sha256((model_revision + spec_revision + cache_identity.pipeline_version()
+                               + cache_identity.pinned_corpus_identity(db_path)).encode()).hexdigest()
+    if partitions is not None:
+        identity = hashlib.sha256((identity + ':partitions:' + ','.join(partitions)).encode()).hexdigest()
+    return identity
+
+
 def _score_labeled_corpus(
     db_path: Path | str,
     *,
@@ -136,14 +158,8 @@ def _score_labeled_corpus(
         and max_score is None
         and limit == 0
     )
-    model_revision = (cache_identity.model_revision(model_path) if model_path.is_dir() else
-                      hashlib.sha256(hashlib.sha256(model_path.read_bytes()).digest()).hexdigest())
-    spec_revision = hashlib.sha256(spec_path.read_bytes()).hexdigest()
-    identity = hashlib.sha256((model_revision + spec_revision +
-        cache_identity.code_revision("features") + cache_identity.code_revision("training") +
-        cache_identity.database_revision(db_path)).encode()).hexdigest()
-    if restricted:
-        identity = hashlib.sha256((identity + ':partitions:' + ','.join(partitions)).encode()).hexdigest()
+    model_revision, spec_revision = _model_and_spec_revisions(model_path, spec_path)
+    identity = corpus_score_identity(db_path, model_path, spec_path, partitions if restricted else None)
     if cacheable and not refresh_cache and cache_path.exists():
         with np.load(cache_path, allow_pickle=False) as arrays:
             valid = ("canonical_shas" in arrays.files and "score_identity" in arrays.files

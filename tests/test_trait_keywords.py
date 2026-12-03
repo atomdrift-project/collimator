@@ -258,3 +258,168 @@ def test_extended_discovery_uses_only_train_documents(monkeypatch, source, flag)
     spec = f.build_vocab_from_db("unused", [(1, 0), (2, 1)], n_workers=1)
     assert calls == [1, 2]
     assert spec.keyword_vocabs == {source: ["common"]}
+
+
+def _keyword_rows(count):
+    """Rows whose reports differ by id, some with an empty or missing description."""
+    items = {}
+    for rid in range(1, count + 1):
+        item = report("benign" if rid % 2 else "malicious")
+        if rid % 7 == 0:
+            for finding in item["files"][0]["traits"]:
+                finding.pop("desc")
+        items[rid] = {"cleave_result": json.dumps(item)}
+    return items
+
+
+def test_parallel_keyword_counts_equal_the_serial_stream(monkeypatch):
+    """Batching, ordering and worker count cannot change a document-frequency count."""
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+
+    for key in ("RULE_KEYWORDS", "DESCRIPTION_KEYWORDS", "FULL_RULE_KEYWORDS"):
+        monkeypatch.setenv("COLLIMATOR_" + key, "1")
+    f.feature_config_from_env.cache_clear()
+    items = _keyword_rows(23)
+    monkeypatch.setattr(data, "fetch_cleave_results",
+                        lambda _db, ids: {rid: items[rid] for rid in ids})
+    monkeypatch.setattr(f, "_KEYWORD_BATCH_ROWS", 4)
+    monkeypatch.setattr(f, "_memory_budgeted_unordered_iter",
+                        lambda pool, fn, tasks, *, n_workers: pool.map(fn, tasks))
+
+    @contextmanager
+    def threads(workers):
+        with ThreadPoolExecutor(workers) as pool:
+            yield pool
+    monkeypatch.setattr(f, "_feature_worker_pool", threads)
+    sources = f._keyword_sources()
+    expected = {source: f.collections.Counter() for source in sources}
+    for _ in f._count_keyword_reports(items.values(), expected):
+        pass
+    rows = [(rid, 0) for rid in items]
+    assert {s: dict(c) for s, c in f.count_keyword_documents("db", rows, sources, 1).items()} \
+        == {s: dict(c) for s, c in expected.items()}
+    parallel = f.count_keyword_documents("db", rows, sources, 6)
+    assert {s: dict(c) for s, c in parallel.items()} == {s: dict(c) for s, c in expected.items()}
+    assert list(parallel) == list(sources)
+    # 23 rows, of which 7, 14 and 21 carry no description: the counts are real, not empty.
+    assert expected["descword"]["http"] == 20
+    assert (expected["ruleword"]["benign"], expected["ruleword"]["malicious"]) == (12, 11)
+
+
+def test_keyword_counting_over_no_rows_is_empty(monkeypatch):
+    monkeypatch.setenv("COLLIMATOR_RULE_KEYWORDS", "1")
+    f.feature_config_from_env.cache_clear()
+    counts = f.count_keyword_documents("db", [], f._keyword_sources(), 8)
+    assert counts == {"ruleword": f.collections.Counter()}
+
+
+def _scan_fixture(monkeypatch):
+    """Synthetic sample with both classes, run through the fused vocabulary scans."""
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+
+    monkeypatch.setenv("COLLIMATOR_SYMBOL_VOCAB", "1")
+    monkeypatch.setenv("COLLIMATOR_TIERED_CRIT_QUADGRAMS", "1")
+    monkeypatch.setenv("COLLIMATOR_EXTENDED_METRICS", "1")
+    monkeypatch.setenv("COLLIMATOR_ATTACK_CODE_NGRAMS", "1")
+    f.feature_config_from_env.cache_clear()
+    def synthetic(rid):
+        traits = [{"id": f"objectives/evasion::hide_{rid % 3}", "desc": "hides", "conf": 1.0, "crit": 4,
+                   "atk": f"T10{rid % 3}", "mbc": f"B000{rid % 2}"},
+                  {"id": "objectives/c2::beacon", "desc": "beacons", "conf": 1.0, "crit": 4,
+                   "atk": "T1071", "mbc": "B0030"},
+                  {"id": "objectives/impact::wipe", "desc": "wipes", "conf": 1.0, "crit": 5,
+                   "atk": "T1485", "mbc": "B0020"}]
+        return {"cleave_result": json.dumps({"files": [{"type": "python", "traits": traits}]})}
+    items = {rid: synthetic(rid) for rid in range(1, 31)}
+    monkeypatch.setattr(data, "fetch_cleave_results", lambda _db, ids: {rid: items[rid] for rid in ids})
+    monkeypatch.setattr(f, "_ranked_tiered_tokens", lambda *a, **k: ("a", "b", "c", "d"))
+    monkeypatch.setattr(f, "_memory_budgeted_unordered_iter",
+                        lambda pool, fn, tasks, *, n_workers: pool.map(fn, tasks))
+
+    @contextmanager
+    def threads(workers):
+        with ThreadPoolExecutor(workers) as pool:
+            yield pool
+    monkeypatch.setattr(f, "_feature_worker_pool", threads)
+    monkeypatch.setattr(f, "_MIN_POOL_ROWS", 0)
+    return [(rid, rid % 2) for rid in items]
+
+
+class _Counts:
+    def __init__(self):
+        self.applied = []
+
+    def increment_combinations(self, family, paths, order, document, benign_family="", *, n=1):
+        self.applied.append((family, order, document))
+
+
+def test_fused_vocabulary_scans_do_not_depend_on_batching_or_workers(monkeypatch):
+    rows = _scan_fixture(monkeypatch)
+    flags = dict(metrics=True, crit=True, attack=True, symbols=True)
+    results, counts = {}, {}
+    for batch, workers in ((7, 1), (4, 6), (500, 3)):
+        monkeypatch.setattr(f, "_VOCAB_SCAN_BATCH_ROWS", batch)
+        counts[(batch, workers)] = _Counts()
+        results[(batch, workers)] = f.run_vocab_scans("db", rows, flags, workers, counts[(batch, workers)])
+    first = results[(7, 1)]
+    assert all(result == first for result in results.values())
+    assert first["crit_uni"] and first["crit_bi"] and first["crit_bi_benign"]
+    assert first["atk_bi"] and first["atk_tri"] and first["mbc_bi"] and first["mbc_bi_benign"]
+    # Tiered quadgrams reach the shared count once per malware row, in sampled-row order.
+    expected = [("tiered_quadgram", 4, rid) for rid, label in rows if label == 1]
+    assert expected and all(c.applied == expected for c in counts.values())
+
+
+def test_disabled_scans_are_not_run(monkeypatch):
+    rows = _scan_fixture(monkeypatch)
+    flags = dict(metrics=False, crit=False, attack=False, symbols=False)
+    counts = _Counts()
+    merged = f.run_vocab_scans("db", rows, flags, 4, counts)
+    assert all(not table for table in merged.values()) and counts.applied == []
+
+
+def _fold_items(count):
+    return {rid: {"cleave_result": json.dumps(report(f"curl_{rid % 5}_post{rid % 3}"))}
+            for rid in range(1, count + 1)}
+
+
+def test_shared_keyword_counts_equal_independent_counts_and_are_reused(monkeypatch, tmp_path):
+    """Fold A, fold B and production read one count per fold; a cohort is counted once."""
+    monkeypatch.setenv("COLLIMATOR_RULE_KEYWORDS", "1")
+    monkeypatch.setenv("COLLIMATOR_DESCRIPTION_KEYWORDS", "1")
+    f.feature_config_from_env.cache_clear()
+    items = _fold_items(40)
+    fetched = []
+
+    def fetch(_db, ids):
+        fetched.extend(ids)
+        return {rid: items[rid] for rid in ids}
+    monkeypatch.setattr(data, "fetch_cleave_results", fetch)
+    sources = f._keyword_sources()
+    rows = [(rid, rid % 2) for rid in items]
+    folds = [rid % 2 for rid in items]
+    fold_rows = {k: [r for r, fold in zip(rows, folds) if fold == k] for k in (0, 1)}
+    shared = tmp_path / "shared"
+
+    def counts(selected, selected_folds):
+        got = f._shared_keyword_counts("db", selected, selected_folds, sources, 1, shared)
+        return {s: dict(c) for s, c in got.items()}
+    independent = lambda selected: {s: dict(c) for s, c in f.count_keyword_documents("db", selected, sources, 1).items()}
+
+    fold_a = counts(fold_rows[1], [1] * len(fold_rows[1]))      # fold A trains on fold-1 rows
+    fold_b = counts(fold_rows[0], [0] * len(fold_rows[0]))
+    assert fold_a == independent(fold_rows[1]) and fold_b == independent(fold_rows[0])
+    counted = len(fetched)
+    prod = counts(rows, folds)                                   # production: both folds
+    assert fetched[counted:] == []  # production reads nothing: both of its folds are published
+    assert prod == independent(rows)
+    assert list(shared.glob("*/keywords.json")) and len(list(shared.glob("*/keywords.json"))) == 2
+
+
+def test_shared_keyword_counts_reject_non_training_folds(monkeypatch, tmp_path):
+    monkeypatch.setenv("COLLIMATOR_RULE_KEYWORDS", "1")
+    f.feature_config_from_env.cache_clear()
+    with pytest.raises(ValueError, match="folds 0 or 1"):
+        f._shared_keyword_counts("db", [(1, 0)], [None], f._keyword_sources(), 1, tmp_path)

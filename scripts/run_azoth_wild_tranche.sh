@@ -255,11 +255,11 @@ run_experiment filetypes/package.json package_json_metadata_only \
   EXP_KV_VOCAB=1 EXP_KV_VOCAB_MAX=16000 EXP_KV_MIN_FREQ=1 \
   EXP_TEXT_ENCODING_FEATURES=1 EXP_FORMAT_HINTS=1
 
-run_experiment filetypes/pkg-info pkg_info_kv_textenc_supply_chain \
+run_experiment filetypes/pkg_info pkg_info_kv_textenc_supply_chain \
   EXP_KV_VOCAB=1 EXP_KV_VOCAB_MAX=12000 EXP_KV_MIN_FREQ=1 \
   EXP_TEXT_ENCODING_FEATURES=1 EXP_TAXONOMY_FEATURES=1 COLLIMATOR_OBJECTIVE_TRIGRAMS=1
 
-run_experiment filetypes/pkg-info pkg_info_scoreless_metadata_only \
+run_experiment filetypes/pkg_info pkg_info_scoreless_metadata_only \
   EXP_DISABLE_FEATURE_GROUPS=present,maxcrit,elements,bigrams,trigrams,score,clusters \
   EXP_KV_VOCAB=1 EXP_KV_VOCAB_MAX=16000 EXP_KV_MIN_FREQ=1 \
   EXP_TEXT_ENCODING_FEATURES=1 COLLIMATOR_METRIC_MIN_FREQ_PCT=0

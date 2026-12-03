@@ -169,7 +169,7 @@ def test_publish_train_checks_and_snapshots_script(tmp_path, invalid):
     )
     pipeline.write_text(body + ("broken )\n" if invalid else ""))
     result = subprocess.run(
-        ["make", "-o", "venv", "-o", "check-db", "azoth-publish-train",
+        ["make", "-o", "venv", "-o", "check-db", "azoth-publish-train", "AZOTH_AUTOCOLLIE_RUNS_DIR=",
          "WORKERS=48", "DEPLOY_TRAIN_SAMPLES_FULL=0", "DEPLOY_MAX_TEST_SAMPLES_FULL=0"],
         cwd=tmp_path, text=True, capture_output=True, timeout=10,
     )
@@ -295,9 +295,11 @@ def test_route_scoring_gets_the_rest_of_the_scoring_budget(shell_env, tmp_path):
     result = run_pipeline(env)
     assert result.returncode == 0, result.stdout + result.stderr
     calls = {line.split()[0]: line.split()[1:] for line in args.read_text().splitlines()}
-    # WORKERS=48: stage 3 keeps its half; stage 6 takes the rest of 64.
+    # WORKERS=48: stage 3 keeps its half. Stage 6 gets a pool of the whole budget and splits
+    # it by the live share count, so it has all 48 once stage 3 releases its share.
     assert "WORKERS=24" in calls["azoth-oof-merge-general"]
-    assert "WORKERS=40" in calls["azoth-oof-route-scores"]
+    assert "WORKERS=48" in calls["azoth-oof-route-scores"]
+    assert "COLLIMATOR_SPLIT_WORKERS_BY_SHARES=1" in calls["azoth-oof-route-scores"]
 
 
 @pytest.mark.parametrize("validate_only", [False, True])

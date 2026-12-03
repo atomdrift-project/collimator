@@ -71,6 +71,7 @@ def pinned_feature_spec(env):
 
 
 def load(route, root=DEFAULT_ROOT):
+    root = Path(root).resolve()
     path=config_path(root,route)
     if not path.is_file():return None
     d=json.loads(path.read_text())
@@ -82,7 +83,7 @@ def load(route, root=DEFAULT_ROOT):
     for key in ('COLLIMATOR_ALLOWED_FEATURES_FILE', 'COLLIMATOR_FEATURE_SPEC_FILE'):
         value = d['feature_env'].get(key)
         if value and not Path(value).is_absolute():
-            d['feature_env'][key] = str(DEFAULT_ROOT.parent / value)
+            d['feature_env'][key] = str(root.parent / value)
     feature_spec_digest(d['feature_env'])
     return d
 

@@ -1497,3 +1497,18 @@ Rejected before run:
 
 </details>
 
+
+
+## December 3, 2026 wider replay
+
+The archived cutoff-2 artifact (`63e4f7c8244e2cc5`) caught 594 of 14,987 malware (3.96%) among 80,011 benign dev samples. The deployed artifact caught 11,065 (73.83%) on the same rows, with one FP each. The report describes that slice. The published score-table estimate on roughly two million dev benign rows is 15.28% at one FP. The deployed model's nightly build used the current pinned general recipe, which also uses cutoff 2. The replay compares artifacts and does not isolate the cutoff. [Paired replay](../../out/experiments/l25-campaign-20261203/general/) · [Nightly log](../../out/nightly/2026-12-01-142422-train.log)
+
+A calibration pilot used three non-overlapping dev partitions for fitting the benign score distribution, selecting the cut and assessing it. The empirical per-format calibration caught fewer malware than the raw score in all three rotations, and exceeded the FP allowance in one. The next new fit pair keeps the pinned vocabulary and changes LightGBM's leaf-output cap on a deterministic 1% corpus slice. [Calibration rotations](../../out/experiments/l25-campaign-20261203/general/type-calibration-dev.json)
+
+
+The first two new fits used the same 30,000 training rows on the deterministic 1% corpus slice. On the matched dev cohort of 3,835 malware and 10,000 benign samples, the deployed model caught 2,779 malware (72.46%), the matched small-fit control caught 522 (13.61%), and the leaf-output cap of 2 caught 113 (2.95%). Each used one FP. The small fit failed to reproduce the deployed model, and the cap lost to its matched control. Two of 15 new fits completed. [Paired small-slice reports](../../out/experiments/l25-campaign-20261203/general/delta/)
+On the published bundle's full dev scores, a single cut catches 57,866 of 378,648 malware (15.28%) with one FP among 2,073,227 benign samples. Allowing independent cuts per file group raises the optimistic same-dev ceiling to 184,115 detections (48.62%) under that same pooled allowance. Independent filetype cuts raise it to 213,603 (56.41%). A single cut at 80% dev recall admits 277 benign files. PE and ZIP account for 16 of the 25 highest-scoring benign rows. The next paired screen tests a 3× training weight on benign PE and ZIP examples. [Score audit](../../out/experiments/l25-campaign-20261203/general/format-ceiling-dev.json)
+
+The weight arm `12f34b591c36092a` reached 36.14% versus 28.34% for the matched low-cap control `46a5bf5409a9caad` on 3,835 malware and 10,000 benign dev samples. The published model reached 72.49% on the same cohort. All scores allowed one FP. Both fits are in research history. [Paired reports](../../out/experiments/l25-campaign-20261203/general/benign_tail_weight/)
+
+The trait-profile cap reused the 30,000-row training matrix and capped the initial training weight of each repeated labeled filetype and trait-presence profile at five. It then normalized weights within each class. This reduced the initial weights of 4,070 fitting rows before normalization. The capped model (`c438d089843d3031`) caught 2,227 of 3,835 dev malware (58.07%) at one FP, versus 1,087 (28.34%) for the matched control and 2,780 (72.49%) published. Both ONNX artifacts were rescored on the same refreshed dev reports. Six new fits have completed. [Paired results and weight audit](../../out/experiments/l25-campaign-20261203/general/trait_cluster_cap/)
