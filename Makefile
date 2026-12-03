@@ -175,9 +175,6 @@ AZOTH_ROUTED_METRICS_ARGS ?=
 # Empty disables the optimization.
 AZOTH_PREVIOUS_BUNDLE ?= $(OUT_ROOT)/azoth
 AZOTH_PREVIOUS_BUNDLE_ARG = $(if $(AZOTH_PREVIOUS_BUNDLE),--previous-bundle $(AZOTH_PREVIOUS_BUNDLE),)
-# Carry exact auxiliary artifacts from the preceding training bundle into a
-# fresh run. Their scores and policies are recalibrated; existing gates remain.
-AZOTH_RETAIN_AUXILIARIES_ARG = $(if $(and $(AZOTH_PREVIOUS_BUNDLE),$(wildcard $(AZOTH_PREVIOUS_BUNDLE)/config.json)),--retain-auxiliaries-from "$(AZOTH_PREVIOUS_BUNDLE)",)
 AZOTH_VALIDATE_ROUTED_METRICS_ARGS ?= --no-ci --no-stacked
 AZOTH_VALIDATE_DIAGNOSTICS ?= 0
 # Whether azoth-deploy emits route_diagnostics.{md,csv} and slice_metrics.{md,csv}.
@@ -412,9 +409,9 @@ EXP_BOOSTING_TYPE ?= gbdt
 EXP_EXTRA_TREES ?= 0
 EXP_SEED_SEARCH_K ?= 1
 EXP_ENSEMBLE_SEEDS ?=
-# When EXP_SEED_SEARCH_K>1, set EXP_SAVE_ALL_SEEDS=1 to deploy the averaged
-# ensemble (item A) instead of picking-best. Bundle layout becomes
-# models/seed_<S>.txt; litmus averages at predict time.
+EXP_ENSEMBLE_AGGREGATION ?= mean
+# When EXP_SEED_SEARCH_K>1, set EXP_SAVE_ALL_SEEDS=1 to deploy every seed.
+# Scan combines the probabilities using the aggregation saved in the spec.
 EXP_SAVE_ALL_SEEDS ?= 0
 EXP_TEST_NATURAL_PREVALENCE ?= 0
 EXP_BETA ?= 2.0
@@ -772,6 +769,7 @@ azoth-general: venv check-db azoth-clean-bundle
 		--runs-dir "$(AZOTH_AUTOCOLLIE_RUNS_DIR)" \
 		--promoted-baselines "$(AZOTH_PROMOTED_BASELINES)" \
 		--route general \
+		$(if $(strip $(EXP_OOF_FOLD_EXCLUDE)),,--general-artifact-output "$(EXP_OUT_DIR)") \
 		--set DB=$(DB) \
 		--set EXP_ALLOWED_FEATURES_FILE=$(abspath $(AZOTH_ALLOWED_FEATURES_FILE)) \
 		--set COLLIMATOR_MIN_SAMPLE_SCORE=$(EXP_MIN_SAMPLE_SCORE) \
@@ -985,7 +983,6 @@ repin:
 #
 # Categories preserved:
 #   - $(AZOTH_GENERAL_DIR)/cache/  (route feature matrices, snapshot-keyed)
-#   - configured auxiliary artifacts and .retained_components/ identity manifest
 #   - any sibling directories not matching the above patterns
 azoth-clean-bundle: venv
 	$(PYTHON) scripts/clean_azoth_bundle.py --azoth-root "$(AZOTH_ROOT)"
@@ -1240,10 +1237,24 @@ azoth-oof-route-scores: venv check-db
 
 # Fit thresholds on held-out dev scores from the exact production ensemble.
 AZOTH_CALIBRATE_PARTITION ?= dev
-# Optional scoring scope; dev+test retain all calibration and reporting rows.
-# Empty preserves the full-corpus cache used by other diagnostic commands.
-AZOTH_SCORE_PARTITIONS ?=
+# Scoring scope. Calibration fits on dev and reports on test, and every deploy step reads only
+# those rows, so the nightly scores dev+test and skips the 75% of the corpus that is train
+# (about 5 h of calibrate). Set empty for a full-corpus table (diagnostics that read train rows).
+# `make triage` does not use this table: it reads the out-of-fold table below, which covers all rows.
+AZOTH_SCORE_PARTITIONS ?= dev test
 AZOTH_SCORE_PARTITIONS_ARG = $(if $(AZOTH_SCORE_PARTITIONS),--score-partitions $(AZOTH_SCORE_PARTITIONS),)
+
+# Full-corpus score table for triage, assembled from stage 6's out-of-fold route scores
+# (train/dev rows scored by models that never trained on them, test rows by the production
+# bundle). No extra scoring, only a re-layout; routes without OOF scores (too rare to train
+# per fold) are left out. Rebuilt when the bundle or its OOF scores are newer.
+AZOTH_TRIAGE_SCORE_TABLE ?= $(AZOTH_ROOT)/score_table_oof.npz
+$(AZOTH_TRIAGE_SCORE_TABLE): $(AZOTH_ROOT)/specialists.json $(AZOTH_OOF_ROUTE_SCORES_DIR)/general/threshold_scores.npz | venv
+	$(PYTHON) scripts/azoth_oof_score_table.py \
+		--oof-dir $(AZOTH_OOF_ROUTE_SCORES_DIR) \
+		--summary $(AZOTH_ROOT)/specialists.json \
+		--db $(DB) \
+		--output $@
 # Concurrent route scoring defaults to two jobs, with shared row-index maps
 # and disk-backed feature matrices. Override after measuring DB/memory headroom.
 
@@ -1255,7 +1266,6 @@ azoth-calibrate: venv check-db
 	$(PYTHON) scripts/azoth_calibrate_ensemble.py \
 		--db $(DB) --azoth-root $(AZOTH_ROOT) --summary $(AZOTH_SPECIALISTS_SUMMARY) \
 		--general-scores $(AZOTH_GENERAL_SCORES) --partition $(AZOTH_CALIBRATE_PARTITION) \
-		$(AZOTH_RETAIN_AUXILIARIES_ARG) \
 		$(AZOTH_OOF_ROUTE_SCORES_ARG) --check-inputs-only
 	@# Cache reuse verifies ensemble, feature code, corpus, and canonical partitions.
 	$(PYTHON) -m collimator tune-thresholds \
@@ -1276,7 +1286,6 @@ azoth-calibrate: venv check-db
 		--output $(AZOTH_CONFIG) \
 		--score-table $(AZOTH_SCORE_TABLE) \
 		--partition $(AZOTH_CALIBRATE_PARTITION) \
-		$(AZOTH_RETAIN_AUXILIARIES_ARG) \
 		--parallelism $(AZOTH_CALIBRATE_PARALLELISM) \
 		$(AZOTH_REFRESH_SCORES_ARG) \
 		$(AZOTH_SKIP_LEVEL_CALIBRATION_ARG) \
@@ -1904,19 +1913,19 @@ MIS_TRIAGE_DIR ?= /var/tmp/mislabeled-$(MIS_TAG)
         false-positives-triage false-negatives-triage \
         mislabeled-triage
 
-mislabeled-fp-report: venv
+mislabeled-fp-report: venv $(AZOTH_TRIAGE_SCORE_TABLE)
 	$(PYTHON) scripts/mislabeled_by_scope.py \
 		--kind false-positives \
-		--score-table $(AZOTH_ROOT)/score_table.npz \
+		--score-table $(AZOTH_TRIAGE_SCORE_TABLE) \
 		--route-policies $(AZOTH_ROOT)/route_policies.json \
 		--scope $(SCOPE) --level $(LEVEL) --severity $(SEVERITY) \
 		--skip $(SKIP) --top-errors $(TOP_ERRORS) --db $(DB) \
 		--output $(FP_REPORT)
 
-mislabeled-fn-report: venv
+mislabeled-fn-report: venv $(AZOTH_TRIAGE_SCORE_TABLE)
 	$(PYTHON) scripts/mislabeled_by_scope.py \
 		--kind false-negatives \
-		--score-table $(AZOTH_ROOT)/score_table.npz \
+		--score-table $(AZOTH_TRIAGE_SCORE_TABLE) \
 		--route-policies $(AZOTH_ROOT)/route_policies.json \
 		--scope $(SCOPE) --level $(LEVEL) --severity $(SEVERITY) \
 		--skip $(SKIP) --top-errors $(TOP_ERRORS) --db $(DB) \
@@ -2018,11 +2027,11 @@ triage: venv
 
 # triage-good: per filetype, the top-$(TRIAGE_TOP) benigns the ensemble most
 # strongly flags as bad (most-likely-mislabeled good files).
-triage-good: venv
+triage-good: venv $(AZOTH_TRIAGE_SCORE_TABLE)
 	@mkdir -p $(TRIAGE_DIR)/misplaced-good
 	$(PYTHON) scripts/mislabeled_by_scope.py \
 		--kind false-positives \
-		--score-table $(AZOTH_ROOT)/score_table.npz \
+		--score-table $(AZOTH_TRIAGE_SCORE_TABLE) \
 		--route-policies $(AZOTH_ROOT)/route_policies.json \
 		--scope $(TRIAGE_SCOPE) --level $(TRIAGE_LEVEL) --severity $(TRIAGE_SEVERITY) \
 		$(TRIAGE_FILETYPES_ARG) \
@@ -2038,11 +2047,11 @@ triage-good: venv
 
 # triage-bad: per filetype, the top-$(TRIAGE_TOP) malware the ensemble most
 # strongly scores benign (most-likely-mislabeled bad files).
-triage-bad: venv
+triage-bad: venv $(AZOTH_TRIAGE_SCORE_TABLE)
 	@mkdir -p $(TRIAGE_DIR)/misplaced-bad
 	$(PYTHON) scripts/mislabeled_by_scope.py \
 		--kind false-negatives \
-		--score-table $(AZOTH_ROOT)/score_table.npz \
+		--score-table $(AZOTH_TRIAGE_SCORE_TABLE) \
 		--route-policies $(AZOTH_ROOT)/route_policies.json \
 		--scope $(TRIAGE_SCOPE) --level $(TRIAGE_LEVEL) --severity $(TRIAGE_SEVERITY) \
 		$(TRIAGE_FILETYPES_ARG) \
@@ -2077,6 +2086,7 @@ build-splits: venv check-db
 # One feature environment for discovery and experiments; new knobs belong here.
 EXPERIMENT_FEATURE_ENV = \
     COLLIMATOR_ENSEMBLE_SEEDS=$(EXP_ENSEMBLE_SEEDS) \
+    COLLIMATOR_ENSEMBLE_AGGREGATION=$(EXP_ENSEMBLE_AGGREGATION) \
     COLLIMATOR_NUM_THREADS=$(EXP_LGBM_THREADS) \
     COLLIMATOR_ALLOWED_FEATURES_FILE=$(EXP_ALLOWED_FEATURES_FILE) \
     COLLIMATOR_SILENT_PACKER_SIGNAL=$(EXP_SILENT_PACKER_SIGNAL) \

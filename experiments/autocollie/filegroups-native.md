@@ -1399,3 +1399,5 @@ _No specs ran._
 ## December 3 L25 chronological verification
 
 The published Native group caught 663 of 1,175 later SHA-test malware (56.43%) with zero FPs across 2,044 benign files with standalone reports. The original dev cohort set the fixed cutoff, which caught 181,746 of 223,299 dev malware with one FP. The comparison used zero new fits. [Frozen cutoff and later assessment](../../out/experiments/l25-campaign-20261203/published-temporal/filegroups/native/result.json)
+
+The archived depth-4 sparse hard-negative model `71c5e3773109a7fa` used a 1.5% fraction at weight 16 and caught 2,931 of 3,500 malware on a shared dev pilot. The depth-3 rule, description and context arm `7df70f8fb92b3304` caught 3,178, and the published model caught 3,413. Each used one FP across 3,500 benign files. The similarly named seed confirmation `648530a1c166bf81` saved depth 3 with a 20% fraction at weight 5, so the pilot used the original sparse artifact. Zero fits used. [Paired dev pilot](../../out/experiments/l25-campaign-20261203/native/supported_leads_pilot/)

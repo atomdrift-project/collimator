@@ -39,8 +39,10 @@ def _tree(root: Path) -> dict[str, Path]:
     _file(runs / "live/filegroups/general_oct26/model.txt")
     _file(runs / "live/filegroups/keep_me/model.txt")
     _file(models / "azoth.oof-fold-a/filegroups/general_previous/model.txt")
-    (root / "retired-auxiliaries.json").write_text(
-        json.dumps({"routes": ["filegroups/general_oct26", "filegroups/general_previous"]}))
+    summary = json.dumps({"results": [{"name": "general", "kind": "general"},
+                                      {"name": "keep_me", "kind": "filegroup"}]})
+    (runs / "live/specialists.json").write_text(summary)
+    (models / "azoth.oof-fold-a/specialists.json").write_text(summary)
     state = root / "out/nightly/resume"
     state.mkdir(parents=True)
     (state / "snapshot").write_text(f"abc {CURRENT}\n")

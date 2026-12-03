@@ -86,8 +86,18 @@ def test_no_blends_no_errors():
     assert _blend_errors(policy) == []
 
 
+def test_level_policy_requires_calibration_counts():
+    policy = {"routes": {"filetypes/whl": {"levels": [
+        {"level": 0, "hostile": {"best": {"tp": 1, "fp": 0}}},
+        {"level": 25, "hostile": {"best": {"thresholds": {"general": 0.9}}}},
+    ]}}}
+    assert _mod._level_monotonicity_errors(policy) == [
+        "filetypes/whl hostile: L25 missing calibration counts fp, tp",
+    ]
+
+
 def test_trait_path_depth_requires_runtime_support(tmp_path):
-    _trait_path_depth_errors = _mod._trait_path_depth_errors
+    _trait_path_depth_errors = _mod._feature_spec_errors
     route_dir = tmp_path / "filetypes" / "crx"
     route_dir.mkdir(parents=True)
     spec_path = route_dir / "feature_spec.json"
@@ -105,3 +115,25 @@ def test_trait_path_depth_requires_runtime_support(tmp_path):
     for depth in (0, -1, True, "5"):
         spec_path.write_text(json.dumps({"trait_path_depth": depth, "abi_version": 19}))
         assert _trait_path_depth_errors(tmp_path, "filetypes/crx")
+
+
+def test_median_requires_runtime_spec_version(tmp_path):
+    path = tmp_path / "general" / "feature_spec.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({"ensemble_aggregation": "median", "version": 23, "abi_version": 20}))
+    assert _mod._feature_spec_errors(tmp_path, "general") == ["general: median aggregation requires spec version >= 24"]
+    path.write_text(json.dumps({"ensemble_aggregation": "median", "version": 24, "abi_version": 20}))
+    assert _mod._feature_spec_errors(tmp_path, "general") == []
+
+
+def test_package_findings_requires_fixed_layout(tmp_path):
+    path = tmp_path / "filegroups" / "npm_package_findings" / "feature_spec.json"
+    _mod.FeatureSpec.package_findings().save(path)
+    assert _mod._feature_spec_errors(tmp_path, "filegroups/npm_package_findings") == []
+
+    data = json.loads(path.read_text())
+    data["feature_names"].reverse()
+    path.write_text(json.dumps(data))
+    errors = _mod._feature_spec_errors(tmp_path, "filegroups/npm_package_findings")
+    assert len(errors) == 1
+    assert "ordered v25 bucket layout" in errors[0]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import re
 from contextlib import redirect_stdout
 
@@ -259,6 +260,46 @@ def test_near_false_reports_only_newly_crossing_rows(monkeypatch) -> None:
 
     assert [row["path"] for row in fp_payload["near_false_positives"]] == ["/repo/good-near.py"]
     assert [row["path"] for row in fn_payload["near_false_negatives"]] == ["/repo/bad-near.py"]
+
+
+def test_threshold_scoring_replays_artifact_features_and_keys_cache(tmp_path, monkeypatch) -> None:
+    from collimator.thresholds import _inspect
+
+    model_dir = tmp_path / "general"
+    model_dir.mkdir()
+    (model_dir / "model.onnx").write_bytes(b"model")
+    spec_path = model_dir / "feature_spec.json"
+    _inspect.features.FeatureSpec().save(spec_path)
+    provenance = model_dir / "training_provenance.json"
+    cache = tmp_path / "scores.npz"
+    monkeypatch.setenv("COLLIMATOR_ATTACK_FEATURES", "0")
+    monkeypatch.setattr(_inspect.cache_identity, "pinned_corpus_identity", lambda db: "example")
+    monkeypatch.setattr(_inspect.bundle.Ensemble, "load_bundle", lambda path: _inspect.bundle.Ensemble([object()]))
+    monkeypatch.setattr(_inspect.bundle.Ensemble, "predict_proba", lambda self, matrix: matrix[:, 0])
+    metadata = [(1, "a" * 64, "/example", 0, 0, "a" * 64)]
+    monkeypatch.setattr(_inspect.data, "stream_labeled_metadata_full", lambda *a, **kw: iter(metadata))
+    extractions = []
+
+    def extract(db_path, rows, spec, *, n_workers):
+        attack = _inspect.features.feature_config_from_env().include_attack_features
+        extractions.append(attack)
+        yield rows, np.array([[float(attack)]]), np.zeros(1), {}
+
+    monkeypatch.setattr(_inspect.features, "extract_labeled_metadata_from_db_batches_unordered", extract)
+
+    def score():
+        return _inspect._score_labeled_corpus(
+            "db", model_path=model_dir, spec_path=spec_path, cache_path=cache,
+        )[1]
+
+    provenance.write_text(json.dumps({"feature_env": {"COLLIMATOR_ATTACK_FEATURES": "1"}}))
+    np.testing.assert_array_equal(score(), [1.0])
+    np.testing.assert_array_equal(score(), [1.0])
+    assert not _inspect.features.feature_config_from_env().include_attack_features
+
+    provenance.write_text(json.dumps({"feature_env": {"COLLIMATOR_ATTACK_FEATURES": "0"}}))
+    np.testing.assert_array_equal(score(), [0.0])
+    assert extractions == [True, False]
 
 
 def test_error_rows_for_threshold_returns_full_paths_and_confidence() -> None:

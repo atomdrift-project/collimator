@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import contextlib
 import hashlib
 import json
 import logging
@@ -33,6 +32,8 @@ from sklearn.metrics import (
 
 from collimator import model_config
 from collimator import bundle, cache_identity, data, export, features, model, thresholds, train
+from collimator.artifact_features import route_feature_settings as _route_feature_settings
+from collimator.artifact_features import temporary_feature_env as _temporary_feature_env
 from collimator.autocollie_selection import (
     replay_feature_env,
     replay_malware_score,
@@ -1109,43 +1110,6 @@ def _route_feature_env(
     return env
 
 
-# A route's recorded environment is a snapshot of an experiment's whole
-# COLLIMATOR_* environment, so it can carry settings about the machine that ran
-# it. Applied to this run they overrode the nightly's own: 84 routes recorded
-# COLLIMATOR_MEM_CEILING_GB=48, which made the fit gate compute 48 minus the
-# 60+ GiB already in use, i.e. zero, and every one of their fits waited out the
-# stall escape (and, before it existed, up to 14 hours). Resource settings
-# belong to the run, not to a route. Not "MEM" in general: ARCHIVE_MEMBER_CONTEXT
-# is a feature setting.
-_RUN_RESOURCE_PREFIXES = ("COLLIMATOR_MEM_", "COLLIMATOR_FIT_")
-
-
-def _route_feature_settings(overrides: dict[str, str]) -> dict[str, str]:
-    """The overrides that describe the route's features, without the run's resources."""
-    return {key: value for key, value in overrides.items() if not key.startswith(_RUN_RESOURCE_PREFIXES)}
-
-
-@contextlib.contextmanager
-def _temporary_feature_env(overrides: dict[str, str]):
-    overrides = _route_feature_settings(overrides)
-    previous = {key: os.environ.get(key) for key in overrides}
-    try:
-        os.environ.update(overrides)
-        features.feature_config_from_env.cache_clear()
-        features.allowed_features.cache_clear()
-        # Validate file pins before starting expensive vocabulary discovery.
-        features.allowed_features()
-        yield
-    finally:
-        for key, value in previous.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
-        features.feature_config_from_env.cache_clear()
-        features.allowed_features.cache_clear()
-
-
 def _allowed_mask_from_spec(
     general_spec: features.FeatureSpec,
     mask_spec_path: Path | None,
@@ -1264,6 +1228,9 @@ def _train_one(
             LOG.info('%s: replaying accepted vocabulary (%d features)', name, spec.total_features)
         spec, kept_columns = features.prune_feature_spec(
             spec, features.configured_feature_drop_prefixes(feature_env_metadata),
+        )
+        aggregation = bundle.validate_ensemble_aggregation(
+            feature_env_metadata.get("COLLIMATOR_ENSEMBLE_AGGREGATION", "mean"),
         )
         if kept_columns is not None:
             LOG.info("%s: applied saved feature exclusions (%d features remain)", name, spec.total_features)
@@ -1478,9 +1445,11 @@ def _train_one(
 
     result = accepted_seed_results[0][1]
     accepted_models = [seed_result.model for _seed, seed_result in accepted_seed_results]
+    if len(accepted_models) == 1:
+        aggregation = "mean"
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    spec.save(output_dir / "feature_spec.json")
+    spec.with_ensemble_aggregation(aggregation).save(output_dir / "feature_spec.json")
 
     # Multi-seed (item A): with --n-seed-extras=K, train K additional models
     # against the SAME extracted matrix (cheap — extraction was the slow part)
@@ -1528,19 +1497,14 @@ def _train_one(
         if (output_dir / "models").is_dir():
             shutil.rmtree(output_dir / "models")
 
-    # Benchmark probabilities use the same averaging the deployed runtime will,
+    # Benchmark probabilities use the aggregation the deployed runtime will,
     # so reported metrics match what litmus emits. Skipped entirely when
     # --skip-benchmark is set: x_bench is an empty matrix and predict_proba
     # would return an empty array, so we shortcut and leave probs empty.
     if skip_benchmark:
         probs = np.array([], dtype=np.float32)
-    elif len(accepted_models) > 1:
-        probs = model.predict_proba(accepted_models[0], x_bench).astype(np.float64)
-        for accepted_model in accepted_models[1:]:
-            probs += model.predict_proba(accepted_model, x_bench).astype(np.float64)
-        probs = (probs / float(len(accepted_models))).astype(np.float32)
     else:
-        probs = model.predict_proba(result.model, x_bench)
+        probs = bundle.Ensemble(accepted_models, aggregation=aggregation).predict_proba(x_bench)
     # `model_path` reflects the layout actually written: legacy single-model
     # (model.txt) for K=0, primary multi-seed file (models/seed_<base>.txt)
     # for K>=1. Downstream consumers that need every seed should use

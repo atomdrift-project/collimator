@@ -17,7 +17,7 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 from collimator import bundle, cache_identity, export, model_bounds  # noqa: E402  — late import after sys.path patch
-from collimator.features import DEFAULT_TRAIT_PATH_DEPTH  # noqa: E402
+from collimator.features import DEFAULT_TRAIT_PATH_DEPTH, ENSEMBLE_AGGREGATION_SPEC_VERSION, FeatureSpec  # noqa: E402
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -72,9 +72,10 @@ def _ensemble_feature_count_errors(root: Path, route: str) -> list[str]:
     return [f"{route}: ensemble members disagree on feature count ({detail})"]
 
 
-def _trait_path_depth_errors(root: Path, route: str) -> list[str]:
-    """Require valid depths and a runtime ABI that honors nondefault depths."""
-    with open(_route_path(root, route) / "feature_spec.json") as f:
+def _feature_spec_errors(root: Path, route: str) -> list[str]:
+    """Require a spec format that the runtime can interpret as intended."""
+    path = _route_path(root, route) / "feature_spec.json"
+    with path.open() as f:
         spec = json.load(f)
     depth = spec.get("trait_path_depth", DEFAULT_TRAIT_PATH_DEPTH)
     if isinstance(depth, bool) or not isinstance(depth, int) or depth < 1:
@@ -84,6 +85,20 @@ def _trait_path_depth_errors(root: Path, route: str) -> list[str]:
         isinstance(abi, bool) or not isinstance(abi, int) or abi < 19
     ):
         return [f"{route}: trait_path_depth={depth} requires model ABI >=19"]
+    aggregation = spec.get("ensemble_aggregation", "mean")
+    if aggregation not in ("mean", "median"):
+        return [f"{route}: unsupported ensemble aggregation {aggregation!r}"]
+    version = spec.get("version")
+    if aggregation == "median" and (type(version) is not int or version < ENSEMBLE_AGGREGATION_SPEC_VERSION):
+        return [f"{route}: median aggregation requires spec version >= {ENSEMBLE_AGGREGATION_SPEC_VERSION}"]
+    package_findings = spec.get("package_findings_v1", False)
+    if not isinstance(package_findings, bool):
+        return [f"{route}: package_findings_v1 must be a boolean"]
+    if package_findings:
+        try:
+            FeatureSpec.load(path)
+        except (KeyError, TypeError, ValueError) as error:
+            return [f"{route}: invalid package findings feature spec: {error}"]
     return []
 
 
@@ -102,6 +117,11 @@ def _policy_routes(policy: dict[str, Any]) -> set[str]:
                     )
                 routes.update(str(name) for name in thresholds)
                 routes.update(str(name) for name in (best.get("blend") or {}).get("routes", []))
+                conjunctions = best.get("conjunctions", [])
+                if isinstance(conjunctions, list):
+                    for group in conjunctions:
+                        if isinstance(group, dict):
+                            routes.update(group)
     return routes
 
 
@@ -135,6 +155,25 @@ def _blend_errors(policy: dict[str, Any]) -> list[str]:
     return errors
 
 
+def _conjunction_errors(policy: dict[str, Any]) -> list[str]:
+    errors = []
+    for name, route in policy.get("routes", {}).items():
+        for item in route.get("levels", []):
+            for severity in ("hostile", "suspicious"):
+                best = (item.get(severity) or {}).get("best") or {}
+                groups = best.get("conjunctions", [])
+                location = f"{name} L{item['level']} {severity}"
+                if groups and best.get("blend"):
+                    errors.append(f"{location}: a policy cannot combine a learned blend with conjunctions")
+                if not isinstance(groups, list) or any(
+                    not isinstance(group, dict) or not group or
+                    any(type(value) not in (int, float) or not 0 <= value <= 1 for value in group.values())
+                    for group in groups
+                ):
+                    errors.append(f"{location}: conjunction thresholds must be nonempty and within [0, 1]")
+    return errors
+
+
 def _level_monotonicity_errors(policy: dict[str, Any]) -> list[str]:
     """A route's grid must not fire on more of its slice at a strict level than
     at a looser one.
@@ -162,6 +201,10 @@ def _level_monotonicity_errors(policy: dict[str, Any]) -> list[str]:
                 if not best:
                     continue
                 level_no = int(level_item["level"])
+                missing = sorted({"tp", "fp"} - best.keys())
+                if missing:
+                    errors.append(f"{route_key} {severity}: L{level_no} missing calibration counts {', '.join(missing)}")
+                    continue
                 if prev is not None:
                     for field, label in (("tp", "malware"), ("fp", "benign")):
                         if int(prev[field] or 0) > int(best[field] or 0):
@@ -231,7 +274,7 @@ def validate(root: Path) -> list[str]:
             errors.append(f"{route}: referenced but missing model file or feature_spec.json")
         else:
             errors.extend(_ensemble_feature_count_errors(root, route))
-            errors.extend(_trait_path_depth_errors(root, route))
+            errors.extend(_feature_spec_errors(root, route))
             # Degenerate routes must never ship: they carry no signal and
             # (being .txt-only constant predictors) can't even export to ONNX.
             # Calibration drops them upstream; this is the hard deploy gate.
@@ -262,6 +305,7 @@ def validate(root: Path) -> list[str]:
 
     errors.extend(_calibration_errors(root, config, policy))
     errors.extend(_blend_errors(policy))
+    errors.extend(_conjunction_errors(policy))
     errors.extend(_level_monotonicity_errors(policy))
 
     return errors

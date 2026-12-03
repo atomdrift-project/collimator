@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import time
+from contextlib import nullcontext
 from dataclasses import asdict
 from itertools import islice
 from pathlib import Path
@@ -20,7 +21,7 @@ from typing import Any
 
 import numpy as np
 
-from collimator import bundle, cache_identity, data, features
+from collimator import artifact_features, bundle, cache_identity, data, features
 from collimator.model import load_model, predict_proba
 
 from . import (
@@ -114,6 +115,7 @@ def _model_and_spec_revisions(model_path: Path, spec_path: Path) -> tuple[str, s
 
 def corpus_score_identity(
     db_path: Path | str, model_path: Path, spec_path: Path, partitions: tuple[str, ...] | None = None,
+    *, feature_env: dict[str, str] | None = None,
 ) -> str:
     """What a cached corpus score is valid for: the model, its spec, the pipeline version and corpus.
 
@@ -125,6 +127,9 @@ def corpus_score_identity(
                                + cache_identity.pinned_corpus_identity(db_path)).encode()).hexdigest()
     if partitions is not None:
         identity = hashlib.sha256((identity + ':partitions:' + ','.join(partitions)).encode()).hexdigest()
+    if feature_env is not None:
+        encoded = json.dumps(feature_env, sort_keys=True, separators=(",", ":"))
+        identity = hashlib.sha256((identity + ':feature-env:' + encoded).encode()).hexdigest()
     return identity
 
 
@@ -159,7 +164,11 @@ def _score_labeled_corpus(
         and limit == 0
     )
     model_revision, spec_revision = _model_and_spec_revisions(model_path, spec_path)
-    identity = corpus_score_identity(db_path, model_path, spec_path, partitions if restricted else None)
+    spec = features.FeatureSpec.load(spec_path)
+    feature_env = artifact_features.scoring_feature_env(model_path, spec) if model_path.is_dir() else None
+    identity = corpus_score_identity(
+        db_path, model_path, spec_path, partitions if restricted else None, feature_env=feature_env,
+    )
     if cacheable and not refresh_cache and cache_path.exists():
         with np.load(cache_path, allow_pickle=False) as arrays:
             valid = ("canonical_shas" in arrays.files and "score_identity" in arrays.files
@@ -178,7 +187,6 @@ def _score_labeled_corpus(
 
     if cacheable:
         log.info("building threshold score cache at %s", cache_path)
-    spec = features.FeatureSpec.load(spec_path)
     model = bundle.Ensemble.load_bundle(model_path) if model_path.is_dir() else load_model(model_path)
     size_aware_batches = os.getenv("COLLIMATOR_THRESHOLD_SIZE_AWARE_BATCHES", "").strip().lower() in {
         "1",
@@ -245,58 +253,60 @@ def _score_labeled_corpus(
     }
     slow_batches: list[dict[str, float | int]] = []
 
-    for metadata_batch, X_batch, y_batch, batch_stats in features.extract_labeled_metadata_from_db_batches_unordered(
-        db_path,
-        row_metadata,
-        spec,
-        n_workers=n_workers,
-    ):
-        X_input = features.standardize(X_batch, spec) if spec.standardized else X_batch
-        predict_started = time.monotonic()
-        pred_batches.append((model.predict_proba(X_input) if isinstance(model, bundle.Ensemble)
-                            else predict_proba(model, X_input)).astype(np.float32))
-        predict_sec = time.monotonic() - predict_started
-        label_batches.append(y_batch.astype(np.float32))
-        scored_samples.extend(
-            ScoredSample(
-                row_id=int(row[0]),
-                sha256=str(row[1]),
-                path=str(row[2]),
-                score=int(row[3]),
-                label=int(row[4]),
-                canonical_sha256=str(row[-1] or row[1]),
+    environment = artifact_features.temporary_feature_env(feature_env) if feature_env is not None else nullcontext()
+    with environment:
+        for metadata_batch, X_batch, y_batch, batch_stats in features.extract_labeled_metadata_from_db_batches_unordered(
+            db_path,
+            row_metadata,
+            spec,
+            n_workers=n_workers,
+        ):
+            X_input = features.standardize(X_batch, spec) if spec.standardized else X_batch
+            predict_started = time.monotonic()
+            pred_batches.append((model.predict_proba(X_input) if isinstance(model, bundle.Ensemble)
+                                else predict_proba(model, X_input)).astype(np.float32))
+            predict_sec = time.monotonic() - predict_started
+            label_batches.append(y_batch.astype(np.float32))
+            scored_samples.extend(
+                ScoredSample(
+                    row_id=int(row[0]),
+                    sha256=str(row[1]),
+                    path=str(row[2]),
+                    score=int(row[3]),
+                    label=int(row[4]),
+                    canonical_sha256=str(row[-1] or row[1]),
+                )
+                for row in metadata_batch
             )
-            for row in metadata_batch
-        )
-        batch_stats = dict(batch_stats)
-        batch_stats["predict_sec"] = predict_sec
-        batch_stats["total_sec"] = (
-            float(batch_stats.get("fetch_sec", 0.0))
-            + float(batch_stats.get("extract_sec", 0.0))
-            + float(batch_stats.get("matrix_sec", 0.0))
-            + predict_sec
-        )
-        for key in stage_totals:
-            stage_totals[key] += float(batch_stats.get(key, 0.0))
-        slow_batches.append(batch_stats)
-        slow_batches.sort(key=lambda row: float(row.get("total_sec", 0.0)), reverse=True)
-        del slow_batches[5:]
-        scored_rows += len(y_batch)
-        now = time.monotonic()
-        if scored_rows == expected_samples or scored_rows - last_rows_logged >= 100_000 or now - last_progress >= 60.0:
-            elapsed = max(now - score_started, 1e-9)
-            log.info(
-                "threshold scoring progress: %d/%d rows (%.1f%%, %.0f rows/sec)",
-                scored_rows,
-                expected_samples,
-                100.0 * scored_rows / expected_samples,
-                scored_rows / elapsed,
+            batch_stats = dict(batch_stats)
+            batch_stats["predict_sec"] = predict_sec
+            batch_stats["total_sec"] = (
+                float(batch_stats.get("fetch_sec", 0.0))
+                + float(batch_stats.get("extract_sec", 0.0))
+                + float(batch_stats.get("matrix_sec", 0.0))
+                + predict_sec
             )
-            log.info("threshold stage totals: worker fetch=%.1fs extract=%.1fs; parent matrix=%.1fs predict=%.1fs",
-                     stage_totals['fetch_sec'], stage_totals['extract_sec'],
-                     stage_totals['matrix_sec'], stage_totals['predict_sec'])
-            last_progress = now
-            last_rows_logged = scored_rows
+            for key in stage_totals:
+                stage_totals[key] += float(batch_stats.get(key, 0.0))
+            slow_batches.append(batch_stats)
+            slow_batches.sort(key=lambda row: float(row.get("total_sec", 0.0)), reverse=True)
+            del slow_batches[5:]
+            scored_rows += len(y_batch)
+            now = time.monotonic()
+            if scored_rows == expected_samples or scored_rows - last_rows_logged >= 100_000 or now - last_progress >= 60.0:
+                elapsed = max(now - score_started, 1e-9)
+                log.info(
+                    "threshold scoring progress: %d/%d rows (%.1f%%, %.0f rows/sec)",
+                    scored_rows,
+                    expected_samples,
+                    100.0 * scored_rows / expected_samples,
+                    scored_rows / elapsed,
+                )
+                log.info("threshold stage totals: worker fetch=%.1fs extract=%.1fs; parent matrix=%.1fs predict=%.1fs",
+                         stage_totals['fetch_sec'], stage_totals['extract_sec'],
+                         stage_totals['matrix_sec'], stage_totals['predict_sec'])
+                last_progress = now
+                last_rows_logged = scored_rows
 
     probs = np.concatenate(pred_batches) if pred_batches else np.array([], dtype=np.float32)
     y = np.concatenate(label_batches) if label_batches else np.array([], dtype=np.float32)

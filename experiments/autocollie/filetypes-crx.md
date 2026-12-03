@@ -680,3 +680,5 @@ Python scoring initially omitted key-value inputs present in the saved model lay
 
 With policy cuts locked before scoring, substituting the historical relative-rule artifact caught 165 of 245 test malware (67.35%) with six FPs among 2,360 benign samples. The published policy caught 123 with four FPs. A recalibration of the incumbent caught 135 with four FPs. The replacement exceeded both the one-FP allowance and the published count. [Locked policy assessment](../../out/experiments/l25-campaign-20261203/crx/archived-policy-assessment/result.json)
 
+The corrected feature replay supersedes the earlier routed numbers. The historical relative-rule replacement caught 167 of 245 malware with four FPs, versus 151 with three FPs for the published policy and 106 with two FPs for the recalibrated incumbent. The replacement still exceeded the one-FP allowance. The standalone replacement caught 150 malware with three FPs versus 66 with two FPs for the published model using dev-locked cuts. Zero fits used. [Corrected archive replay](../../out/experiments/l25-campaign-20261203/crx/corrected-archived-policy-assessment/result.json)
+

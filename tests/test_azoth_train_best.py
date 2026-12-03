@@ -7,10 +7,13 @@ Test the selection rule, the env mapping, and the caller-override precedence.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import sys
 from pathlib import Path
+
+import pytest
 
 _SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "azoth_train_best.py"
 _spec = importlib.util.spec_from_file_location("azoth_train_best", _SCRIPT)
@@ -18,6 +21,48 @@ assert _spec is not None and _spec.loader is not None
 _mod = importlib.util.module_from_spec(_spec)
 sys.modules["azoth_train_best"] = _mod
 _spec.loader.exec_module(_mod)
+
+
+def test_general_production_artifact_and_fold_replay(tmp_path: Path, monkeypatch) -> None:
+    output = tmp_path / "experiment"
+    artifact = tmp_path / "candidate"
+    artifact.mkdir()
+    pin = {"directory": "candidate", "experiment_key": "general-winner", "sha256": {}}
+    for name in ("model.txt", "model.onnx", "feature_spec.json", "training_provenance.json"):
+        data = f"test contents for {name}".encode()
+        (artifact / name).write_bytes(data)
+        pin["sha256"][name] = hashlib.sha256(data).hexdigest()
+    accepted = {
+        "route": "general", "schema": _mod.model_config.SCHEMA,
+        "train_config": {}, "feature_env": {}, "min_malware_training_score": 2,
+        "production_bundle": pin,
+    }
+    monkeypatch.setattr(_mod.model_config, "DEFAULT_ROOT", tmp_path / "model-configs")
+    monkeypatch.setattr(_mod.model_config, "load", lambda route: accepted)
+    monkeypatch.setattr(sys, "argv", ["script", "--runs-dir", "", "--general-artifact-output", str(output)])
+    monkeypatch.delenv("EXP_OOF_FOLD_EXCLUDE", raising=False)
+    commands = []
+
+    def record_make(command, *, check):
+        commands.append(command)
+        return _mod.subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(_mod.subprocess, "run", record_make)
+    (output / "models").mkdir(parents=True)
+    assert _mod.main() == 0
+    assert commands == []
+    assert not (output / "models").exists()
+    assert all((output / name).read_bytes() == (artifact / name).read_bytes() for name in pin["sha256"])
+
+    (artifact / "model.onnx").write_text("corrupted")
+    with pytest.raises(ValueError, match="artifact hash mismatch"):
+        _mod.main()
+    assert (output / "model.onnx").read_bytes() != (artifact / "model.onnx").read_bytes()
+
+    monkeypatch.setenv("EXP_OOF_FOLD_EXCLUDE", "0")
+    assert _mod.main() == 0
+    assert commands[0][:2] == ["make", "experiment"]
+    assert (output / "model.onnx").read_bytes() != (artifact / "model.onnx").read_bytes()
 
 
 def _write_run(runs_dir: Path, key: str, route: str, *, avg_precision: float,

@@ -97,7 +97,7 @@ import shutil
 import subprocess
 import time
 import tempfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
@@ -116,6 +116,7 @@ import scipy.sparse as sp
 import scipy.stats as stats
 
 from .data import expand_filetype_aliases
+from .bundle import validate_ensemble_aggregation
 from .filegroups import FILE_GROUPS
 from .memory import available_memory_gb, cgroup_headroom_gb, memory_shares
 from .errors import FactProfileError
@@ -187,6 +188,10 @@ MODEL_ABI_VERSION = 20
 # existing metric/structure semantics, which these v20-trained models do not use.
 KEYWORD_MODEL_ABI_VERSION = 22
 EXTENDED_KEYWORD_MODEL_ABI_VERSION = 23
+ENSEMBLE_AGGREGATION_SPEC_VERSION = 24
+PACKAGE_FINDINGS_SPEC_VERSION = 25
+PACKAGE_SHAPES_SPEC_VERSION = 26
+PACKAGE_FINDINGS_BUCKETS = 1 << 15
 
 # Curated code metrics — covers binary, text, string, and PE analysis.
 # Each entry is (metric_group, field_name, use_log1p).
@@ -1506,6 +1511,118 @@ def finding_crit(finding: dict[str, Any]) -> Any:
     return _alias(finding, "crit", "l")
 
 
+_PACKAGE_FINDING_TOPICS = frozenset({
+    "anti-analysis", "communications", "data", "defense-evasion", "discovery",
+    "evasion", "execution", "impact", "micro-behaviors", "objectives", "supply-chain",
+})
+_PACKAGE_FINDING_EXCLUSIONS = frozenset({
+    "family", "signature", "ioc", "sha256", "known-malware", "malware-family",
+})
+
+
+@lru_cache(maxsize=65_536)
+def _package_finding_bucket(key: str) -> int:
+    from sklearn.utils import murmurhash3_32
+
+    return abs(murmurhash3_32(key)) % PACKAGE_FINDINGS_BUCKETS
+
+
+def package_finding_buckets(report: dict[str, Any]) -> dict[int, np.float32]:
+    """Hash behavior severity and distinct-file counts into the package layout."""
+    files = report_files(report.get("cleave_result", report))
+    severities: dict[str, int] = {}
+    counts: Counter[str] = Counter()
+    for file in files:
+        families: set[str] = set()
+        for finding in file_findings(file):
+            if not isinstance(finding, dict) or not isinstance(identifier := finding_id(finding), str):
+                continue
+            criticality = int(finding_crit(finding) or 0)
+            path = identifier.split("::", 1)[0].split("/")
+            if criticality < 2 or path[0] not in _PACKAGE_FINDING_TOPICS:
+                continue
+            if not _PACKAGE_FINDING_EXCLUSIONS.isdisjoint(path):
+                continue
+            family = "/".join(path[:3])
+            families.add(family)
+            severities[family] = max(severities.get(family, 0), criticality)
+        counts.update(families)
+
+    buckets: dict[int, np.float32] = {}
+
+    def add(key: str, value: float) -> None:
+        slot = _package_finding_bucket(key)
+        buckets[slot] = np.float32(buckets.get(slot, np.float32(0)) + np.float32(value))
+
+    for family, criticality in severities.items():
+        add("severity:" + family, criticality)
+    if files:
+        add("files", math.log1p(len(files)))
+    for family in sorted(counts):
+        add("files_with:" + family, math.log1p(counts[family]))
+    return buckets
+
+
+_PACKAGE_SHAPE_SCRIPTS = frozenset({
+    "batch", "javascript", "powershell", "python", "python_bytecode", "shell", "typescript",
+})
+_PACKAGE_SHAPE_METRICS = {
+    "binary": ("overall_entropy",),
+    "ast": ("function_count", "max_complexity", "max_depth", "max_array_length", "max_string_length"),
+    "text": ("line_count", "max_line_length", "avg_line_length", "whitespace_ratio"),
+    "code": ("code_line_count", "comment_line_count"),
+}
+
+
+def package_shape_names() -> set[str]:
+    measurements = ["byte_size", "imports", *(f"{g}.{n}" for g, ns in _PACKAGE_SHAPE_METRICS.items() for n in ns)]
+    roles = ("container", "manifest", "script", "other")
+    names = {f"{role}:{field}" for role in roles for field in ("file_count", "with_facts")}
+    names.update(f"{role}:{measure}:{field}" for role in roles for measure in measurements
+                 for field in ("observed", "median", "middle_spread", "upper_spread"))
+    return names
+
+
+def package_member_shapes(report: dict[str, Any]) -> dict[str, float]:
+    """Summarize the distribution of code and file measurements by package role."""
+    nodes = report_files(report.get("cleave_result", report))
+    roles = defaultdict(list)
+    for node in nodes:
+        filetype = node.get("type")
+        role = ("container" if node.get("depth", 0) == 0 else
+                "manifest" if filetype == "package.json" else
+                "script" if filetype in _PACKAGE_SHAPE_SCRIPTS else "other")
+        roles[role].append(node)
+    output = {}
+    for role, files in roles.items():
+        output[f"{role}:file_count"] = math.log1p(len(files))
+        output[f"{role}:with_facts"] = sum(bool(file_facts(node)) for node in files) / len(files)
+        measurements = defaultdict(list)
+        for node in files:
+            size = node.get("size")
+            if isinstance(size, (int, float)) and size >= 0:
+                measurements["byte_size"].append(math.log1p(size))
+            metrics = file_metrics(node)
+            measurements["imports"].append(math.log1p(len(file_imports(node))))
+            for group, names in _PACKAGE_SHAPE_METRICS.items():
+                values = metrics.get(group, {})
+                if not isinstance(values, dict):
+                    continue
+                for name in names:
+                    value = values.get(name)
+                    if isinstance(value, (float, int)) and math.isfinite(value):
+                        measurements[f"{group}.{name}"].append(math.log1p(abs(value)))
+        for name, values in measurements.items():
+            q25, median, q75 = np.quantile(values, (0.25, 0.5, 0.75))
+            output.update({
+                f"{role}:{name}:observed": len(values) / len(files),
+                f"{role}:{name}:median": float(median),
+                f"{role}:{name}:middle_spread": float(q75 - q25),
+                f"{role}:{name}:upper_spread": max(values) - float(median),
+            })
+    return output
+
+
 def finding_attack(finding: dict[str, Any]) -> Any:
     """Return a finding's ATT&CK code (v7 `atk`, else v4 `a`)."""
     return _alias(finding, "atk", "a")
@@ -1810,12 +1927,9 @@ class FeatureSpec:
     No path×tier binary features — criticality is a gradient, not a threshold.
     """
 
-    # `version` and `abi_version` are one compatibility number — both derive
-    # from MODEL_ABI_VERSION so they can never drift (they used to be a literal
-    # `17` and the constant, which silently desynced on a bump). Raising
-    # MODEL_ABI_VERSION requires a matching bump of EXPECTED_SPEC_VERSION in
-    # ../scan (Rust); scan accepts a range (v16..=current) so live deploys
-    # keep working through a transition while new bundles serialize at current.
+    # Base layouts use the same version for the format and the extraction
+    # ABI. Metadata extensions may require a newer format without changing
+    # the features. Keep both compatible with Scan's reader.
     version: int = MODEL_ABI_VERSION
     abi_version: int = MODEL_ABI_VERSION
     presence_vocab: list[str] = field(default_factory=list)
@@ -1864,6 +1978,46 @@ class FeatureSpec:
     metric_getters: list[str] = field(default_factory=list)
     metric_reference_year: int = 0
     metric_correlations: dict[str, list[list[str]]] = field(default_factory=dict)
+    ensemble_aggregation: str = "mean"
+    package_findings_v1: bool = False
+
+    @classmethod
+    def package_findings(cls, member_shapes: list[str] | None = None) -> FeatureSpec:
+        """Build the fixed package-finding input layout shared with Scan."""
+        shape_names = [f"package_shape:{name}" for name in (member_shapes or [])]
+        names = [f"package_findings:{i}" for i in range(PACKAGE_FINDINGS_BUCKETS)] + shape_names
+        return cls(
+            version=PACKAGE_SHAPES_SPEC_VERSION if shape_names else PACKAGE_FINDINGS_SPEC_VERSION,
+            package_findings_v1=True,
+            feature_names=names,
+            total_features=len(names),
+        )
+
+    def _validate_package_findings(self) -> None:
+        if not self.package_findings_v1:
+            return
+        if (
+            self.version < PACKAGE_FINDINGS_SPEC_VERSION
+            or self.standardized
+            or len(self.feature_names) != self.total_features
+            or self.total_features < PACKAGE_FINDINGS_BUCKETS
+            or any(name != f"package_findings:{i}"
+                   for i, name in enumerate(self.feature_names[:PACKAGE_FINDINGS_BUCKETS]))
+        ):
+            raise ValueError("package findings require the ordered v25 bucket layout without standardization")
+        shapes = self.feature_names[PACKAGE_FINDINGS_BUCKETS:]
+        if shapes:
+            valid = {f"package_shape:{name}" for name in package_shape_names()}
+            if self.version < PACKAGE_SHAPES_SPEC_VERSION or len(set(shapes)) != len(shapes) or not set(shapes) <= valid:
+                raise ValueError("package member shapes require unique supported columns in a v26 spec")
+
+    def with_ensemble_aggregation(self, aggregation: str) -> FeatureSpec:
+        """Version the artifact so an older scanner cannot silently serve a median as a mean."""
+        aggregation = validate_ensemble_aggregation(aggregation)
+        version = self.version if self.version != ENSEMBLE_AGGREGATION_SPEC_VERSION else self.abi_version
+        if aggregation == "median":
+            version = max(version, ENSEMBLE_AGGREGATION_SPEC_VERSION)
+        return replace(self, version=version, ensemble_aggregation=aggregation)
 
     def bind_metric_contract(self) -> None:
         """Bind an unbound layout under its verified training environment.
@@ -1934,6 +2088,7 @@ class FeatureSpec:
         return presence, bigram, trigram
 
     def save(self, path: Path) -> None:
+        self._validate_package_findings()
         path.parent.mkdir(parents=True, exist_ok=True)
         presence_vocab, bigram_vocab, trigram_vocab = self._litmus_offset_vocabs()
         # Records the exact emitted layout. Any prune/reorder changes it, so an
@@ -1976,6 +2131,10 @@ class FeatureSpec:
             "total_features": self.total_features,
         }
         d["standardized"] = self.standardized
+        if self.package_findings_v1:
+            d["package_findings_v1"] = True
+        if self.ensemble_aggregation != "mean":
+            d["ensemble_aggregation"] = self.ensemble_aggregation
         if self.metric_transforms is not None:
             d.update(metric_transforms=self.metric_transforms,
                      metric_getters=self.metric_getters,
@@ -1995,13 +2154,16 @@ class FeatureSpec:
         with open(path) as f:
             data = json.load(f)
         version = data.get("version", 11)
+        aggregation = validate_ensemble_aggregation(data.get("ensemble_aggregation", "mean"))
+        if aggregation == "median" and version < ENSEMBLE_AGGREGATION_SPEC_VERSION:
+            raise ValueError("median aggregation requires feature spec version 24 or later")
         if version < 13:
             log.warning(
                 "loading feature spec version %d (expected 15); "
                 "models trained with older versions are not compatible",
                 version,
             )
-        return cls(
+        spec = cls(
             version=version,
             abi_version=data.get("abi_version", version),
             presence_vocab=data.get("presence_vocab", []),
@@ -2042,7 +2204,11 @@ class FeatureSpec:
             metric_getters=data.get("metric_getters", []),
             metric_reference_year=data.get("metric_reference_year", 0),
             metric_correlations=data.get("metric_correlations", {}),
+            ensemble_aggregation=aggregation,
+            package_findings_v1=data.get("package_findings_v1", False),
         )
+        spec._validate_package_findings()
+        return spec
 
 
 # ---------------------------------------------------------------------------
@@ -3034,10 +3200,12 @@ class _ExtractContext:
         "trait_path_depth", "ranked_ngrams", "tiered_slots", "fact_profiles",
         "bigrams_by_first", "tiered_by_first",
         "keyword_lookups", "kv_lookup", "kv_shape", "kv_split",
-        "metric_contract",
+        "metric_contract", "package_findings_v1", "package_shape_slots",
     )
 
     def __init__(self, spec: FeatureSpec) -> None:
+        spec._validate_package_findings()
+        self.package_findings_v1 = spec.package_findings_v1
         config = feature_config_from_env()
         self.blindfold = config.include_blindfold
         self.trait_path_depth = max(1, spec.trait_path_depth)
@@ -3049,6 +3217,10 @@ class _ExtractContext:
         # Build lookups that map to the actual indices in feature_names.
         name_to_idx = {name: i for i, name in enumerate(spec.feature_names)}
         self.absolute_lookup = name_to_idx
+        self.package_shape_slots = {
+            name.removeprefix("package_shape:"): i
+            for i, name in enumerate(spec.feature_names[PACKAGE_FINDINGS_BUCKETS:], PACKAGE_FINDINGS_BUCKETS)
+        } if self.package_findings_v1 else {}
         self.metric_contract = None
         if spec.metric_transforms is not None:
             all_getters = {s: getter for table in (
@@ -5034,6 +5206,13 @@ def _extract_into(
     cluster_id: int = -1,
 ) -> None:
     """Extract features from a report into a pre-allocated vector."""
+    if ctx.package_findings_v1:
+        for index, value in package_finding_buckets(report).items():
+            vec[index] = value
+        if ctx.package_shape_slots:
+            for name, value in package_member_shapes(report).items():
+                _assign(vec, ctx.package_shape_slots.get(name), value)
+        return
     profile = report.get("fp")
     if profile is not None:
         profile = str(profile)

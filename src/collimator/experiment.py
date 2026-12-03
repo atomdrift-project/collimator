@@ -34,6 +34,7 @@ from sklearn.metrics import (
 
 from . import bundle, cache_identity, data, export, features, train
 from . import thresholds as _severity  # aliased: a local `thresholds` var shadows the name in recall_at_per_100M
+from .autocollie_selection import replay_feature_env
 from .filegroups import TRAINED_GROUPS
 from .model import predict_proba
 
@@ -213,7 +214,7 @@ def _matrix_cache_key(
         "corpus": corpus_hash,
         "feature_config": cfg_dict,
         "feature_env": {key: value for key, value in feature_env.items()
-                        if key != features.FEATURE_DROP_PREFIXES_ENV},
+                        if key not in {features.FEATURE_DROP_PREFIXES_ENV, "COLLIMATOR_ENSEMBLE_AGGREGATION"}},
     }
     # Only add the allowlist content hash when an allowlist is actually set, so
     # configs without one keep their existing cache keys (no needless rebuild).
@@ -975,6 +976,7 @@ def run_experiment(
     _oof_fold_exclude: int | None = None
     if _oof_fold_exclude_str in {"0", "1"}:
         _oof_fold_exclude = int(_oof_fold_exclude_str)
+    aggregation = bundle.validate_ensemble_aggregation(feature_env.get("COLLIMATOR_ENSEMBLE_AGGREGATION", "mean"))
     experiment_spec: dict[str, object] = {
         "database_revision": db_revision,
         "code_revision": cache_identity.code_revision("training"),
@@ -1357,30 +1359,20 @@ def run_experiment(
             winning_idx + 1, seed_search_k, winning_seed, best_score,
         )
 
-    # Multi-seed averaging (item A): when save_all_seeds=True with K>1, the
-    # deployed bundle ships every member, and at predict time litmus averages
-    # their probabilities. The reported sampled_test_metrics should reflect
-    # *that* averaged ensemble — not the best single seed — so the metric
-    # autocollie compares against the baseline matches what the runtime
-    # actually emits.
-    deploy_averaged = bool(save_all_seeds) and len(all_attempt_models) > 1 \
+    # Evaluate the same aggregation Scan will apply to the exported seeds.
+    deploy_ensemble = bool(save_all_seeds) and len(all_attempt_models) > 1 \
         and len(all_attempt_probs) == len(all_attempt_models)
-    averaged_threshold: float | None = None
-    if deploy_averaged:
+    ensemble_threshold: float | None = None
+    if deploy_ensemble:
         # Mean of K seed probabilities, in f64 for summation stability then
         # cast back to f32 (matches what litmus emits on the same files).
-        ensemble_probs = (
-            np.mean([p.astype(np.float64) for p in all_attempt_probs], axis=0)
-            .astype(np.float32)
-        )
-        # Re-pick the threshold on the AVERAGED probabilities. Reusing the
-        # winning single-seed threshold is wrong: averaging compresses the
-        # variance of the score distribution (~K reduction), so the same
-        # numeric cutoff falls at a materially different quantile. The
-        # deployed score-to-class mapping must correspond to a threshold
-        # the trainer would actually pick on the averaged distribution.
+        if aggregation == "median":
+            ensemble_probs = bundle.ensemble_median(all_attempt_probs)
+        else:
+            ensemble_probs = np.mean([p.astype(np.float64) for p in all_attempt_probs], axis=0).astype(np.float32)
+        # Select the threshold on the combined probability distribution.
         try:
-            averaged_threshold = float(train._select_threshold(
+            ensemble_threshold = float(train._select_threshold(
                 y_test.astype(int), ensemble_probs,
                 mode=threshold_mode, beta=float(beta), max_fpr=threshold_fpr_target,
             ))
@@ -1388,13 +1380,13 @@ def run_experiment(
             # Degenerate test set (single class, all-zero probs, etc.) —
             # fall back to the winner's threshold and surface the reason
             # rather than silently shipping a 0.5 default.
-            averaged_threshold = float(result.optimal_threshold)
+            ensemble_threshold = float(result.optimal_threshold)
             log.warning(
-                "averaged-ensemble threshold selection failed (%s); "
+                "ensemble threshold selection failed (%s); "
                 "falling back to winner's threshold %.4f",
-                exc, averaged_threshold,
+                exc, ensemble_threshold,
             )
-        y_pred = (ensemble_probs >= averaged_threshold).astype(int)
+        y_pred = (ensemble_probs >= ensemble_threshold).astype(int)
         multi_class = len(np.unique(y_test)) > 1
         sampled_test_metrics = {
             "precision": float(precision_score(y_test, y_pred, zero_division=0)),
@@ -1403,17 +1395,17 @@ def run_experiment(
             "roc_auc": float(roc_auc_score(y_test, ensemble_probs)) if multi_class else 0.0,
             "avg_precision": float(average_precision_score(y_test, ensemble_probs)) if multi_class else 0.0,
             "brier": float(brier_score_loss(y_test, ensemble_probs)) if multi_class else 0.0,
-            "threshold": averaged_threshold,
+            "threshold": ensemble_threshold,
             **recall_at_per_100M(y_test, ensemble_probs),
         }
         log.info(
-            "seed-search averaged ensemble (K=%d): "
-            "F1=%.4f AUC=%.4f recall@L50/100M=%.4f threshold=%.4f (re-picked on averaged probs)",
+            "seed-search %s ensemble (K=%d): F1=%.4f AUC=%.4f recall@L50/100M=%.4f threshold=%.4f",
+            aggregation,
             len(all_attempt_models),
             sampled_test_metrics["f1"],
             sampled_test_metrics["roc_auc"],
             sampled_test_metrics.get("recall_at_50_per_100M", 0.0),
-            averaged_threshold,
+            ensemble_threshold,
         )
 
     results = {
@@ -1458,12 +1450,9 @@ def run_experiment(
         # how much of this evaluation cohort has changed instead of only whether it has.
         "test_sample_row_digests": _digests_for_json(
             test_row_digests, 0 if test_row_ids is None else len(test_row_ids)),
-        # When deploy_averaged, this is the threshold re-picked on the
-        # AVERAGED ensemble's probabilities (matches what the deployment
-        # would actually classify at). Otherwise it's the single trained
-        # model's optimal threshold.
+        # The combined threshold applies when exporting all members.
         "threshold": (
-            averaged_threshold if (deploy_averaged and averaged_threshold is not None)
+            ensemble_threshold if (deploy_ensemble and ensemble_threshold is not None)
             else float(result.optimal_threshold)
         ),
         "split_summary": result.split_summary,
@@ -1475,9 +1464,9 @@ def run_experiment(
         "seed_search_k": seed_search_k,
         "seed_search_winner_index": winning_idx,
         "seed_search_results": seed_search_results,
-        "save_all_seeds": bool(deploy_averaged),
-        "n_seed_models_shipped": len(all_attempt_models) if deploy_averaged else 1,
-        "ensemble_seeds": all_attempt_seeds if deploy_averaged else [int(winning_seed)],
+        "save_all_seeds": bool(deploy_ensemble),
+        "n_seed_models_shipped": len(all_attempt_models) if deploy_ensemble else 1,
+        "ensemble_seeds": all_attempt_seeds if deploy_ensemble else [int(winning_seed)],
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "elapsed_seconds": float(time.perf_counter() - started),
         "snapshot_max_id": int(pinned_max_id),
@@ -1490,14 +1479,15 @@ def run_experiment(
         # models or provenance from each other's shared output files.
         with tempfile.TemporaryDirectory(dir=output_dir) as temporary:
             staged = Path(temporary)
-            spec.save(staged / "feature_spec.json")
+            served_aggregation = aggregation if deploy_ensemble else "mean"
+            spec.with_ensemble_aggregation(served_aggregation).save(staged / "feature_spec.json")
             ext = "txt" if learner == "azoth" else "json"
-            if deploy_averaged:
+            if deploy_ensemble:
                 for member_seed, member in zip(all_attempt_seeds, all_attempt_models, strict=True):
                     export.save_model(member, staged / "models" / f"seed_{member_seed}.{ext}")
             else:
                 export.save_model(result.model, staged / f"model.{ext}")
-            cache_identity.write_training_provenance(staged)
+            cache_identity.write_training_provenance(staged, feature_env=replay_feature_env(results))
             # Publish the result last: it is the marker that all artifacts exist.
             keyed_result_path.unlink(missing_ok=True)
             for name in ("model.txt", "model.json", "model.onnx", "models"):

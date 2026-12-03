@@ -31,7 +31,6 @@ from collimator import (
     export,
     features,
     policy,
-    retained_components,
     thresholds,
 )
 from collimator.profiling import initialize_worker, timed
@@ -1456,11 +1455,6 @@ def main() -> int:
     parser.add_argument("--refresh", action="store_true")
     parser.add_argument("--check-inputs-only", action="store_true", help="Check model provenance before expensive scoring")
     parser.add_argument(
-        "--retain-auxiliaries-from", type=Path,
-        help=("Retain exact auxiliary artifacts from a previous training bundle; "
-              "rescore and recalibrate them."),
-    )
-    parser.add_argument(
         "--refresh-route",
         action="append",
         default=[],
@@ -1536,21 +1530,12 @@ def main() -> int:
     cache_identity.require_reserved_dev(general_dir)
     if any(p.suffix != ".onnx" for p in bundle.model_files(general_dir)):
         raise ValueError("export general to ONNX before calibration")
-    retained = retained_components.prepare(
-        args.azoth_root, args.summary, args.retain_auxiliaries_from,
-        check_only=args.check_inputs_only or args.apply_thresholds_from is not None,
-    )
     routes = list(_load_routes(args.summary))
     for route in routes:
         directory = Path(route["output_dir"])
         cache_identity.require_reserved_dev(directory)
         if any(p.suffix != ".onnx" for p in bundle.model_files(directory)):
             raise ValueError(f"export {route['route']} to ONNX before calibration")
-    if not args.check_inputs_only:
-        expected = {item["route"] for item in retained.get("retained_components", [])}
-        missing = expected - {route["route"] for route in routes}
-        if missing:
-            raise ValueError(f"retained components unavailable for scoring: {sorted(missing)}")
     if args.check_inputs_only:
         return 0
     if args.apply_thresholds_from is not None:
@@ -1760,7 +1745,6 @@ def main() -> int:
         # fall back to their own const only for older configs lacking the field.
         "default_severity_level": int(thresholds.DEFAULT_SEVERITY_LEVEL),
     }
-    payload.update(retained)
     # Atomic write: config.json is consumed by litmus, validate, deploy, etc.
     bundle.atomic_write_json(args.output, payload)
     print(f"wrote {args.output}")

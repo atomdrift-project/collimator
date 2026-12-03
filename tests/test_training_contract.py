@@ -182,6 +182,44 @@ def test_baseline_requires_matching_model_provenance_for_dev(db, tmp_path, monke
         baseline._require_held_out(db, tmp_path, [2])
 
 
+def test_baseline_replays_artifact_features_and_invalidates_cached_scores(tmp_path, monkeypatch):
+    from scipy.sparse import csr_matrix
+
+    names = ["agg:attack_technique_count", "tierbi:s:one + s:two"]
+    features.FeatureSpec(feature_names=names, total_features=len(names)).save(tmp_path / "feature_spec.json")
+    monkeypatch.setattr(cache_identity, "model_revision", lambda root: "same-model")
+    monkeypatch.setenv("COLLIMATOR_ATTACK_FEATURES", "0")
+    monkeypatch.setenv("COLLIMATOR_PG_SNAPSHOT", "active-snapshot")
+    monkeypatch.setattr(baseline.bundle.Ensemble, "load_bundle", lambda path: SimpleNamespace(
+        predict_proba=lambda matrix: np.asarray(matrix[:, 0].toarray()).ravel(),
+    ))
+
+    def extract(db_path, rows, spec, *, n_workers):
+        assert baseline.os.environ["COLLIMATOR_PG_SNAPSHOT"] == "active-snapshot"
+        config = features.feature_config_from_env()
+        assert config.include_attack_features and config.include_tiered_crit_bigrams
+        yield csr_matrix([[1.0, 1.0]]), np.zeros(1)
+
+    monkeypatch.setattr(features, "extract_labeled_from_db_batches", extract)
+    scores = baseline._extract_and_predict(route_dir=tmp_path, db_path="unused", row_ids=[1], workers=2)
+    np.testing.assert_array_equal(scores, [1.0])
+    assert not features.feature_config_from_env().include_attack_features
+
+    original_identity = baseline._deployed_model_hash(tmp_path)
+    cache_identity.write_training_provenance(tmp_path, feature_env={
+        "COLLIMATOR_ATTACK_FEATURES": "0", "COLLIMATOR_PG_SNAPSHOT": "expired-snapshot",
+    })
+    saved_spec = features.FeatureSpec.load(tmp_path / "feature_spec.json")
+    env = baseline._scoring_feature_env(tmp_path, saved_spec)
+    assert env["COLLIMATOR_ATTACK_FEATURES"] == "0"
+    assert "COLLIMATOR_PG_SNAPSHOT" not in env
+    assert baseline._deployed_model_hash(tmp_path) != original_identity
+
+    recipe = tmp_path / "training_config.json"
+    recipe.write_text(json.dumps({"feature_env": {"COLLIMATOR_ATTACK_FEATURES": "1"}}))
+    assert baseline._scoring_feature_env(tmp_path, saved_spec)["COLLIMATOR_ATTACK_FEATURES"] == "1"
+
+
 def test_lightgbm_knobs_reach_fitted_booster():
     rng = np.random.default_rng(7)
     X = rng.normal(size=(300, 2))
@@ -223,6 +261,11 @@ def test_saved_threshold_and_holdout_metrics_use_raw_scores():
     assert result.metrics == expected
 
 
+def test_tail_pilot_requires_dev_rows(db):
+    with pytest.raises(ValueError, match="development cohort"):
+        baseline._tail_pilot(SimpleNamespace(db=db), np.array([2, 3]), "revision")
+
+
 @pytest.mark.parametrize("seeds", [1, 2])
 def test_experiment_artifacts_cache_and_database_mutation(tmp_path, monkeypatch, seeds):
     """Exercise sampling, features, training, export and cache reuse together."""
@@ -253,7 +296,7 @@ def test_experiment_artifacts_cache_and_database_mutation(tmp_path, monkeypatch,
     baseline_output = tmp_path / "baseline.json"
     baseline_args = SimpleNamespace(
         row_ids_file=row_file, db=db_path, cache_root=tmp_path / "baseline-cache",
-        route="general", workers=1, output=baseline_output,
+        route="general", workers=1, output=baseline_output, pilot_reference=[],
     )
     # Compare the deployed artifact on precisely the screened dev rows, then reuse
     # its score cache. Both paths must preserve the cohort and held-out proof.
@@ -265,6 +308,21 @@ def test_experiment_artifacts_cache_and_database_mutation(tmp_path, monkeypatch,
         assert metrics["held_out"] is True
         assert metrics["n_rows"] == len(first["test_sample_row_ids"])
     assert json.loads(comparison_output.read_text()) == metrics
+    pilot_output = tmp_path / "pilot.json"
+    pilot_args = SimpleNamespace(**vars(baseline_args))
+    pilot_args.output = pilot_output
+    pilot_args.pilot_reference = [baseline_output]
+    pilot_args.pilot_benign_cap = 4
+    with monkeypatch.context() as patch:
+        patch.setattr(baseline, "PILOT_REFERENCE_TAIL_SIZE", 2)
+        assert baseline._score_subset(pilot_args, output) == 0
+    pilot = json.loads(pilot_output.read_text())
+    assert pilot["evaluation_scope"] == "tail_augmented_dev_pilot"
+    assert pilot["pilot"]["reference_benign"] == 2
+    assert pilot["pilot"]["source_evaluation_revision"] == metrics["evaluation_revision"]
+    assert pilot["evaluation_revision"] != metrics["evaluation_revision"]
+    assert pilot["n_benign_holdout"] == 4
+    assert pilot["n_malware_holdout"] == metrics["n_malware_holdout"]
     # Cache reuse must restore the keyed artifact without fitting another model.
     with monkeypatch.context() as patch:
         def unexpected_fit(*args, **kwargs):

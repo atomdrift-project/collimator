@@ -21,29 +21,17 @@ from pathlib import Path
 import subprocess
 
 
-def retired_routes():
-    """Auxiliary routes named in retired-auxiliaries.json (repo root), e.g. 'filegroups/general_oct26'."""
-    try:
-        document = json.loads((Path(__file__).resolve().parents[1] / "retired-auxiliaries.json").read_text())
-    except OSError:
-        return frozenset()
-    return frozenset(document["routes"])
-
-
 def by_product(path):
     """Files later stages write into a finished stage's directory.
 
     Calibration adds calibration_scores.npz to every route, a threshold_scores.npz
-    beside the general model, and rows for retained auxiliaries to specialists.json.
+    beside the general model, and calibration rows to specialists.json.
     None of that changes the trained models, so it must not make a receipt look
     stale: a rerun stage wipes its output directory. OOF score files are the real
-    output of the merge stages and stay hashed. Retired auxiliaries are ignored too,
-    so retiring one never invalidates the stages that finished with it present.
+    output of the merge stages and stay hashed.
     """
     path = Path(path)
-    # A retired auxiliary was carried into the bundle, not trained by the stage.
-    retired = any("/".join(path.parts[i:i + 2]) in retired_routes() for i in range(len(path.parts) - 1))
-    return (retired or path.name in ("calibration_scores.npz", "specialists.json")
+    return (path.name in ("calibration_scores.npz", "specialists.json")
             or (path.suffix == ".npz" and "oof_route_scores" not in path.parts))
 
 

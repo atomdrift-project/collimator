@@ -42,16 +42,3 @@ def test_route_identity_accepts_summary_names_and_calibration_paths():
     assert overlay.route_key('archive', 'filegroup') == 'filegroups/archive'
     assert overlay.route_key('filetypes/npm', 'filetype') == 'filetypes/npm'
     assert overlay.route_key('general', 'general') == 'general'
-
-
-def test_scoped_alias_retains_only_original_coverage_and_is_not_global():
-    scores = np.array([[.1, .2, .3], [.4, np.nan, .6]], dtype=np.float32)
-    slots, global_routes = overlay.additional_score_slots({
-        'filegroups/previous_general': {},
-        'filegroups/previous_archive': {'coverage_from': 'filegroups/archive'},
-    }, ['general', 'filegroups/archive'], scores)
-    assert np.isfinite(slots).tolist() == [[True, True, True], [True, False, True]]
-    assert global_routes == ['filegroups/previous_general']
-    with pytest.raises(ValueError, match='Unknown.*coverage'):
-        overlay.additional_score_slots({'filegroups/bad': {'coverage_from': 'missing'}},
-                                       ['general', 'filegroups/archive'], scores)

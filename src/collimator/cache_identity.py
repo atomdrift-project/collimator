@@ -135,12 +135,14 @@ def model_revision(root: Path) -> str:
     return h.hexdigest()
 
 
-def write_training_provenance(root: Path) -> dict:
+def write_training_provenance(root: Path, *, feature_env: dict[str, str] | None = None) -> dict:
     from . import bundle
     record = {"training_partitions": ["train"], "model_revision": model_revision(root)}
     spec = root / "feature_spec.json"
     if spec.is_file():
         record["spec_revision"] = hashlib.sha256(spec.read_bytes()).hexdigest()
+    if feature_env is not None:
+        record["feature_env"] = feature_env
     bundle.atomic_write_json(root / "training_provenance.json", record)
     return record
 

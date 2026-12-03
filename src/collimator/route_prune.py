@@ -136,6 +136,9 @@ def _scrub_members(obj: Any, drop: frozenset[str]) -> None:
         for key, val in list(obj.items()):
             if key == "primary" and isinstance(val, str) and val in drop:
                 obj[key] = "general"
+            elif key == "conjunctions" and isinstance(val, list):
+                # Dropping just a term would make the remaining group easier to satisfy.
+                obj[key] = [group for group in val if not isinstance(group, dict) or drop.isdisjoint(group)]
             elif isinstance(val, (dict, list)):
                 _scrub_members(val, drop)
                 # A blend that lost every route is no longer a policy; drop it so
@@ -207,6 +210,8 @@ def referenced_routes(config: dict[str, Any], policy: dict[str, Any]) -> set[str
             best = (level.get("hostile") or {}).get("best") or {}
             thresholds = best.get("thresholds") or {}
             routes.update(str(name) for name in thresholds)
+            for group in best.get("conjunctions") or []:
+                routes.update(group)
     return routes
 
 

@@ -54,6 +54,8 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 from collimator import bundle, cache_identity, data as collimator_data, features  # noqa: E402
+from collimator.artifact_features import scoring_feature_env as _scoring_feature_env  # noqa: E402
+from collimator.artifact_features import temporary_feature_env as _temporary_feature_env  # noqa: E402
 from collimator.corpus_snapshot import frozen_corpus  # noqa: E402
 from collimator.experiment import recall_at_per_100M  # noqa: E402
 
@@ -68,6 +70,8 @@ DEFAULT_CACHE_ROOT = Path("out/cache/autocollie-baseline")
 # Bump when the cache layout changes incompatibly. Mismatching caches are
 # invalidated on load and rebuilt from scratch.
 CACHE_SCHEMA_VERSION = 2  # v2: labels are live-from-DB, not cached. Sidecar carries max_id.
+FEATURE_ENVIRONMENT_CONTRACT = "artifact-feature-env-v1"
+PILOT_REFERENCE_TAIL_SIZE = 50
 
 
 def _resolve_route_dir(deploy_root: Path, route: str) -> Path:
@@ -85,12 +89,14 @@ def _model_files(route_dir: Path) -> list[Path]:
 
 
 def _deployed_model_hash(route_dir: Path) -> str:
-    """Combined sha256 of the route's model files. A multi-seed bundle's
-    hash includes every seed in deterministic sort order, so retraining
-    any seed invalidates the cache."""
+    """Identity of every ensemble member, its feature layout and scoring settings."""
     h = hashlib.sha256()
+    spec_path = route_dir / "feature_spec.json"
+    h.update(FEATURE_ENVIRONMENT_CONTRACT.encode())
     h.update(cache_identity.model_revision(route_dir).encode())
-    h.update((route_dir / "feature_spec.json").read_bytes())
+    h.update(spec_path.read_bytes())
+    env = _scoring_feature_env(route_dir, features.FeatureSpec.load(spec_path))
+    h.update(json.dumps(env, sort_keys=True).encode())
     h.update(cache_identity.code_revision("features").encode())
     h.update(cache_identity.code_revision("training").encode())
     return h.hexdigest()
@@ -113,6 +119,51 @@ def _require_held_out(db: str, model_dir: Path, row_ids: list[int]) -> None:
         raise ValueError("evaluation rows were deleted, relabeled or skipped; rerun screening")
 
 
+def _subset_cache_path(cache_root: Path, route: str, identity: str, revision: str) -> Path:
+    key = hashlib.sha256((identity + revision).encode()).hexdigest()
+    return cache_root / _route_slug(route) / f"subset_{key}.npz"
+
+
+def _tail_pilot(args, row_ids: np.ndarray, revision: str) -> tuple[np.ndarray, dict]:
+    ids = row_ids.tolist()
+    keys = collimator_data.split_keys(args.db, ids)
+    if len(keys) != len(ids) or any(collimator_data.partition_of(key) != "dev" for key in keys.values()):
+        raise ValueError("A tail-augmented pilot requires a fully labeled development cohort")
+    labels = _fetch_labels(args.db, row_ids)
+    if not np.isin(labels, [0, 1]).all() or not (labels == 1).any() or not (labels == 0).any():
+        raise ValueError("A tail-augmented pilot requires usable rows from both classes")
+    benign = np.flatnonzero(labels == 0)
+    tails = []
+    references = []
+    for report in args.pilot_reference:
+        reference = json.loads(report.read_text())
+        if reference.get("route") != args.route or reference.get("held_out") is not True:
+            raise ValueError(f"Pilot reference {report} must be held out on the same route")
+        identity = reference["model_hash_used"]
+        reference_revision = reference["evaluation_revision"]
+        path = _subset_cache_path(args.cache_root, args.route, identity, reference_revision)
+        with np.load(path, allow_pickle=False) as cached:
+            scores = cached["probs"]
+            if (not np.array_equal(cached["row_ids"], row_ids) or scores.shape != row_ids.shape
+                    or not np.isfinite(scores).all()):
+                raise ValueError(f"Pilot reference scores are incomplete or misaligned in {path}")
+        order = np.argsort(-scores[benign], kind="stable")[:PILOT_REFERENCE_TAIL_SIZE]
+        tails.append(benign[order])
+        references.append({"model_hash": identity, "evaluation_revision": reference_revision})
+    tail = np.unique(np.concatenate(tails))
+    if len(tail) > args.pilot_benign_cap:
+        raise ValueError(f"The {len(tail)} reference tail rows exceed the pilot's benign cap")
+    other = benign[~np.isin(benign, tail)]
+    random = np.random.default_rng(43).permutation(other)[:args.pilot_benign_cap - len(tail)]
+    selected = np.sort(np.concatenate((np.flatnonzero(labels == 1), tail, random)))
+    LOG.info("Development pilot: kept %d of %d benign rows, including %d from %d reference tails",
+             len(tail) + len(random), len(benign), len(tail), len(references))
+    return row_ids[selected], {
+        "source_evaluation_revision": revision, "source_benign": len(benign),
+        "references": references, "reference_benign": len(tail), "seed": 43,
+    }
+
+
 def _score_subset(args, model_dir: Path, comparisons: list[tuple[Path, Path]] | None = None) -> int:
     ids = sorted({int(x) for x in args.row_ids_file.read_text().split()})
     if not ids:
@@ -122,6 +173,11 @@ def _score_subset(args, model_dir: Path, comparisons: list[tuple[Path, Path]] | 
         raise ValueError("paired evaluation outputs must be distinct")
     row_ids = np.asarray(ids)
     with frozen_corpus(args.db) as snapshot:
+        pilot = None
+        if args.pilot_reference:
+            source_revision = cache_identity.evaluation_revision(args.db, ids)
+            row_ids, pilot = _tail_pilot(args, row_ids, source_revision)
+            ids = row_ids.tolist()
         for directory, _ in targets:
             _require_held_out(args.db, directory, ids)
         revision = cache_identity.evaluation_revision(args.db, ids)
@@ -129,8 +185,7 @@ def _score_subset(args, model_dir: Path, comparisons: list[tuple[Path, Path]] | 
         has_pg_snapshot = bool(snapshot) and collimator_data._is_pg(args.db)
         for directory, output in targets:
             identity = _deployed_model_hash(directory)
-            key = hashlib.sha256((identity + revision).encode()).hexdigest()
-            path = args.cache_root / _route_slug(args.route) / f"subset_{key}.npz"
+            path = _subset_cache_path(args.cache_root, args.route, identity, revision)
             cached_predictions = path.exists()
             if cached_predictions:
                 with np.load(path) as cached:
@@ -148,7 +203,10 @@ def _score_subset(args, model_dir: Path, comparisons: list[tuple[Path, Path]] | 
                 raise ValueError("baseline evaluation lost rows")
             if not cached_predictions:
                 _save_cache(path, row_ids, probs)
-            metrics.update(held_out=True, evaluation_revision=revision, model_hash_used=identity, route=args.route)
+            metrics.update(held_out=True, evaluation_revision=revision, model_hash_used=identity, route=args.route,
+                           feature_environment_contract=FEATURE_ENVIRONMENT_CONTRACT)
+            if pilot is not None:
+                metrics.update(evaluation_scope="tail_augmented_dev_pilot", pilot=pilot)
             bundle.atomic_write_json(output, _strip_nan(metrics))
     return 0
 
@@ -360,9 +418,10 @@ def _extract_and_predict(
     clf = bundle.Ensemble.load_bundle(route_dir)
     rows_with_dummy_labels = [(rid, 0) for rid in row_ids]
     t0 = time.perf_counter()
-    batches = list(features.extract_labeled_from_db_batches(
-        db_path, rows_with_dummy_labels, spec, n_workers=workers,
-    ))
+    with _temporary_feature_env(_scoring_feature_env(route_dir, spec)):
+        batches = list(features.extract_labeled_from_db_batches(
+            db_path, rows_with_dummy_labels, spec, n_workers=workers,
+        ))
     if batches:
         x_matrix = sp.vstack([batch[0] for batch in batches], format="csr")
     else:
@@ -573,6 +632,12 @@ def main() -> int:
         "--compare", nargs=2, action="append", default=[], type=Path, metavar=("ROOT", "OUTPUT"),
         help="Also score this bundle root on the same row IDs and corpus snapshot (repeatable).",
     )
+    p.add_argument(
+        "--pilot-reference", action="append", default=[], type=Path, metavar="REPORT",
+        help="Retain the 50 highest-scoring benign dev rows from an earlier paired report on the full cohort (repeatable).",
+    )
+    p.add_argument("--pilot-benign-cap", type=int, default=6000,
+                   help="Benign row cap for a pilot using --pilot-reference")
     p.add_argument("--log-level", default="INFO")
     args = p.parse_args()
     logging.basicConfig(level=args.log_level, format="%(asctime)s %(levelname)s %(message)s")
@@ -581,6 +646,8 @@ def main() -> int:
         raise SystemExit("--db required (or set DB env)")
     if args.compare and args.row_ids_file is None:
         p.error("--compare requires --row-ids-file")
+    if args.pilot_reference and (args.row_ids_file is None or args.pilot_benign_cap < 1):
+        p.error("--pilot-reference requires --row-ids-file and a positive --pilot-benign-cap")
 
     route_dir = _resolve_route_dir(args.deploy_root, args.route)
     if not route_dir.is_dir():
@@ -737,6 +804,7 @@ def main() -> int:
 
     metrics = _metrics(row_ids, probs, db_path=args.db, subset_ids=subset_ids)
     metrics["model_hash_used"] = model_hash
+    metrics["feature_environment_contract"] = FEATURE_ENVIRONMENT_CONTRACT
     metrics["route"] = args.route
     metrics["cache_path"] = str(cache_path)
     metrics["cache_max_id_at_populate"] = int(sidecar.get("max_id_at_populate", 0))

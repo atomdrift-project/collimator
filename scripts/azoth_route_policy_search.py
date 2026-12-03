@@ -1247,15 +1247,19 @@ def _looser_than_anchor(item: dict[str, Any], anchor: dict[str, float]) -> bool:
     if item.get("blend"):
         return True  # No componentwise wider-pool anchor proof for a learned blend.
     thresholds = item.get("thresholds") or {}
-    if not thresholds:
+    conjunctions = item.get("conjunctions") or []
+    if not thresholds and not conjunctions:
         return False
     if not anchor:
         # No wider-scope threshold to lean on: the slice is the only evidence
         # there is, and at L0 it is never enough.
         return True
-    return any(
-        anchor.get(route) is None or float(t) < float(anchor[route]) - 1e-12
-        for route, t in thresholds.items()
+
+    def meets_anchor(route, threshold):
+        return anchor.get(route) is not None and float(threshold) >= float(anchor[route]) - 1e-12
+
+    return any(not meets_anchor(route, t) for route, t in thresholds.items()) or any(
+        not any(meets_anchor(route, t) for route, t in group.items()) for group in conjunctions
     )
 
 
@@ -1852,28 +1856,6 @@ def _process_filetype(file_type: str) -> tuple[str, dict[str, Any]]:
         route_names.append(group_route)
     if type_route in routes:
         route_names.append(type_route)
-    primary_route_names = tuple(route_names)
-    # Optional global alternatives (for example the incumbent general model)
-    # let dev selection preserve complementary detections without replacing
-    # the primary general model for every filetype. They remain ordinary
-    # named filegroup routes in the runtime bundle.
-    auxiliaries = config.get("global_auxiliary_routes", [])
-    if (not isinstance(auxiliaries, list)
-            or any(not isinstance(name, str) or not name.startswith("filegroups/")
-                   or name not in routes for name in auxiliaries)
-            or len(set(auxiliaries)) != len(auxiliaries)):
-        raise ValueError("global_auxiliary_routes must name distinct scored filegroup routes")
-    route_names.extend(name for name in auxiliaries if name not in route_names)
-    global_route_names = tuple(route_names)
-    scoped = config.get("filetype_auxiliary_routes", {})
-    if (not isinstance(scoped, dict)
-            or any(not isinstance(ft, str) or not isinstance(names, list)
-                   or any(not isinstance(name, str) or not name.startswith("filegroups/")
-                          or name not in routes for name in names)
-                   or len(set(names)) != len(names)
-                   for ft, names in scoped.items())):
-        raise ValueError("filetype_auxiliary_routes must map filetypes to distinct scored filegroup routes")
-    route_names.extend(name for name in scoped.get(file_type, []) if name not in route_names)
     route_probs = {
         route_name: dense
         for route_name in route_names
@@ -1902,14 +1884,7 @@ def _process_filetype(file_type: str) -> tuple[str, dict[str, Any]]:
             file=sys.stderr,
         )
         del route_probs[type_route]
-    # Adding an alternative must not remove the existing max/joint/blend
-    # families. A four-input blend is a different fitted model, not a superset
-    # of the three-input blend that previously won on the same dev examples.
-    policy_inputs = []
-    for names in (primary_route_names, global_route_names, tuple(route_probs)):
-        subset = {name: probs for name, probs in route_probs.items() if name in names}
-        if not any(set(subset) == set(previous) for previous in policy_inputs):
-            policy_inputs.append(subset)
+    policy_inputs = [dict(route_probs)]
     specialist_probs = route_probs.get(type_route)
     pareto = (
         _specialist_pareto_curve(specialist_probs, scoped_labels)
@@ -1961,9 +1936,8 @@ def _process_filetype(file_type: str) -> tuple[str, dict[str, Any]]:
                         target_per_million=target_per_million,
                         total_benign=total_benign,
                     )
-                    for general_route in ["general", *(name for name in auxiliaries if name in route_probs)]
                     for policy, primary, allowed in _policy_candidates(
-                        general=general_route,
+                        general="general",
                         group=group_route if group_route in route_probs else None,
                         filetype=type_route if type_route in route_probs else None,
                     )

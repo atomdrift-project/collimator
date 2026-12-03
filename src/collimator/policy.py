@@ -32,7 +32,10 @@ def margin(scores: dict[str, np.ndarray], decision: dict, size: int) -> np.ndarr
     """Signed distance from a frozen policy's decision, matching scan's f32 compare."""
     result = np.full(size, -np.inf, dtype=np.float32)
     blend = decision.get("blend")
+    conjunctions = decision.get("conjunctions") or []
     if blend:
+        if conjunctions:
+            raise ValueError("a policy cannot combine a learned blend with conjunctions")
         routes, weights = blend["routes"], blend["weights"]
         if not routes or len(routes) != len(weights):
             raise ValueError("invalid blend routes/weights")
@@ -52,6 +55,16 @@ def margin(scores: dict[str, np.ndarray], decision: dict, size: int) -> np.ndarr
             continue
         p = np.asarray(scores[route], dtype=np.float32)
         np.maximum(result, np.where(np.isfinite(p), p - np.float32(threshold), -np.inf), out=result)
+    for group in conjunctions:
+        if not group or any(t is None or not 0 <= np.float32(t) <= 1 for t in group.values()):
+            raise ValueError("conjunction thresholds must be nonempty and within [0, 1]")
+        if not group.keys() <= scores.keys():
+            continue
+        intersection = np.full(size, np.inf, dtype=np.float32)
+        for route, threshold in group.items():
+            p = np.asarray(scores[route], dtype=np.float32)
+            np.minimum(intersection, np.where(np.isfinite(p), p - np.float32(threshold), -np.inf), out=intersection)
+        np.maximum(result, intersection, out=result)
     return result
 
 
@@ -61,13 +74,15 @@ def union_threshold_rules(*decisions: dict) -> dict:
     For a route present in multiple rules, the lowest active threshold gives
     their union. Check active cuts in serving float32 precision, as ``margin``
     does, and retain the original numeric cut for anchor provenance. Blends
-    cannot be represented this way.
+    and conjunctions require their original policy structure.
     Callers must separately check budgets and any wider-pool anchor safeguards.
     """
     cuts: dict[str, float] = {}
     for decision in decisions:
         if decision.get('blend'):
             raise ValueError('a learned blend cannot be flattened into OR thresholds')
+        if decision.get('conjunctions'):
+            raise ValueError('conjunctions cannot be flattened into OR thresholds')
         for route, threshold in (decision.get('thresholds') or {}).items():
             if threshold is None:
                 continue
@@ -103,7 +118,7 @@ def routing_levels(scores: dict, config: dict, policies: dict, filetype: str,
     levels = route.get("levels", [])
     for item in levels:
         best = item.get(severity, {}).get("best") or {}
-        if best.get("blend") or any(
+        if best.get("blend") or best.get("conjunctions") or any(
                 value is not None and 0 <= np.float32(value) <= 1
                 for value in (best.get("thresholds") or {}).values()):
             return levels
@@ -186,6 +201,8 @@ def report(table, config: dict, policies: dict, *, level: int, severity: str = "
             chosen = entry.get("best", entry) or {}
             members.update((chosen.get("thresholds") or {}).keys())
             members.update((chosen.get("blend") or {}).get("routes", []))
+            for group in chosen.get("conjunctions") or []:
+                members.update(group)
         allowed_routes[str(ft)] = sorted(
             name for name in members if name in subset and np.isfinite(subset[name]).any())
         first[mask], rank[mask] = first_firing_level(

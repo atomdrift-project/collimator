@@ -71,6 +71,18 @@ def test_diagnostic_or_rules_match_runtime_at_float32_boundaries(threshold):
     np.testing.assert_array_equal(hit, expected)
 
 
+def test_conjunction_requires_all_scores_and_prunes_the_whole_group():
+    decision = {"thresholds": {"general": .95}, "conjunctions": [{"filetypes/whl": .75, "filegroups/check": .2}]}
+    scores = {"general": np.array([.1, .1, .1, .99], dtype=np.float32),
+              "filetypes/whl": np.array([.8, .8, .7, 0], dtype=np.float32),
+              "filegroups/check": np.array([.2, np.nan, .3, 0], dtype=np.float32)}
+    np.testing.assert_array_equal(policy.margin(scores, decision, 4) >= 0, [True, False, False, True])
+    assert not search._looser_than_anchor(decision, {"general": .9, "filetypes/whl": .7})
+    assert search._looser_than_anchor(decision, {"general": .9})
+    route_prune._scrub_members(decision, frozenset({"filegroups/check"}))
+    np.testing.assert_array_equal(policy.margin(scores, decision, 4) >= 0, [False, False, False, True])
+
+
 def score_table():
     return {
         "row_ids": np.arange(6), "labels": np.array([1, 0, 1, 0, 1, 0]),
@@ -397,8 +409,7 @@ def test_general_cache_averages_ensemble_preserves_unordered_canonical_rows_and_
     for seed in (42, 43):
         (root / "models" / f"seed_{seed}.onnx").write_bytes(str(seed).encode())
     spec_path = root / "feature_spec.json"
-    spec_path.write_text("{}")
-    monkeypatch.setattr(features.FeatureSpec, "load", lambda p: SimpleNamespace(standardized=False))
+    features.FeatureSpec().save(spec_path)
     class Member:
         __module__ = "lightgbm.sklearn"
         def __init__(self, probabilities):
@@ -457,8 +468,7 @@ def test_corpus_scoring_tolerates_rows_deleted_mid_pass_but_not_mass_loss(tmp_pa
     (root / "models").mkdir(parents=True)
     (root / "models" / "seed_42.onnx").write_bytes(b"model")
     spec_path = root / "feature_spec.json"
-    spec_path.write_text("{}")
-    monkeypatch.setattr(features.FeatureSpec, "load", lambda p: SimpleNamespace(standardized=False))
+    features.FeatureSpec().save(spec_path)
     class Member:
         __module__ = "lightgbm.sklearn"
         def predict_proba(self, x):
@@ -489,8 +499,7 @@ def test_partition_scoring_uses_canonical_groups_and_separates_cache_scopes(tmp_
     (root / 'models').mkdir(parents=True)
     (root / 'models/seed_42.onnx').write_bytes(b'model')
     spec = root / 'feature_spec.json'
-    spec.write_text('{}')
-    monkeypatch.setattr(features.FeatureSpec, 'load', lambda p: SimpleNamespace(standardized=False))
+    features.FeatureSpec().save(spec)
     class Member:
         __module__ = 'lightgbm.sklearn'
         def predict_proba(self, x):

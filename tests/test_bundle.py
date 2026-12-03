@@ -139,7 +139,22 @@ def test_ensemble_rejects_empty() -> None:
         Ensemble([])
 
 
-def test_onnx_ensemble_shares_bounded_dense_inputs(monkeypatch):
+def test_ensemble_reads_median_from_saved_spec(tmp_path, monkeypatch):
+    from collimator import features, model
+
+    for seed in (1, 2, 9):
+        write_seed_model_path(tmp_path, seed, "txt").touch()
+    spec_path = tmp_path / "feature_spec.json"
+    features.FeatureSpec().with_ensemble_aggregation("median").save(spec_path)
+    restored = features.FeatureSpec.load(spec_path)
+    assert restored.version == 24 and restored.abi_version == features.MODEL_ABI_VERSION
+    monkeypatch.setattr(model, "load_model", lambda path: _FakeModel(int(path.stem.split("_")[1]) / 10))
+    prediction = Ensemble.load_bundle(tmp_path).predict_proba(np.zeros((3, 1)))
+    np.testing.assert_array_equal(prediction, np.full(3, 0.2, dtype=np.float32))
+
+
+@pytest.mark.parametrize(("aggregation", "expected_offset"), [("mean", 4), ("median", 2)])
+def test_onnx_ensemble_shares_bounded_dense_inputs(monkeypatch, aggregation, expected_offset):
     from scipy import sparse
     from collimator.model import OnnxModel
 
@@ -164,8 +179,8 @@ def test_onnx_ensemble_shares_bounded_dense_inputs(monkeypatch):
         return original(matrix, *args, **kwargs)
 
     monkeypatch.setattr(sparse.csr_matrix, 'toarray', tracked)
-    ensemble = Ensemble([OnnxModel(Session(v), 'input') for v in (1, 2, 3)])
+    ensemble = Ensemble([OnnxModel(Session(v), 'input') for v in (1, 2, 9)], aggregation=aggregation)
     actual = ensemble.predict_proba(x)
-    np.testing.assert_allclose(actual, (np.arange(17)*.7+2)/100, atol=1e-7)
+    np.testing.assert_allclose(actual, (np.arange(17)*.7+expected_offset)/100, atol=1e-7)
     assert len(calls) == 9  # one conversion per two rows, shared by all seeds
     assert ensemble.predict_proba(x[:0]).shape == (0,)

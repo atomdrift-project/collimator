@@ -11,7 +11,7 @@ from collimator.bundle import atomic_write_json
 
 HISTORY = Path(__file__).resolve().parents[1] / "experiments/autocollie"
 SOURCE = HISTORY / "package-l25-history.json"
-EVIDENCE_FIELDS = ("research_notes", "research_evaluations", "routed_assessments")
+EVIDENCE_FIELDS = ("research_notes", "research_recipes", "research_evaluations", "routed_assessments")
 
 
 def import_history(runs_dir: Path, source: Path = SOURCE) -> None:

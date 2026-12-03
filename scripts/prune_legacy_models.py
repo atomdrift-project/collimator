@@ -10,8 +10,9 @@ it refuses while a nightly or autocollie sweep holds its lock. Four kinds of dat
                     at and the run azoth-last-built was copied from
   stray bundles     directories directly under out/models that nothing names and
                     that have not been written for --min-age-days
-  retired routes    the model directory of every route in retired-auxiliaries.json,
-                    in the live bundle and both fold bundles, and its cached route
+  stale routes      the model directory of every route directory in the live bundle
+                    and both fold bundles that its own specialists.json no longer
+                    lists (routes dropped from training), and its cached route
                     feature matrices at any snapshot
   dead matrices     cached route feature matrices of a snapshot other than the
                     current one (out/nightly/resume/snapshot during a run, else
@@ -84,11 +85,27 @@ def current_snapshot(override: str | None) -> str | None:
     return None
 
 
-def retired_routes() -> set[str]:
+def stale_routes(root: Path) -> set[str]:
+    """Route directories under ``root`` that its specialists.json does not list.
+
+    A bundle without a readable summary has no authority to call anything stale.
+    """
     try:
-        return set(json.loads(Path("retired-auxiliaries.json").read_text())["routes"])
-    except FileNotFoundError:
+        rows = json.loads((root / "specialists.json").read_text())["results"]
+    except (FileNotFoundError, KeyError, ValueError):
         return set()
+    listed = {"general"}
+    for row in rows:
+        if row.get("kind") in ("filegroup", "filetype"):
+            listed.add(f"{row['kind']}s/{row['name']}")
+    found = {
+        f"{group}/{path.name}"
+        for group in ("filegroups", "filetypes")
+        if (root / group).is_dir()
+        for path in (root / group).iterdir()
+        if path.is_dir() and not path.is_symlink()
+    }
+    return found - listed if listed - {"general"} else set()
 
 
 def kept_runs(models: Path) -> set[Path]:
@@ -126,13 +143,12 @@ def plan(out: Path, snapshot: str, min_age_days: float, now: float) -> list[tupl
             if newest < cutoff:
                 groups.append(("stray bundle", [entry]))
 
-    retired = retired_routes()
-    prefixes = {r.replace("/", "_") for r in retired}
+    stale: set[str] = set()
     for root in (models / "azoth", models / "azoth.oof-fold-a", models / "azoth.oof-fold-b"):
-        for route in sorted(retired):
-            path = root / route
-            if path.is_dir() and not path.is_symlink():
-                groups.append(("retired route", [path]))
+        for route in sorted(stale_routes(root)):
+            groups.append(("stale route", [root / route]))
+            stale.add(route)
+    prefixes = {r.replace("/", "_") for r in stale}
 
     matrices: dict[tuple[str, str, str], list[Path]] = {}
     if cache.is_dir():
@@ -141,7 +157,7 @@ def plan(out: Path, snapshot: str, min_age_days: float, now: float) -> list[tupl
                 matrices.setdefault((m["route"], m["snapshot"], m["key"]), []).append(f)
     for (route, snap, _), files in matrices.items():
         if route in prefixes:
-            groups.append(("retired route cache", files))
+            groups.append(("stale route cache", files))
         elif snap != snapshot:
             groups.append(("dead matrix", files))
     return groups

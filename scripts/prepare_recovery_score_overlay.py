@@ -56,27 +56,6 @@ def route_key(name, kind):
     return 'general' if kind == 'general' else ('filegroups/' if kind == 'filegroup' else 'filetypes/') + name
 
 
-def additional_score_slots(additional, keys, scores):
-    """Preserve a specialist's coverage when retaining it under a new name.
-
-    Only genuinely global alternatives join the global policy search. Scoped
-    aliases are available to explicit policies without becoming applicable to
-    unrelated filetypes or deleting those rows from the audited cohort.
-    """
-    slots, global_routes = [], []
-    for name, source in additional.items():
-        scope = source.get('coverage_from')
-        if scope is None:
-            expected = np.ones(scores.shape[1], dtype=bool)
-            global_routes.append(name)
-        elif scope in keys:
-            expected = np.isfinite(scores[keys.index(scope)])
-        else:
-            raise ValueError(f'Unknown additional-model coverage source: {scope}')
-        slots.append(np.where(expected, np.float32(0), np.float32(np.nan)))
-    return np.asarray(slots, dtype=np.float32), global_routes
-
-
 def copy_model(source, target):
     cache_identity.require_reserved_dev(source)
     target.mkdir(parents=True)
@@ -116,20 +95,7 @@ def main():
     keys = [route_key(str(n), str(k)) for n, k in zip(names, kinds, strict=True)]
     if keys[0] != 'general' or set(plan['replacements']) - set(keys):
         raise ValueError('Unexpected route layout or unknown replacement')
-    additional = plan.get('additional_models', {})
-    if (set(additional) & set(keys)
-            or any(not key.startswith('filegroups/') for key in additional)):
-        raise ValueError('Additional models must be new named filegroup routes')
-    if additional:
-        slots, global_routes = additional_score_slots(additional, keys, scores)
-        keys.extend(additional)
-        names = np.r_[names, list(additional)]
-        kinds = np.r_[kinds, ['filegroup'] * len(additional)]
-        scores = np.concatenate([scores, slots])
-        config['models'].extend({'route':key, 'kind':'filegroup'} for key in additional)
-        config['global_auxiliary_routes'] = list(dict.fromkeys([
-            *config.get('global_auxiliary_routes', []), *global_routes]))
-    replacements = {**plan['replacements'], **additional}
+    replacements = dict(plan['replacements'])
     if np.any(metadata['sha_bucket'] >= data.DEV_BUCKET_MAX):
         raise ValueError('Recovery policy table must contain dev/test only')
     environment = json.loads(Path(plan['feature_environment']).read_text())['feature_env']
@@ -218,8 +184,6 @@ def main():
         logging.info('Fitted dev fallback L%s', level['level'])
     freeze(output / 'config.json', config)
     summary = json.loads((base / 'specialists.json').read_text())
-    summary['results'].extend({'name':key.removeprefix('filegroups/'), 'kind':'filegroup'}
-                              for key in additional)
     for record in summary['results']:
         key = route_key(record['name'], record.get('kind', 'filetype'))
         if key in sources:

@@ -1293,3 +1293,5 @@ Rejected before run:
 ## December 3 L25 campaign
 
 The published Scripts standalone cutoff caught 9 of 37 later malware samples (24.32%) with zero FPs across 113 benign samples. The cutoff was fixed from the published dev score table. The later cohort consisted of individually scanned SHA-test files above the bundle's training cutoff. The small cohort gives an early read on later ingestion. [Locked later assessment](../../out/experiments/l25-campaign-20261203/published-temporal/filegroups/scripts/result.json)
+
+The archived key-value challenger `e0b93f30113cbb36` caught 1,974 of 4,500 malware (43.87%) on the shared dev pilot. Published caught 4,380 (97.33%). Each made one FP across 4,500 benign files. The pilot sampled published dev row IDs, verified labels and partitions on the current replica, and rescored the exact rows. It used zero new fits. [Paired dev pilot](../../out/experiments/l25-campaign-20261203/scripts/published_pilot/)

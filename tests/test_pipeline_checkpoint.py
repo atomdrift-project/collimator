@@ -186,34 +186,13 @@ def test_calibration_by_products_do_not_invalidate_a_finished_stage(tmp_path):
     # What calibration adds afterwards.
     (bundle / "filegroups/native/calibration_scores.npz").write_bytes(b"scores")
     (bundle / "general/threshold_scores.npz").write_bytes(b"scores")
-    (bundle / "specialists.json").write_text('{"results": [{"retained_artifact": true}]}')
+    (bundle / "specialists.json").write_text('{"results": [{"name": "native", "kind": "filegroup"}]}')
     assert "skipping" in run()
     assert calls.read_text() == "x"
     # A changed model still reruns, and says why.
     (bundle / "general/model.txt").write_text("a different model")
     assert "rerunning; changed: outputs" in run()
     assert calls.read_text() == "xx"
-
-
-def test_retiring_an_auxiliary_does_not_invalidate_finished_stages(tmp_path, monkeypatch):
-    sys.path.insert(0, str(ROOT / "scripts"))
-    import azoth_checkpoint as checkpoint
-
-    monkeypatch.setattr(checkpoint, "__file__", str(tmp_path / "scripts/azoth_checkpoint.py"))
-    bundle = tmp_path / "azoth"
-    (bundle / "filegroups/native").mkdir(parents=True)
-    (bundle / "filegroups/general_oct26/models").mkdir(parents=True)
-    (bundle / "filegroups/native/model.txt").write_text("native")
-    (bundle / "filegroups/general_oct26/models/seed_42.onnx").write_text("auxiliary")
-    recorded = checkpoint.manifest([bundle])
-    assert any("general_oct26" in key for key in recorded)
-    (tmp_path / "retired-auxiliaries.json").write_text(
-        json.dumps({"routes": ["filegroups/general_oct26"]}))
-    assert checkpoint.manifest([bundle]).keys() == {str(bundle / "filegroups/native/model.txt")}
-    # A receipt written before the retirement still matches once the directory is gone.
-    import shutil
-    shutil.rmtree(bundle / "filegroups/general_oct26")
-    assert checkpoint.relevant(recorded) == checkpoint.manifest([bundle])
 
 
 def test_a_diagnostic_setting_does_not_invalidate_finished_stages(monkeypatch):

@@ -54,13 +54,16 @@ running anything (useful for piping into ``env -i ... make experiment``).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import math
 import os
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -483,6 +486,40 @@ def _parse_extra(values: list[str]) -> dict[str, str]:
     return out
 
 
+def _stage_general_artifact(pin: dict[str, Any], repo_root: Path, output: Path, *, dry_run: bool) -> None:
+    """Stage the exact validated single-booster artifact for production scoring."""
+    names = ("model.txt", "model.onnx", "feature_spec.json", "training_provenance.json")
+    directory = Path(pin["directory"])
+    source = (repo_root / directory).resolve()
+    if directory.is_absolute() or not source.is_relative_to(repo_root):
+        raise ValueError("Production General artifact directory must be relative to the repository")
+
+    # Check copies before replacing any experiment outputs. Out-of-fold models
+    # and historical runs have their own directories and are never copied here.
+    if not dry_run:
+        output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".production-general-", dir=None if dry_run else output) as staging:
+        staged = Path(staging)
+        for name in names:
+            path = staged / name
+            shutil.copyfile(source / name, path)
+            with path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != pin["sha256"].get(name):
+                    raise ValueError(f"Production General artifact hash mismatch: {source / name}")
+        LOG.info("verified production General artifact %s from %s", pin["experiment_key"], source)
+        if dry_run:
+            return
+
+        for name in names:
+            (staged / name).replace(output / name)
+        # The usual experiment handoff prefers a multi-seed member directory.
+        # Discard any old alternate layout only after the verified copy is ready.
+        members = output / "models"
+        if members.is_dir():
+            shutil.rmtree(members)
+        (output / "model.json").unlink(missing_ok=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -509,6 +546,10 @@ def main() -> int:
         ),
     )
     parser.add_argument("--route", default="general")
+    parser.add_argument(
+        "--general-artifact-output", type=Path,
+        help="Allow the accepted General production bundle to supply these experiment outputs.",
+    )
     parser.add_argument(
         "--default-min-malware-score", type=int,
         help="Training cutoff when neither history nor --set specifies one.",
@@ -548,6 +589,17 @@ def main() -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
+    extra = _parse_extra(args.set)
+    accepted = model_config.load(args.route)
+    if (accepted and args.route == "general" and args.general_artifact_output is not None
+            and not (extra.get("EXP_OOF_FOLD_EXCLUDE") or os.environ.get("EXP_OOF_FOLD_EXCLUDE"))
+            and not args.print_env and args.exec is None
+            and (pin := accepted.get("production_bundle")) is not None):
+        _stage_general_artifact(
+            pin, model_config.DEFAULT_ROOT.parent, args.general_artifact_output, dry_run=args.dry_run,
+        )
+        return 0
+
     # Empty --runs-dir means "skip the picker, just replay the --set values
     # straight through to make experiment." Used by azoth-publish-train
     # when AZOTH_AUTOCOLLIE_RUNS_DIR="" to retrain from Makefile defaults
@@ -579,12 +631,10 @@ def main() -> int:
             args.route,
         )
 
-    accepted = model_config.load(args.route)
     if accepted is not None:
         run = model_config.as_run(accepted)
         LOG.info("using current per-model configuration: %s", model_config.config_path(model_config.DEFAULT_ROOT,args.route))
 
-    extra = _parse_extra(args.set)
     extra.setdefault("EXP_ROUTE", args.route)
     if run is not None:
         # Tag the replay so it's distinguishable in run JSONs from the original.

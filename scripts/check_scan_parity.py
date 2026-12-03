@@ -52,6 +52,17 @@ def reports():
                                imp=[["kernel32", "CreateProcessW"]]),
                     ctx=[dict(ln=0, s="curl fetch_token" if i % 2 else "verified signature")])
         cases.append(dict(name=f"confidence-{confidence}", report=dict(v="9", files=[file])))
+    archive = dict(v="9", files=[
+        dict(id=0, path="demo.whl", type="whl", sha="package-root", size=128,
+             traits=[dict(id="execution/js/entry::one", conf=0.25, crit=2),
+                     dict(id="execution/js/entry::two", conf=0.9, crit=3)]),
+        dict(id=1, pid=0, depth=1, path="demo.whl!!member", type="python", sha="package-member", size=64,
+             traits=[dict(id="execution/js/entry::three", conf=0.9, crit=4),
+                     dict(id="data/collect/é::value", conf=0.9, crit=3),
+                     dict(id="data/collect/é/signature::excluded", conf=0.9, crit=5),
+                     dict(id="execution/python/entry::low", conf=0.9, crit=1)]),
+    ])
+    cases.append(dict(name="package-with-members", report=archive))
     cases.append(dict(name="empty-report", report=dict(v="9", files=[])))
     return cases
 
@@ -76,7 +87,8 @@ def reference(directory, spec, cases, natives=None):
             np.testing.assert_allclose(score, native, atol=1e-5, rtol=0)
             score = native
         scores.append(score.astype(np.float64))
-    probability = np.mean(scores, axis=0).astype(np.float32)
+    reduce_scores = np.median if spec.ensemble_aggregation == "median" else np.mean
+    probability = reduce_scores(scores, axis=0).astype(np.float32)
     return dict(directory=str(directory), cases=[dict(
         **case, expected=vector.tolist(), probability=float(score))
         for case, vector, score in zip(cases, matrix, probability, strict=True)])
@@ -105,7 +117,7 @@ def generate(output, args):
                    total_features=base.total_features + len(quadgrams))
     combinations = [None] + [f["spec"] for f in fixtures()[::9]]
     combinations.append(combinations[-1])  # Also exercise z-score preprocessing.
-    bundles = []
+    specs = []
     for index, keyword_spec in enumerate(combinations):
         vocab = keyword_spec["keyword_vocabs"] if keyword_spec else {}
         names = base.feature_names + [f"{s}:{w}" for s, words in vocab.items() for w in words]
@@ -116,6 +128,12 @@ def generate(output, args):
         if index == len(combinations) - 1:
             spec = replace(spec, standardized=True,
                            feature_means=[0.25] * len(names), feature_stds=[2.0] * len(names))
+            spec = spec.with_ensemble_aggregation("median")
+        specs.append(spec)
+    specs.append(features.FeatureSpec.package_findings())
+    specs.append(features.FeatureSpec.package_findings(sorted(features.package_shape_names())))
+    bundles = []
+    for index, spec in enumerate(specs):
         directory = output / f"synthetic-{index:02d}"
         (directory / "models").mkdir(parents=True)
         spec.save(directory / "feature_spec.json")
@@ -123,7 +141,7 @@ def generate(output, args):
         if spec.standardized:
             matrix = features.standardize(matrix, spec)
         natives = []
-        for seed in (43, 44):
+        for seed in (43, 44, 45) if spec.ensemble_aggregation == "median" else (43, 44):
             classifier = lgb.LGBMClassifier(n_estimators=4, num_leaves=4,
                 min_child_samples=1, min_data_in_bin=1, n_jobs=1, verbosity=-1,
                 random_state=seed, colsample_bytree=0.8)
@@ -153,7 +171,7 @@ def generate(output, args):
     path = output / "cases.json"
     path.write_text(json.dumps(bundles, separators=(",", ":")) + "\n")
     print(f"Checking {len(bundles)} bundles × {len(cases)} reports; "
-          f"{base.total_features} base columns plus keyword combinations", flush=True)
+          f"{base.total_features} base columns plus keyword combinations and package features", flush=True)
     return path
 
 

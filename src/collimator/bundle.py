@@ -13,9 +13,8 @@ holding `feature_spec.json`, optional `calibrator.json`, and either:
     bundle/models/seed_44.txt
     ...
 
-Inference over a multi-seed bundle averages the per-member probabilities, which
-reduces seed-driven prediction variance by ~K while leaving the bias term
-unchanged. The two layouts are mutually exclusive within one bundle (deploys
+Inference combines member probabilities with the aggregation saved in the
+feature spec. The two layouts are mutually exclusive within one bundle (deploys
 should choose one); having both is treated as an unrecoverable layout error.
 
 The `Ensemble` class lets every read-side script in collimator stay agnostic
@@ -199,21 +198,27 @@ def atomic_write_json(path: Path, payload: Any, *, indent: int | None = 2) -> No
         raise
 
 
+def validate_ensemble_aggregation(value: str) -> str:
+    if value not in ("mean", "median"):
+        raise ValueError(f"unsupported ensemble aggregation: {value!r}")
+    return value
+
+
+def ensemble_median(probabilities: Iterable[np.ndarray]) -> np.ndarray:
+    """Match Scan's median, including f64 averaging of the two middle scores."""
+    values = np.asarray(list(probabilities), dtype=np.float64)
+    return np.median(values, axis=0).astype(np.float32)
+
+
 class Ensemble:
-    """One-or-more trained models exposing a single ``predict_proba`` surface.
+    """A route's trained models and their probability aggregation."""
 
-    For ``K=1`` (legacy single-model bundle) ``predict_proba`` is identical to
-    calling the underlying model's ``predict_proba`` directly. For ``K>1`` the
-    member probabilities are averaged in f64 (for summation stability) and
-    returned as f32 — matching the litmus runtime's averaging semantics so
-    collimator-side metrics agree with deployed scores.
-    """
-
-    def __init__(self, members: Iterable[Any]) -> None:
+    def __init__(self, members: Iterable[Any], *, aggregation: str = "mean") -> None:
         members_list = list(members)
         if not members_list:
             raise ValueError("Ensemble must contain at least one trained model")
         self._members = members_list
+        self._aggregation = validate_ensemble_aggregation(aggregation)
 
     @classmethod
     def load_bundle(cls, bundle_dir: Path) -> Ensemble:
@@ -223,9 +228,11 @@ class Ensemble:
         files = model_files(bundle_dir)
         if not files:
             raise FileNotFoundError(f"no model file found in {bundle_dir}")
+        spec = bundle_dir / "feature_spec.json"
+        aggregation = json.loads(spec.read_text()).get("ensemble_aggregation", "mean") if spec.is_file() else "mean"
         if all(p.suffix == '.onnx' for p in files):
-            return cls(_model.load_onnx_models(files))
-        return cls([_model.load_model(p) for p in files])
+            return cls(_model.load_onnx_models(files), aggregation=aggregation)
+        return cls([_model.load_model(p) for p in files], aggregation=aggregation)
 
     @property
     def n_members(self) -> int:
@@ -239,11 +246,7 @@ class Ensemble:
         return self._members[0]
 
     def predict_proba(self, X: np.ndarray) -> np.ndarray:
-        """Average member predict_proba outputs across the ensemble.
-
-        K=1 path is mathematically identical to ``model.predict_proba(X)`` on
-        the single member.  K>1 path averages in f64 then casts back to f32.
-        """
+        """Combine member probabilities, returning serving-precision f32."""
         from collimator.model import predict_proba as _predict_proba  # noqa: PLC0415
         from collimator.model import OnnxModel
 
@@ -268,11 +271,16 @@ class Ensemble:
                 if sp.issparse(chunk):
                     chunk = chunk.toarray()
                 chunk = np.ascontiguousarray(chunk, dtype=np.float32)
+                if self._aggregation == "median":
+                    out[start:end] = ensemble_median(member._predict_dense(chunk)[:, 1] for member in self._members)
+                    continue
                 accumulator = np.zeros(end-start, dtype=np.float64)
                 for member in self._members:
                     accumulator += member._predict_dense(chunk)[:, 1].astype(np.float64)
                 out[start:end] = accumulator / len(self._members)
             return out
+        if self._aggregation == "median":
+            return ensemble_median(_predict_proba(member, X) for member in self._members)
         accumulator = np.zeros(X.shape[0], dtype=np.float64)
         for m in self._members:
             accumulator += _predict_proba(m, X).astype(np.float64)

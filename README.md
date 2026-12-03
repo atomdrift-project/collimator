@@ -385,8 +385,8 @@ Completed training and OOF scoring stages are reused only when their pipeline
 version (`PIPELINE_VERSION`), configuration, artifact dependencies, and model
 output hashes still match. Editing code does not discard finished work: bump
 `PIPELINE_VERSION` when a change alters what finished stages would learn. Files
-that later stages add to a bundle (calibration scores, `specialists.json`) and
-routes listed in `retired-auxiliaries.json` are ignored by those hashes. The pin
+that later stages add to a bundle (calibration scores, `specialists.json`) are
+ignored by those hashes. The pin
 bounds row IDs; it does not freeze the live corpus. Completed stages remain
 reusable when rows below the pin change. There is no full-corpus checksum at
 startup or publication. Calibration and publication gates run again using
