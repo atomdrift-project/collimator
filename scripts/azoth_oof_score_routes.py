@@ -37,6 +37,8 @@ import argparse
 from contextlib import nullcontext
 import json
 import logging
+import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -412,6 +414,169 @@ def _write_route(
     )
 
 
+def _decode_sharing_units(
+    routes: list[str], route_file_types: dict[str, list[str]],
+) -> list[tuple[tuple[str, ...], tuple[str, ...]]] | None:
+    """Group file types by the exact set of routes that score them.
+
+    Returns ``[(file_types, routes)]``: every row of those file types is scored by every
+    one of those routes, so it can be fetched and parsed once for all of them. Types are
+    compared by canonical name, which stands for every stored spelling. Returns ``None``
+    when two canonical names would share a stored spelling (a row could then be counted
+    twice for one route), so the caller scores route by route instead.
+    """
+    owners: dict[str, set[str]] = {}
+    for route in routes:
+        for file_type in route_file_types[route]:
+            canonical = data.canonicalize_filetype(file_type)
+            if canonical:
+                owners.setdefault(canonical, set()).add(route)
+    spellings: dict[str, str] = {}
+    for canonical in owners:
+        for spelling in data.expand_filetype_aliases((canonical,)):
+            if spellings.setdefault(spelling, canonical) != canonical:
+                return None
+    units: dict[frozenset[str], list[str]] = {}
+    for canonical, owning in owners.items():
+        units.setdefault(frozenset(owning), []).append(canonical)
+    ordered = sorted(units.items(), key=lambda item: (-len(item[0]), sorted(item[0])))
+    return [(tuple(sorted(types)), tuple(sorted(owning))) for owning, types in ordered]
+
+
+def _compact_part(sample_buffer: list[Any], labels: list[np.ndarray], probs: list[np.ndarray]) -> dict[str, np.ndarray]:
+    """The schema ``_score_rows`` returns, for rows gathered from unordered batches."""
+    canonical_idx = 6 if len(sample_buffer[0]) >= 7 else 5
+    return {
+        "row_ids": np.array([s[0] for s in sample_buffer], dtype=np.int64),
+        "sha256": np.array([s[1] for s in sample_buffer]),
+        "scores": np.array([s[3] for s in sample_buffer], dtype=np.int32),
+        "labels": np.concatenate(labels).astype(np.int8),
+        "probs": np.concatenate(probs).astype(np.float32),
+        "canonical_shas": np.array([s[canonical_idx] or s[1] for s in sample_buffer]),
+    }
+
+
+def _save_part(path: Path, part: dict[str, np.ndarray]) -> None:
+    """Store a partial score table with hashes as ASCII bytes (a quarter of the size)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    arrays = dict(part)
+    for name in ("sha256", "canonical_shas"):
+        try:
+            arrays[name] = part[name].astype("S")
+        except UnicodeEncodeError:
+            pass
+    np.savez(path, **arrays)
+
+
+def _load_part(path: Path) -> dict[str, np.ndarray]:
+    with np.load(path) as stored:
+        part = {name: stored[name] for name in stored.files}
+    for name in ("sha256", "canonical_shas"):
+        if part[name].dtype.kind == "S":
+            part[name] = part[name].astype(str)
+    return part
+
+
+def _score_units_with_shared_decode(
+    args: argparse.Namespace,
+    units: list[tuple[tuple[str, ...], tuple[str, ...]]],
+    common: list[str],
+    fold_roots: dict[int | None, dict[str, Path]],
+    worker_pool: features.MetadataExtractionPool | None,
+) -> None:
+    """Score every route with each row fetched and parsed once for all routes that want it.
+
+    A unit is a set of file types and the routes that all score them. Its rows are read
+    once, extracted under each route's fold-specific spec, and predicted by that route's
+    fold-specific bundle: the same bundle, spec and rows as scoring route by route, so the
+    tables match; only the repeated fetch and parse of rows that several routes share goes
+    away (2.4x over the current route set). A unit's partial scores are written to disk, and
+    each route's table is assembled from its parts at the end, so memory stays at one
+    unit's rows however many routes there are.
+    """
+    parts_dir = args.output_dir / ".parts"
+    shutil.rmtree(parts_dir, ignore_errors=True)
+    parts_by_route: dict[str, list[Path]] = {route: [] for route in common}
+    started = time.monotonic()
+    for index, (file_types, unit_routes) in enumerate(units):
+        rows = _fetch_route_rows(args.db, list(file_types), args.max_id)
+        if not rows:
+            LOG.warning("unit %d: no rows match file_types=%s (routes %s)", index, file_types, unit_routes)
+            continue
+        fold_0, fold_1, test_rows = _split_by_fold(rows)
+        LOG.info("unit %d/%d: %d rows (fold0=%d, fold1=%d, test=%d) of %d file types feed %d routes: %s",
+                 index + 1, len(units), len(rows), len(fold_0), len(fold_1), len(test_rows),
+                 len(file_types), len(unit_routes), ", ".join(unit_routes))
+        groups: list[tuple[list, tuple]] = []
+        ensembles: dict[tuple[str, int | None], Any] = {}
+        for fold, subset in ((0, fold_0), (1, fold_1), (None, test_rows)):
+            if not subset:
+                continue
+            jobs = []
+            for route in unit_routes:
+                bundle_dir = fold_roots[fold].get(route)
+                if bundle_dir is None:
+                    LOG.info("%s: %d test rows — no --prod-root for this route, skipping; "
+                             "eval will see NaN test probs", route, len(subset))
+                    continue
+                spec_path = bundle_dir / "feature_spec.json"
+                jobs.append(((route, fold), str(spec_path), features.FeatureSpec.load(spec_path).total_features))
+                ensembles[(route, fold)] = bundle.Ensemble.load_bundle(bundle_dir)
+            if jobs:
+                groups.append((subset, tuple(jobs)))
+        buffers: dict[tuple[str, int | None], dict[str, list]] = {
+            key: {"meta": [], "labels": [], "probs": []} for key in ensembles
+        }
+        totals = dict(fetch_sec=0., extract_sec=0., context_sec=0., predict_sec=0.)
+        unit_started = time.monotonic()
+        for key, batch_meta, x_matrix, y, stats in features.extract_labeled_metadata_multi_spec_unordered(
+            args.db, groups, n_workers=args.workers, worker_pool=worker_pool,
+        ):
+            for name in ("fetch_sec", "extract_sec", "context_sec"):
+                totals[name] += stats.get(name, 0.)
+            predict_started = time.monotonic()
+            probs = ensembles[key].predict_proba(x_matrix).astype(np.float32)
+            totals["predict_sec"] += time.monotonic() - predict_started
+            buffers[key]["meta"].extend(batch_meta)
+            buffers[key]["labels"].append(y)
+            buffers[key]["probs"].append(probs)
+        for route in unit_routes:
+            pieces = []
+            for fold in (0, 1, None):
+                buffer = buffers.get((route, fold))
+                if buffer is None:
+                    continue
+                if not buffer["meta"]:
+                    raise RuntimeError(f"{route} fold {fold}: feature extraction returned no rows for a unit of {len(rows)} rows")
+                pieces.append(_compact_part(buffer["meta"], buffer["labels"], buffer["probs"]))
+            if pieces:
+                path = parts_dir / route / f"unit{index:03d}.npz"
+                _save_part(path, _combine(pieces))
+                parts_by_route[route].append(path)
+        event("scoring.unit", "counts", unit=index, rows=len(rows), routes=len(unit_routes),
+              wall_seconds=time.monotonic() - unit_started, **totals)
+        LOG.info("unit %d/%d done in %.1fs (worker sums: fetch %.1fs, extract %.1fs, context %.1fs; predict %.1fs)",
+                 index + 1, len(units), time.monotonic() - unit_started, totals["fetch_sec"],
+                 totals["extract_sec"], totals["context_sec"], totals["predict_sec"])
+        del buffers, ensembles, rows, fold_0, fold_1, test_rows, groups
+
+    for route in common:
+        paths = parts_by_route[route]
+        if not paths:
+            LOG.warning("%s: no rows scored", route)
+            continue
+        combined = _combine(_load_part(path) for path in paths)
+        out_path = args.output_dir / route / "threshold_scores.npz"
+        _write_route(out_path, combined, max_id_requested=args.max_id)
+        n = int(len(combined["labels"]))
+        n_mal = int(np.sum(combined["labels"] == 1)) if n else 0
+        LOG.info("wrote %s: %d rows (%d malware, %d benign)", out_path, n, n_mal, n - n_mal)
+        for path in paths:
+            path.unlink()
+    shutil.rmtree(parts_dir, ignore_errors=True)
+    LOG.info("shared-decode scoring of %d routes took %.1fs", len(common), time.monotonic() - started)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", required=True, help="Hopper DSN")
@@ -465,6 +630,10 @@ def main() -> int:
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--worker-pool", choices=("route", "persistent"), default="persistent",
                         help="Reuse extraction processes across routes and fold-specific specs.")
+    parser.add_argument("--share-decode", action=argparse.BooleanOptionalAction,
+                        default=os.getenv("AZOTH_OOF_SHARE_DECODE", "1") not in ("0", "false", "off", ""),
+                        help="Fetch and parse each row once for every route that scores it "
+                             "(AZOTH_OOF_SHARE_DECODE=0 scores route by route).")
     parser.add_argument("--max-id", type=int, default=0)
     parser.add_argument("--log-level", default="INFO")
     parser.add_argument(
@@ -527,6 +696,18 @@ def main() -> int:
     LOG.info("scoring %d routes", len(common))
     pool_context = (features.MetadataExtractionPool(args.workers)
                     if args.worker_pool == "persistent" else nullcontext(None))
+    units = _decode_sharing_units(common, route_file_types) if args.share_decode else None
+    if args.share_decode and units is None:
+        LOG.warning("file type spellings overlap between canonical names; scoring route by route")
+    if units is not None:
+        LOG.info("shared decode: %d routes in %d file-type units", len(common), len(units))
+        with pool_context as worker_pool:
+            _score_units_with_shared_decode(
+                args, units, common,
+                {0: fold_a_routes, 1: fold_b_routes, None: prod_routes}, worker_pool,
+            )
+        print(f"wrote {len(common)} route OOF score files under {args.output_dir}")
+        return 0
     with pool_context as worker_pool:
         for route_name in common:
             file_types = route_file_types[route_name]

@@ -5522,6 +5522,145 @@ def _extract_persistent_metadata_worker(args):
     return result
 
 
+# Specs a worker keeps ready for multi-spec batches. A context costs 0.1-0.6 s to build
+# and under 10 MB, so a few dozen are cheap; a batch needs one per route it feeds.
+_WORKER_SPEC_SLOTS = 24
+_worker_spec_cache: "collections.OrderedDict[tuple[str, int, int], tuple[FeatureSpec, _ExtractContext]]" = (
+    collections.OrderedDict()
+)
+
+
+def _cached_spec_context(spec_path: str) -> tuple["FeatureSpec", "_ExtractContext"]:
+    """Load a feature spec by path, with its extraction context, keeping the recent ones.
+
+    Keyed by path, modification time and size, so a spec rewritten in place is reloaded.
+    """
+    stat = os.stat(spec_path)
+    key = (spec_path, stat.st_mtime_ns, stat.st_size)
+    cached = _worker_spec_cache.get(key)
+    if cached is not None:
+        _worker_spec_cache.move_to_end(key)
+        return cached
+    spec = FeatureSpec.load(spec_path)
+    cached = (spec, _ExtractContext(spec))
+    _worker_spec_cache[key] = cached
+    while len(_worker_spec_cache) > _WORKER_SPEC_SLOTS:
+        _worker_spec_cache.popitem(last=False)
+    return cached
+
+
+def _extract_multi_spec_db_batch_worker(args):
+    """Fetch and decode one batch of rows once, then extract it under each job's spec.
+
+    ``args`` is ``(dsn, batch_meta, jobs)`` with ``jobs`` a tuple of
+    ``(key, spec_path, n_features)``. Returns ``(kept_meta, results, stats)`` where
+    ``results`` is a list of ``(key, rows, cols, vals, labels, extract_sec)``. Every job
+    sees the same decoded reports, so a row that several routes score is read from
+    PostgreSQL and parsed once, not once per route.
+    """
+    from . import data  # noqa: PLC0415 — deferred to avoid circular import in workers
+
+    dsn, batch_meta, jobs = args
+    ids = [int(row[0]) for row in batch_meta]
+    fetch_started = time.monotonic()
+    reports_map = data.fetch_cleave_results(dsn, ids)
+    fetch_sec = time.monotonic() - fetch_started
+    _check_missing_cleave_rows(ids, reports_map)
+    kept_meta = [
+        (*row[:3], int(reports_map[int(row[0])]["score"]), *row[4:])
+        for row in batch_meta
+        if int(row[0]) in reports_map
+    ]
+    batch = [(reports_map[int(row[0])], int(row[4])) for row in kept_meta]
+    results = []
+    context_sec = 0.0
+    for key, spec_path, _n_features in jobs:
+        started = time.monotonic()
+        spec, context = _cached_spec_context(spec_path)
+        context_sec += time.monotonic() - started
+        started = time.monotonic()
+        rows, cols, vals, labels = _extract_batch_worker((0, batch, spec), context=context)
+        results.append((key, rows, cols, vals, labels, time.monotonic() - started))
+    stats = {
+        "rows": len(kept_meta),
+        "fetch_sec": fetch_sec,
+        "context_sec": context_sec,
+        "min_row_id": min(ids) if ids else 0,
+        "max_row_id": max(ids) if ids else 0,
+    }
+    return kept_meta, results, stats
+
+
+def extract_labeled_metadata_multi_spec_unordered(
+    db_path: Path | str,
+    groups: Iterable[tuple[list[LabeledMetadata], tuple[tuple[Any, str, int], ...]]],
+    *,
+    n_workers: int = 0,
+    batch_size: int | None = None,
+    worker_pool: MetadataExtractionPool | None = None,
+) -> Iterator[tuple[Any, list[LabeledMetadata], sp.csr_matrix, np.ndarray, dict[str, float | int]]]:
+    """Yield ``(key, metadata, matrix, labels, stats)`` for every job of every group.
+
+    ``groups`` pairs rows with the jobs ``(key, spec_path, n_features)`` that score them.
+    Each batch is fetched and decoded once and extracted once per job, so rows several
+    specs share cost one parse. Batches of one group go out together and results arrive
+    as workers finish; metadata, labels and the matrix stay aligned within a yielded
+    item, as in ``extract_labeled_metadata_from_db_batches_unordered``. ``stats`` carries
+    the batch's fetch time on its first job only, so summing it counts each fetch once.
+    """
+    nw = resolve_worker_count(n_workers)
+    if worker_pool is not None:
+        if worker_pool.pool is None:
+            raise RuntimeError("metadata extraction pool is not open")
+        nw = min(nw, worker_pool.n_workers)
+    eff_batch_size = batch_size if batch_size is not None and batch_size > 0 else _feature_batch_size(nw)
+    max_batch_bytes = int(os.getenv("COLLIMATOR_THRESHOLD_BATCH_BYTES", str(16 * 1024 * 1024)))
+    widths: dict[Any, int] = {}
+
+    def tasks() -> Iterator[tuple[Any, list[LabeledMetadata], tuple]]:
+        for rows, jobs in groups:
+            jobs = tuple(jobs)
+            for key, _path, n_features in jobs:
+                widths[key] = n_features
+            for batch in _weighted_metadata_batches(rows, max_items=eff_batch_size, max_weight=max_batch_bytes):
+                yield db_path, batch, jobs
+
+    def to_matrices(result):
+        kept_meta, results, stats = result
+        first = True
+        for key, rows, cols, vals, labels, extract_sec in results:
+            matrix_started = time.monotonic()
+            matrix = sp.csr_matrix(
+                (np.array(vals, dtype=np.float32),
+                 (np.array(rows, dtype=np.int32), np.array(cols, dtype=np.int32))),
+                shape=(len(labels), widths[key]),
+            )
+            job_stats = dict(stats)
+            job_stats.update(extract_sec=extract_sec, matrix_sec=time.monotonic() - matrix_started,
+                             nnz=matrix.nnz, rows=len(labels))
+            if not first:
+                job_stats["fetch_sec"] = 0.0
+                job_stats["context_sec"] = 0.0
+            first = False
+            yield key, kept_meta, matrix, np.array(labels, dtype=np.float32), job_stats
+
+    if worker_pool is not None:
+        for result in _memory_budgeted_unordered_iter(
+            worker_pool.pool, _extract_multi_spec_db_batch_worker, tasks(), n_workers=nw,
+        ):
+            yield from to_matrices(result)
+        return
+    if nw > 1:
+        with _feature_worker_pool(nw, max_tasks_per_child=_EXTRACT_TASKS_PER_WORKER) as pool:
+            for result in _memory_budgeted_unordered_iter(
+                pool, _extract_multi_spec_db_batch_worker, tasks(), n_workers=nw,
+            ):
+                yield from to_matrices(result)
+        return
+    for task in tasks():
+        yield from to_matrices(_extract_multi_spec_db_batch_worker(task))
+
+
 def _init_extract_worker(spec: FeatureSpec) -> None:
     global _worker_ctx, _worker_spec
     _worker_spec = spec

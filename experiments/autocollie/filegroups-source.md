@@ -1412,3 +1412,6 @@ Rejected before run:
 
 </details>
 
+## December 3 L25 campaign
+
+On the current dev pilot of 4,500 malware and 4,500 benign files, the published model caught 3,757 (83.49%). The historical depth-4 full-rule-keyword artifact `8f846625b60983a3` caught 3,437 (76.38%) and the historical keyword-off artifact `9097801f11c8c9fe` caught 1,540 (34.22%). Each used one FP. The comparison used zero new fits. [Paired dev pilot](../../out/experiments/l25-campaign-20261203/source/later_pilot/)

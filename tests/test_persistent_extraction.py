@@ -99,3 +99,73 @@ def test_route_selection_needs_only_covered_fields_and_preserves_filters(tmp_pat
     ]
     assert fetch(path, ["elf"], 4) == [(1, sha[1], "", 0, 1, sha[1])]
     assert fetch(path, [], 4) == []
+
+
+def _saved_specs(tmp_path):
+    specs = {
+        "a": features.FeatureSpec(presence_vocab=["a"], feature_names=["present:a"], total_features=1),
+        "b": features.FeatureSpec(presence_vocab=["b"], feature_names=["present:b"], total_features=1),
+        "ab": features.FeatureSpec(presence_vocab=["a", "b"], feature_names=["present:a", "present:b"], total_features=2),
+    }
+    paths = {}
+    for name, spec in specs.items():
+        paths[name] = tmp_path / f"{name}.json"
+        spec.save(paths[name])
+    return specs, paths
+
+
+def _collect_multi(path, groups, workers, pool=None):
+    output, stats = {}, []
+    for key, meta, matrix, labels, job_stats in features.extract_labeled_metadata_multi_spec_unordered(
+        path, groups, n_workers=workers, batch_size=3, worker_pool=pool,
+    ):
+        assert len(meta) == matrix.shape[0] == len(labels)
+        for row, vector, label in zip(meta, matrix.toarray(), labels):
+            output[(key, row[0])] = (tuple(vector), label)
+        stats.append(job_stats)
+    return output, stats
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_multi_spec_extraction_equals_one_pass_per_spec(reports, tmp_path, workers):
+    path, rows = reports
+    specs, paths = _saved_specs(tmp_path)
+    jobs_all = tuple((name, str(paths[name]), specs[name].total_features) for name in ("a", "b", "ab"))
+    jobs_one = (("a", str(paths["a"]), 1),)
+    groups = [(rows[:10], jobs_all), (rows[10:], jobs_one)]
+    expected = {}
+    for name, subset in (("a", rows), ("b", rows[:10]), ("ab", rows[:10])):
+        expected.update({(name, rid): value for rid, value in collect(path, subset, specs[name], 1)[0].items()})
+    actual, stats = _collect_multi(path, groups, workers)
+    assert actual == expected
+    assert len({key for key, _ in actual}) == 3
+    # Each batch is read once however many specs score it: only its first job carries fetch time.
+    first_jobs = [s for s in stats if s["fetch_sec"] > 0]
+    assert len(first_jobs) <= len(stats) / 1.5
+    with features.MetadataExtractionPool(workers) as pool:
+        again, _ = _collect_multi(path, groups, workers, pool)
+        assert again == expected
+
+
+def test_multi_spec_worker_reloads_a_spec_rewritten_in_place(reports, tmp_path):
+    path, rows = reports
+    specs, paths = _saved_specs(tmp_path)
+    features._worker_spec_cache.clear()
+    spec_path = tmp_path / "live.json"
+    specs["a"].save(spec_path)
+    first, _ = _collect_multi(path, [(rows, (("k", str(spec_path), 1),))], 1)
+    specs["b"].save(spec_path)
+    second, _ = _collect_multi(path, [(rows, (("k", str(spec_path), 1),))], 1)
+    assert first != second
+    assert first == {("k", rid): v for rid, v in collect(path, rows, specs["a"], 1)[0].items()}
+    assert second == {("k", rid): v for rid, v in collect(path, rows, specs["b"], 1)[0].items()}
+
+
+def test_multi_spec_worker_keeps_a_bounded_number_of_specs(reports, tmp_path, monkeypatch):
+    path, rows = reports
+    specs, paths = _saved_specs(tmp_path)
+    features._worker_spec_cache.clear()
+    monkeypatch.setattr(features, "_WORKER_SPEC_SLOTS", 2)
+    jobs = tuple((name, str(paths[name]), specs[name].total_features) for name in ("a", "b", "ab"))
+    _collect_multi(path, [(rows, jobs)], 1)
+    assert len(features._worker_spec_cache) == 2

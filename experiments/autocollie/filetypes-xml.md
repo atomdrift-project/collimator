@@ -1371,3 +1371,7 @@ Rejected before run:
 ## December 3 L25 campaign
 
 Three historical candidates shared the full dev cohort of 374 malware and 43,556 benign samples. The deployed model caught 152 malware (40.64%) at one FP. The description-plus-context candidate `88f8d0cc6cd7d64e` caught 117 (31.28%) at one FP. The CHM transfer `0811078574bef45d` had scored 70.42% in its subset screen. It caught zero on full dev after Python extraction was corrected to follow the saved key-value vocabulary. The maximum leaf-output cap of 5 (`5be2c46bcdbfc327`) also caught zero. The replays consumed zero fits. [Corrected paired dev results](../../out/experiments/l25-campaign-20261203/xml/replay_kv_spec/)
+
+A matched 40,000-cap trial enabled the JSON sibling's key-value vocabulary and value splitting. It emitted seven key-value columns and caught 75 of 374 dev malware samples. Its feature-off control caught 76 and the published model caught 152. Every artifact used one FP across 43,554 benign samples. Two XML fits completed. [Paired results](../../out/experiments/l25-campaign-20261203/xml/kv_transfer/)
+
+Separate cutoffs for standalone and archive-member reports gave no gain on full dev. On two opposite dev halves they produced 83 and 81 detections, compared with 85 and 81 for the shared cutoff. The per-role cutoff produced one extra FP on the second half. [Cutoff replay](../../out/experiments/l25-campaign-20261203/xml/kv_transfer/capture-cut-cv.json)

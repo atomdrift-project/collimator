@@ -1020,3 +1020,6 @@ Rejected before run:
 
 </details>
 
+## December 3 L25 campaign
+
+The published training recipe already uses the queued 10% hard-negative fraction at weight 10, together with balanced-MI context keywords and trait depth 4. A matched 20,000-cap pair varied the number of context words. The 1,000-word trial `a20c12d380e25794` caught 17 of 32 dev malware (53.13%), the 5,000-word control `e0cf1e2ea771ac25` caught 16 (50.00%), and the published model caught 15 (46.88%). Each made one FP across 7,435 benign dev files. Both vocabulary caps were reached in fitting. This comparison used two fits. [Paired dev results](../../out/experiments/l25-campaign-20261203/makefile/context_cap/)

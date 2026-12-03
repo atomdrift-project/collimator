@@ -1691,3 +1691,6 @@ Rejected before run:
 
 </details>
 
+## December 3 L25 campaign
+
+On 115 malware and 5,032 benign dev files, the historical compact artifact `eea944e72ab1cb7b` tied the published model at 44 detections and one FP. The historical keyword-off artifact `8896a3bbf5f23e0b` caught 33 at zero FPs. Averaging the compact and published scores caught 50 (43.48%) at one FP. It would require 268 FPs to reach 80% in this dev ranking. The comparisons used zero new fits. [Paired artifacts and fixed blends](../../out/experiments/l25-campaign-20261203/jpeg/later_full/)

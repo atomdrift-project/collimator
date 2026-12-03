@@ -15,7 +15,7 @@ FIELDS = (
     "route", "experiment_key", "idea", "model_name", "timestamp", "elapsed_seconds",
     "learner", "snapshot_max_id", "training_partitions", "evaluation_revision",
     "experiment_spec", "ensemble_seeds", "save_all_seeds", "seed_search_k",
-    "keyword_selection", "keyword_vocab_sizes",
+    "keyword_selection", "keyword_vocab_sizes", "research_notes",
 )
 METRICS = (
     "level_budget_contract", "level_budget_level", "level_budget_fp_budget", "level_budget_fp",
@@ -50,12 +50,13 @@ def collect(runs_dir: Path) -> list[dict]:
         saved["research_evaluations"] = evaluations
         if assessments:
             saved["routed_assessments"] = assessments
-            saved["research_notes"] = [
+            notes = [
                 f"Routed L{item['level']} {item['status']} on {item['validation_scope']}: "
                 f"{item['candidate_tp']} TP and {item['candidate_fp']} FP against a budget of {item['fp_budget']}. "
                 f"Evidence: {item['evidence']}"
                 for item in assessments
             ]
+            saved["research_notes"] = list(dict.fromkeys([*saved.get("research_notes", []), *notes]))
         archived.append(saved)
     return sorted(archived, key=lambda run: (run["route"], run.get("timestamp", ""), run["experiment_key"]))
 

@@ -2970,3 +2970,16 @@ Rejected before run:
 
 </details>
 
+## December 3 L25 campaign
+
+The historical three-seed artifact `ce439999291f8f76` caught 501 of 579 dev malware (86.53%) on the 3,500-benign pilot. The newer hard-negative weight-8 trial `d591723d2b187753` caught 491 (84.80%) and the published model caught 430 (74.27%). Each used one FP. The historical winner's effective settings used a 20% hard-negative fraction at weight 5 and L2 regularization of 1. Its historical idea name refers to text encoding and weight 8, while the saved recipe had the text-encoding feature group disabled.
+
+On full dev with 33,273 benign files, the three-seed artifact caught 406 of 579 (70.12%), the newer hard-negative arm caught 404 (69.78%), and the published model caught 271 (46.80%). Each used one FP. The three-seed candidate advances to a locked routed comparison. Both replays used existing artifacts and zero new fits. [Pilot](../../out/experiments/l25-campaign-20261203/go/late_seed_pilot/) · [Full-dev comparison](../../out/experiments/l25-campaign-20261203/go/late_seed_full/)
+
+With companion models held fixed and policy cuts locked before archived SHA-test scoring, the three-seed replacement caught 467 of 573 malware (81.50%) versus 461 (80.45%) for the published routed policy. Both made zero FPs across 33,602 benign files and allowed one. The replacement gained detections at every evaluated level from L0 through L25. The historical artifact remains in research while Autocollie screens its recipe on current data. The archived result measures the routed policy. The standalone model's full-dev result remains 70.12%. [Locked policy](../../out/experiments/l25-campaign-20261203/go/archived-policy-assessment/policy-lock.json) · [Routed test result](../../out/experiments/l25-campaign-20261203/go/archived-policy-assessment/result.json)
+
+Autocollie refit the historical recipe on the current screening snapshot as `a9674f914f84faa3`. Its full-dev replay caught 342 of 579 malware (59.07%), versus 271 (46.80%) published and 406 (70.12%) for the historical ensemble. Each used one FP across 33,273 benign files. The campaign has completed one new Go experiment. [Autocollie screen](../../out/experiments/l25-campaign-20261203/go/current_autocollie_screen.log) · [Paired full-dev comparison](../../out/experiments/l25-campaign-20261203/go/current_refit_full/)
+
+The full-training confirmation (`2091a8ce11c08eb5`, seeds 47–49) failed Autocollie's precision–recall AUC gate. Mean-ensemble PR AUC fell from 0.9963 to 0.9902, exceeding the allowed drop of 0.005. Seed 47 was the weakest. The ensemble caught 75.82% on the sampled dev cohort at one FP. It remains in research. Two Go experiments have completed. [Autocollie confirmation](confirm-filetypes-go-a9674f914f84faa3.md)
+
+On full dev, the confirmation artifact caught four of 579 malware at one FP across 33,273 benign files. The published model caught 271 at one FP. A separate refresh of the original weight-8 settings (`49ebe90b0fca0d2d`) caught no malware within the allowed FP count on its sampled dev cohort. Three Go experiments have completed. [Full confirmation replay](../../out/experiments/l25-campaign-20261203/go/confirmation_full/) · [Weight-8 screen log](../../out/experiments/l25-campaign-20261203/go/weight8_autocollie_screen.log)
