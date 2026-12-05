@@ -10,7 +10,9 @@ import json
 import logging
 import math
 import os
+import platform
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -18,6 +20,7 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +28,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from collimator import (
+    artifact_features,
     bundle,
     cache_identity,
     data,
@@ -34,6 +38,7 @@ from collimator import (
     thresholds,
 )
 from collimator.profiling import initialize_worker, timed
+from collimator.corpus_snapshot import DATABASE_ENV, SNAPSHOT_ENV
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from azoth_specialist_suite import DEPLOYMENT_GROUPS, _temporary_feature_env  # noqa: E402
@@ -155,6 +160,43 @@ def _hash_route_artifacts(output_dir: Path) -> str:
 def _hash_ints(values: np.ndarray) -> str:
     contiguous = np.ascontiguousarray(values, dtype=np.int64)
     return hashlib.sha256(contiguous.view(np.uint8)).hexdigest()
+
+
+def _shared_score_context(db_path, row_ids, labels, score_partitions):
+    snapshot = os.environ.get(SNAPSHOT_ENV)
+    if not data._is_pg(db_path) or not snapshot or os.environ.get(DATABASE_ENV) != str(db_path):
+        raise ValueError("Shared route scores require one live exported PostgreSQL snapshot for this database")
+    # Opening this connection also verifies that the exporter is still alive.
+    # General's probabilities are independent of the specialist inputs.
+    identity = {
+        "schema": 1,
+        "snapshot": snapshot,
+        "database_revision": cache_identity.database_revision(db_path),
+        "schema_name": data.HOPPER_SCHEMA,
+        "host": platform.node(),
+        "feature_revision": cache_identity.code_revision("features"),
+        "inference_revision": cache_identity.code_revision("training"),
+        "calibration_source": _file_sha256(Path(__file__)),
+        "onnxruntime": version("onnxruntime"),
+        "pipeline": cache_identity.pipeline_version(),
+        "row_index": _hash_ints(row_ids),
+        "labels": hashlib.sha256(np.asarray(labels, dtype=np.int8).tobytes()).hexdigest(),
+        "partitions": score_partitions,
+    }
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+def _materialize_score_cache(source: Path, destination: Path) -> None:
+    """Install the verified NPZ in another bundle or the shared directory."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
+    os.close(fd)
+    temporary = Path(name)
+    try:
+        shutil.copyfile(source, temporary)
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _route_cache_slug(route_name: str) -> str:
@@ -318,9 +360,11 @@ def _fetch_rows(
     *,
     file_types: list[str],
     max_id: int,
+    partitions: tuple[str, ...] | None = None,
 ) -> list[tuple[int, int]]:
     """(row_id, label) of the usable labeled rows of a route, by id."""
-    rows = data.stream_corpus(db_path, max_id=max_id, file_types=tuple(file_types), scores="none")
+    rows = data.stream_corpus(db_path, max_id=max_id, file_types=tuple(file_types), scores="none",
+                              partitions=partitions)
     return [(row.row_id, row.label) for row in rows]
 
 
@@ -378,6 +422,11 @@ def _score_route(
         not isinstance(k, str) or not isinstance(v, str) for k, v in feature_env.items()
     ):
         raise ValueError(f"{benchmark}: invalid feature_env")
+    if options.get("shared_score_cache_dir") is not None:
+        # Corpus passes keyed by cutoff alone can predate the shared snapshot.
+        # A saved model's training environment must never override that view.
+        feature_env = {**feature_env, data.CORPUS_PASS_CACHE_ENV: "",
+                       SNAPSHOT_ENV: os.environ[SNAPSHOT_ENV], DATABASE_ENV: os.environ[DATABASE_ENV]}
     with _temporary_feature_env(feature_env):
         return _score_route_impl(db_path, route, **options)
 
@@ -475,6 +524,8 @@ def _score_route_impl(
     feature_cache_dir: Path | None,
     oof_route_scores_dir: Path | None = None,
     cache_context: str | None = None,
+    score_partitions: tuple[str, ...] | None = None,
+    shared_score_cache_dir: Path | None = None,
 ) -> dict[str, Any]:
     started = time.perf_counter()
     output_dir = Path(route["output_dir"])
@@ -496,25 +547,37 @@ def _score_route_impl(
     score_identity = hashlib.sha256((score_identity + json.dumps(
         asdict(features.feature_config_from_env()), sort_keys=True, default=sorted,
     )).encode()).hexdigest()
+    if shared_score_cache_dir is not None:
+        if not cache_context:
+            raise ValueError("Shared route scores require a snapshot-bound cache context")
+        scope = json.dumps((route["route"], sorted(route["file_types"]),
+                            os.getenv("COLLIMATOR_ONNX_THREADS", "8"),
+                            os.getenv("COLLIMATOR_ONNX_PROJECT_INPUT", "1")))
+        score_identity = hashlib.sha256((score_identity + scope).encode()).hexdigest()
     artifact_hash = _hash_route_artifacts(output_dir)
     route_hash = hashlib.sha256((artifact_hash + score_identity).encode()).hexdigest()
+    shared_path = (shared_score_cache_dir / f"{route_hash}-{max_id}.npz"
+                   if shared_score_cache_dir is not None else None)
     force_refresh = refresh or route["route"] in refresh_routes or route["name"] in refresh_routes
-    if cache_path.exists() and not force_refresh:
-        with np.load(cache_path) as cache:
-            valid = ("route_hash" in cache.files and str(cache["route_hash"]) == route_hash
-                     and "max_id" in cache.files and int(cache["max_id"]) == max_id)
-            if valid:
-                LOG.info("%s: using verified cached scores", route["route"])
-                return {
-                    "name": route["route"], "kind": route["kind"],
-                    "file_types": route["file_types"], "output_dir": str(output_dir),
-                    "indices": cache["indices"].astype(np.int64),
-                    "probs": cache["probs"].astype(np.float32),
-                }
-        LOG.info("%s: score identity changed; refreshing", route["route"])
+    if not force_refresh:
+        for source in (cache_path, shared_path):
+            if source is None or not source.is_file():
+                continue
+            with np.load(source, allow_pickle=False) as cache:
+                if ("route_hash" not in cache.files or str(cache["route_hash"]) != route_hash
+                        or "max_id" not in cache.files or int(cache["max_id"]) != max_id):
+                    LOG.info("%s: score identity changed in %s", route["route"], source)
+                    continue
+                result = {"name": route["route"], "kind": route["kind"],
+                          "file_types": route["file_types"], "output_dir": str(output_dir),
+                          "indices": cache["indices"].astype(np.int64), "probs": cache["probs"].astype(np.float32)}
+            if source == shared_path and source != cache_path:
+                _materialize_score_cache(source, cache_path)
+            LOG.info("%s: using verified cached scores from %s", route["route"], source)
+            return result
 
     t0 = time.perf_counter()
-    rows_all = _fetch_rows(db_path, file_types=route["file_types"], max_id=max_id)
+    rows_all = _fetch_rows(db_path, file_types=route["file_types"], max_id=max_id, partitions=score_partitions)
     fetch_s = time.perf_counter() - t0
     t0 = time.perf_counter()
     positions = _row_positions(row_index, [rid for rid, _ in rows_all])
@@ -619,6 +682,8 @@ def _score_route_impl(
         **audit_fields,
     )
     os.replace(temporary, cache_path)
+    if shared_path is not None and shared_path != cache_path:
+        _materialize_score_cache(cache_path, shared_path)
     write_s = time.perf_counter() - t0
     LOG.info(
         "%s: refreshed %d rows in %.1fs "
@@ -1338,6 +1403,8 @@ _POOL_ROW_INDEX = None
 
 def _score_pool_init(log_level: str, index_paths=None) -> None:
     global _POOL_ROW_INDEX
+    from collimator.worker_guard import exit_with_parent
+    exit_with_parent()
     if index_paths is not None:
         _POOL_ROW_INDEX = _open_row_index(index_paths)
     initialize_worker()
@@ -1360,6 +1427,8 @@ def _score_route_worker(job: dict[str, Any]) -> dict[str, Any]:
         feature_cache_dir=job["feature_cache_dir"],
         oof_route_scores_dir=job.get("oof_route_scores_dir"),
         cache_context=job.get("cache_context"),
+        score_partitions=job.get("score_partitions"),
+        shared_score_cache_dir=job.get("shared_score_cache_dir"),
     )
 
 
@@ -1439,109 +1508,162 @@ def _validate_general_scores(general_cache, general_dir: Path) -> None:
             raise SystemExit(f"general score cache has wrong/missing {name}; regenerate with the production ensemble")
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db", required=True)
-    parser.add_argument("--azoth-root", type=Path, default=Path("out/models/azoth"))
-    parser.add_argument("--summary", type=Path, default=Path("out/models/azoth/specialists.json"))
-    parser.add_argument("--general-scores", type=Path, required=True)
-    parser.add_argument("--output", type=Path, default=Path("out/models/azoth/config.json"))
-    parser.add_argument(
-        "--score-table",
-        type=Path,
-        default=Path("out/models/azoth/score_table.npz"),
-    )
-    parser.add_argument("--workers", type=int, default=0)
-    parser.add_argument("--refresh", action="store_true")
-    parser.add_argument("--check-inputs-only", action="store_true", help="Check model provenance before expensive scoring")
-    parser.add_argument(
-        "--refresh-route",
-        action="append",
-        default=[],
-        help="Force-refresh one route score cache, e.g. filetypes/python or python; repeatable",
-    )
-    parser.add_argument(
-        "--skip-level-calibration",
-        action="store_true",
-        help="Write score_table/config targets, but skip fallback ensemble threshold search",
-    )
-    parser.add_argument(
-        "--feature-cache-dir",
-        type=Path,
-        default=Path("out/cache/azoth-route-features"),
-        help="Shared cache for extracted route feature matrices; use 'none' to disable",
-    )
-    parser.add_argument(
-        "--oof-route-scores-dir",
-        type=Path,
-        default=None,
-        help=("Obsolete: OOF scores are diagnostics; calibrate production ensembles on dev"),
-    )
-    parser.add_argument(
-        "--partition",
-        choices=("dev", "test", "all"),
-        default="dev",
-        help=(
-            "Which partition to fit calibrators and report metrics on. 'dev' "
-            "(default) is the held-out selection slice — calibrators and L0..L9 "
-            "thresholds are fit honestly here. 'test' applies the existing bundle "
-            "to the locked test slice for headline reporting (use with "
-            "--apply-thresholds-from to skip fitting). 'all' is evaluation-only "
-            "and also requires --apply-thresholds-from."
-        ),
-    )
-    parser.add_argument(
-        "--apply-thresholds-from",
-        type=Path,
-        default=None,
-        help=(
-            "Path to a config.json from a prior calibration run (typically the "
-            "dev-fit one). When set, this invocation skips isotonic fitting and "
-            "threshold search; it loads the per-level thresholds and applies "
-            "them to the rows in --partition, writing a metrics-only artifact at "
-            "{azoth_root}/{partition}_metrics.{json,md}. Standard config.json / "
-            "score_table / route policies are NOT overwritten — those came from "
-            "the dev fit and stay deployed."
-        ),
-    )
-    parser.add_argument("--log-level", default="INFO")
-    parser.add_argument(
-        "--parallelism",
-        type=int,
-        default=1,
-        help=(
-            "Score this many routes concurrently in worker processes. "
-            "Default 1 (sequential). Bump to 2-3 to overlap feature "
-            "extraction and prediction across routes; mind the same "
-            "CPU/DB caveats as azoth_specialist_suite --parallelism."
-        ),
-    )
-    args = parser.parse_args()
+def _rescore_captured_route(args, routes, workers):
+    """Replace one model's scores on the baseline's fixed calibration cohort."""
+    baseline = args.baseline_bundle
+    target = args.rescore_route
+    prior = json.loads((baseline / "config.json").read_text())
+    source = baseline / "score_table.npz"
+    general_source = baseline / "general" / "threshold_scores.npz"
+    if (baseline.resolve() == args.azoth_root.resolve()
+            or source.resolve() == args.score_table.resolve()
+            or (baseline / "config.json").resolve() == args.output.resolve()
+            or general_source.resolve() == args.general_scores.resolve()):
+        raise ValueError("candidate calibration needs a separate baseline bundle")
+    if (prior.get("fit_partition") != "dev" or prior.get("score_space") != "raw"
+            or prior.get("score_table_hash") != _file_sha256(source)):
+        raise ValueError("candidate calibration requires the baseline's verified dev score table")
+    corpus_id = cache_identity.pinned_corpus_identity(args.db)
+    if prior.get("corpus_identity", corpus_id) != corpus_id:
+        raise ValueError("candidate calibration database differs from the baseline corpus")
+    pipeline = cache_identity.pipeline_version()
+    if prior.get("scoring_pipeline_version", pipeline) != pipeline:
+        raise ValueError("scoring pipeline changed; refresh the baseline before validating candidates")
 
-    logging.basicConfig(
-        level=getattr(logging, args.log_level.upper()),
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
-    if args.partition != "dev" and args.apply_thresholds_from is None:
-        parser.error("threshold fitting requires --partition dev; test is evaluation-only")
-    if args.oof_route_scores_dir is not None:
-        parser.error("OOF scores belong to different models; use production scores on dev")
-    general_dir = args.azoth_root / "general"
-    cache_identity.require_reserved_dev(general_dir)
-    if any(p.suffix != ".onnx" for p in bundle.model_files(general_dir)):
-        raise ValueError("export general to ONNX before calibration")
-    routes = list(_load_routes(args.summary))
-    for route in routes:
-        directory = Path(route["output_dir"])
-        cache_identity.require_reserved_dev(directory)
-        if any(p.suffix != ".onnx" for p in bundle.model_files(directory)):
-            raise ValueError(f"export {route['route']} to ONNX before calibration")
-    if args.check_inputs_only:
-        return 0
-    if args.apply_thresholds_from is not None:
-        return _evaluate_captured_scores(args, routes)
+    by_name = {route["route"]: route for route in routes}
+    models = {row["route"]: row for row in prior["models"]}
+    if models.keys() != (by_name.keys() | {"general"}) or target not in models:
+        raise ValueError("single model validation requires the baseline route set and a target in it")
+    baseline_routes = {route["route"]: route for route in _load_routes(baseline / "specialists.json")}
+    for name, record in models.items():
+        candidate_dir = args.azoth_root / name
+        if name in by_name:
+            before = baseline_routes.get(name)
+            if before is None or set(by_name[name]["file_types"]) != set(before["file_types"]):
+                raise ValueError(f"{name}: route scope changed; refresh the baseline")
+        if name != target and (
+            record["model_revision"] != cache_identity.model_revision(candidate_dir)
+            or record["spec_revision"] != _file_sha256(candidate_dir / "feature_spec.json")
+        ):
+            raise ValueError(f"{name}: companion weights or features differ from the baseline")
+
+    with np.load(source, allow_pickle=False) as archive:
+        table = dict(archive)
+    names = table["route_names"].tolist()
+    if len(names) != len(models) or set(names) != models.keys() or str(table["score_space"]) != "raw":
+        raise ValueError("baseline score table does not match its model manifest")
+    row_ids, labels = table["row_ids"], table["labels"]
+    buckets = table["sha_bucket"]
+    route_position = names.index(target)
+    target_scores = table["scores"][route_position]
+    indices = np.flatnonzero(np.isfinite(target_scores))
+    indices = indices[np.argsort(row_ids[indices], kind="stable")]
+    ids = row_ids[indices]
+    max_id = int(prior["max_id"])
+    if not len(ids) or max_id <= 0 or ids[-1] > max_id or np.any(ids[1:] == ids[:-1]):
+        raise ValueError(f"{target}: invalid captured evaluation rows or corpus cutoff")
+
+    # Validate live labels, type and partition on the captured rows. New
+    # rows are evaluated by nightly when it builds the next baseline.
+    rows = []
+    retained = []
+    file_types = table["file_types"]
+    for start in range(0, len(ids), 50_000):
+        batch_ids = ids[start:start + 50_000].tolist()
+        metadata = data.selected_sample_metadata(args.db, batch_ids)
+        for rid, index in zip(batch_ids, indices[start:start + len(batch_ids)], strict=True):
+            sample = metadata.get(rid)
+            if (sample is None or sample[1] != labels[index]
+                    or data.route_filetype(sample[2]) != file_types[index]
+                    or _sha_bucket(sample[0]) != buckets[index]):
+                continue
+            rows.append((rid, sample[1]))
+            retained.append(index)
+    if len(retained) != len(indices):
+        LOG.warning("%s: excluding %d captured rows whose labels, types, or split changed",
+                    target, len(indices) - len(retained))
+    if not rows:
+        raise ValueError(f"{target}: no unchanged captured rows remain")
+    keep = np.zeros(len(row_ids), dtype=bool)
+    keep[np.asarray(retained, dtype=np.int64)] = True
+    for key in ("row_ids", "labels", "file_types", "file_groups", "sha_bucket"):
+        table[key] = table[key][keep]
+    table["scores"] = table["scores"][:, keep]
+    row_ids, labels = table["row_ids"], table["labels"]
+    buckets, file_types = table["sha_bucket"], table["file_types"]
+    indices = np.arange(len(row_ids), dtype=np.int64)
+    target_scores = table["scores"][route_position]
+    ids = row_ids
+
+    directory = args.azoth_root / target
+    artifact_hash = _hash_route_artifacts(directory)
+    spec = features.FeatureSpec.load(directory / "feature_spec.json")
+    classifier = bundle.Ensemble.load_bundle(directory)
+    environment = artifact_features.scoring_feature_env(directory, spec)
+    LOG.info("rescoring %s on %d captured rows; reusing predictions for %d companion models",
+             target, len(ids), len(models) - 1)
+    kept = []
+    offset = 0
+    with artifact_features.temporary_feature_env(environment):
+        for matrix, batch_labels in features.extract_labeled_from_db_batches(
+            args.db, rows, spec, n_workers=workers, kept_ids=kept,
+        ):
+            batch_ids = kept.pop()
+            end = offset + len(batch_ids)
+            if (not np.array_equal(batch_ids, ids[offset:end])
+                    or not np.array_equal(batch_labels, labels[indices[offset:end]])):
+                raise ValueError(f"{target}: scoring rows changed during extraction; retry validation")
+            probs = _predict_matrix(classifier, matrix, spec)
+            if not np.isfinite(probs).all():
+                raise ValueError(f"{target}: model returned nonfinite scores")
+            target_scores[indices[offset:end]] = probs
+            offset = end
+            if offset == len(ids) or offset // 100_000 > (offset - len(batch_ids)) // 100_000:
+                LOG.info("%s: scored %d/%d captured rows", target, offset, len(ids))
+    if offset != len(ids):
+        raise ValueError(f"{target}: extraction did not cover the full captured route")
+    if _hash_route_artifacts(directory) != artifact_hash:
+        raise ValueError(f"{target}: model artifacts changed during scoring")
+
+    if target == "general":
+        with np.load(general_source, allow_pickle=False) as cache:
+            if (not np.array_equal(cache["row_ids"], row_ids)
+                    or not np.array_equal(cache["labels"], labels)):
+                raise ValueError("baseline General cache does not align with the score table")
+            # The fixed cohort is deliberately distinct from a fresh corpus cache.
+            metadata = {key: cache[key] for key in cache.files
+                        if key not in {"score_identity", "probs", "model_revision", "spec_revision"}}
+        temporary = args.general_scores.with_name(f".threshold_scores.{os.getpid()}.npz")
+        try:
+            np.savez(temporary, **metadata, probs=target_scores,
+                     model_revision=cache_identity.model_revision(directory),
+                     spec_revision=_file_sha256(directory / "feature_spec.json"))
+            os.replace(temporary, args.general_scores)
+        finally:
+            temporary.unlink(missing_ok=True)
+    else:
+        if not args.general_scores.is_file():
+            _materialize_score_cache(general_source, args.general_scores)
+        with np.load(args.general_scores, allow_pickle=False) as cache:
+            _validate_general_scores(cache, args.azoth_root / "general")
+            if (not np.array_equal(cache["row_ids"], row_ids)
+                    or not np.array_equal(cache["labels"], labels)
+                    or not np.array_equal(cache["probs"], table["scores"][names.index("general")])):
+                raise ValueError("candidate General cache does not match the captured baseline")
+        (directory / "calibration_scores.npz").unlink(missing_ok=True)
+
+    route_scores = []
+    for name, probs in zip(names, table.pop("scores"), strict=True):
+        positions = np.flatnonzero(np.isfinite(probs))
+        route_scores.append({"name": name, "kind": models[name]["kind"],
+                             "output_dir": str(args.azoth_root / name),
+                             "indices": positions, "probs": probs[positions]})
+    return row_ids, labels, table["file_types"], table["file_groups"], buckets, max_id, route_scores
+
+
+def _capture_full_bundle_scores(args, routes):
     general_cache = np.load(args.general_scores)
-    _validate_general_scores(general_cache, general_dir)
+    _validate_general_scores(general_cache, args.azoth_root / "general")
     feature_cache_dir = None if str(args.feature_cache_dir).lower() == "none" else args.feature_cache_dir
     row_ids = general_cache["row_ids"].astype(np.int64)
     labels = general_cache["labels"].astype(np.int8)
@@ -1549,6 +1671,13 @@ def main() -> int:
     max_id = int(general_cache["corpus_requested_max_id"])
     if max_id <= 0:
         max_id = int(general_cache["corpus_max_row_id"])
+    # A specialist can contribute scores only for rows in the General cache.
+    # Skip unused partitions before loading report metadata. Legacy caches
+    # without a declared partition scope still use the full metadata pass.
+    score_partitions = (tuple(general_cache["score_partitions"].tolist())
+                        if "score_partitions" in general_cache.files else None)
+    shared_context = (_shared_score_context(args.db, row_ids, labels, score_partitions)
+                      if args.shared_score_cache_dir is not None else None)
 
     # Partition handling. The score_table is always written over the FULL
     # labeled corpus so downstream tools (route_diagnostics, policy_search,
@@ -1618,10 +1747,12 @@ def main() -> int:
              extract_workers, requested_workers, args.parallelism, ceiling)
     # Hash the shared corpus/order once, rather than duplicating multi-million
     # row arrays in every worker. The score file includes IDs and canonical groups.
-    cache_context = hashlib.sha256((
-        _file_sha256(args.general_scores) + cache_identity.pinned_corpus_identity(args.db)
-        + cache_identity.pipeline_version()
-    ).encode()).hexdigest() if routes else ""
+    cache_context = shared_context
+    if cache_context is None and routes:
+        cache_context = hashlib.sha256((
+            _file_sha256(args.general_scores) + cache_identity.pinned_corpus_identity(args.db)
+            + cache_identity.pipeline_version()
+        ).encode()).hexdigest()
     score_jobs = [
         {
             "db_path": args.db,
@@ -1633,10 +1764,150 @@ def main() -> int:
             "feature_cache_dir": feature_cache_dir,
             "oof_route_scores_dir": args.oof_route_scores_dir,
             "cache_context": cache_context,
+            "score_partitions": score_partitions,
+            "shared_score_cache_dir": args.shared_score_cache_dir,
         }
         for route in routes
     ]
     route_scores.extend(_run_score_jobs(score_jobs, row_ids, args.parallelism, args.log_level))
+
+    return (row_ids, labels, file_types, file_groups, sha_buckets, max_id,
+            route_scores, partition_mask, observed_filetypes)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db", required=True)
+    parser.add_argument("--azoth-root", type=Path, default=Path("out/models/azoth"))
+    parser.add_argument("--summary", type=Path, default=Path("out/models/azoth/specialists.json"))
+    parser.add_argument("--general-scores", type=Path, required=True)
+    parser.add_argument("--output", type=Path, default=Path("out/models/azoth/config.json"))
+    parser.add_argument(
+        "--score-table",
+        type=Path,
+        default=Path("out/models/azoth/score_table.npz"),
+    )
+    parser.add_argument("--workers", type=int, default=0)
+    parser.add_argument("--refresh", action="store_true")
+    parser.add_argument("--check-inputs-only", action="store_true", help="Check model provenance before expensive scoring")
+    parser.add_argument("--rescore-route", help="Replace one model's scores on a baseline cohort")
+    parser.add_argument("--baseline-bundle", type=Path, help="Trained bundle supplying captured companion scores")
+    parser.add_argument(
+        "--refresh-route",
+        action="append",
+        default=[],
+        help="Force-refresh one route score cache, e.g. filetypes/python or python; repeatable",
+    )
+    parser.add_argument(
+        "--skip-level-calibration",
+        action="store_true",
+        help="Write score_table/config targets, but skip fallback ensemble threshold search",
+    )
+    parser.add_argument(
+        "--feature-cache-dir",
+        type=Path,
+        default=Path("out/cache/azoth-route-features"),
+        help="Shared cache for extracted route feature matrices; use 'none' to disable",
+    )
+    parser.add_argument("--shared-score-cache-dir", type=Path,
+                        help="Reuse exact specialist scores across bundles in the same exported database snapshot")
+    parser.add_argument(
+        "--oof-route-scores-dir",
+        type=Path,
+        default=None,
+        help=("Obsolete: OOF scores are diagnostics; calibrate production ensembles on dev"),
+    )
+    parser.add_argument(
+        "--partition",
+        choices=("dev", "test", "all"),
+        default="dev",
+        help=(
+            "Which partition to fit calibrators and report metrics on. 'dev' "
+            "(default) is the held-out selection slice — calibrators and L0..L9 "
+            "thresholds are fit honestly here. 'test' applies the existing bundle "
+            "to the locked test slice for headline reporting (use with "
+            "--apply-thresholds-from to skip fitting). 'all' is evaluation-only "
+            "and also requires --apply-thresholds-from."
+        ),
+    )
+    parser.add_argument(
+        "--apply-thresholds-from",
+        type=Path,
+        default=None,
+        help=(
+            "Path to a config.json from a prior calibration run (typically the "
+            "dev-fit one). When set, this invocation skips isotonic fitting and "
+            "threshold search; it loads the per-level thresholds and applies "
+            "them to the rows in --partition, writing a metrics-only artifact at "
+            "{azoth_root}/{partition}_metrics.{json,md}. Standard config.json / "
+            "score_table / route policies are NOT overwritten — those came from "
+            "the dev fit and stay deployed."
+        ),
+    )
+    parser.add_argument("--log-level", default="INFO")
+    parser.add_argument(
+        "--parallelism",
+        type=int,
+        default=1,
+        help=(
+            "Score this many routes concurrently in worker processes. "
+            "Default 1 (sequential). Bump to 2-3 to overlap feature "
+            "extraction and prediction across routes; mind the same "
+            "CPU/DB caveats as azoth_specialist_suite --parallelism."
+        ),
+    )
+    args = parser.parse_args()
+
+    logging.basicConfig(
+        level=getattr(logging, args.log_level.upper()),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    if args.partition != "dev" and args.apply_thresholds_from is None:
+        parser.error("threshold fitting requires --partition dev; test is evaluation-only")
+    if args.oof_route_scores_dir is not None:
+        parser.error("OOF scores belong to different models; use production scores on dev")
+    if bool(args.rescore_route) != bool(args.baseline_bundle):
+        parser.error("--rescore-route and --baseline-bundle must be supplied together")
+    if args.rescore_route and args.rescore_route.endswith("_frozen"):
+        parser.error("frozen models are ineligible for single model calibration")
+    if args.rescore_route and (args.refresh or args.refresh_route or args.shared_score_cache_dir):
+        parser.error("single model calibration uses the baseline scores for companion models")
+    general_dir = args.azoth_root / "general"
+    cache_identity.require_reserved_dev(general_dir)
+    if any(p.suffix != ".onnx" for p in bundle.model_files(general_dir)):
+        raise ValueError("export general to ONNX before calibration")
+    routes = list(_load_routes(args.summary))
+    for route in routes:
+        directory = Path(route["output_dir"])
+        cache_identity.require_reserved_dev(directory)
+        if any(p.suffix != ".onnx" for p in bundle.model_files(directory)):
+            raise ValueError(f"export {route['route']} to ONNX before calibration")
+    if args.check_inputs_only:
+        return 0
+    if args.apply_thresholds_from is not None:
+        return _evaluate_captured_scores(args, routes)
+    filetype_to_group = _filetype_to_group()
+    if args.rescore_route:
+        workers = min(features.resolve_worker_count(args.workers),
+                      max(1, int(os.environ.get("AZOTH_CALIBRATE_EXTRACT_WORKERS_MAX", "16"))))
+        for attempt in range(3):
+            try:
+                row_ids, labels, file_types, file_groups, sha_buckets, max_id, route_scores = (
+                    _rescore_captured_route(args, routes, workers)
+                )
+                break
+            except ValueError as exc:
+                if "scoring rows changed during extraction" not in str(exc) or attempt == 2:
+                    raise
+                LOG.warning("%s: captured rows changed during extraction; refreshing the route cohort and retrying (%d/2)",
+                            args.rescore_route, attempt + 1)
+        partition_mask = (sha_buckets >= data.TEST_BUCKET_MAX) & (sha_buckets < data.DEV_BUCKET_MAX)
+        if not partition_mask.any():
+            raise ValueError("baseline has no captured dev rows")
+        observed_filetypes = dict(sorted(Counter(file_types.tolist()).items()))
+    else:
+        (row_ids, labels, file_types, file_groups, sha_buckets, max_id,
+         route_scores, partition_mask, observed_filetypes) = _capture_full_bundle_scores(args, routes)
 
     # Score table over the full labeled corpus — downstream tools need full
     # benign coverage to compute deployment-time FP/M.
@@ -1708,6 +1979,8 @@ def main() -> int:
         "schema": "azoth.routed_ensemble.v1",
         "max_id": max_id,
         "calibration_snapshot_id": max_id,
+        "corpus_identity": cache_identity.pinned_corpus_identity(args.db),
+        "scoring_pipeline_version": cache_identity.pipeline_version(),
         "score_table": str(args.score_table),
         "score_table_hash": score_table_hash,
         "model_set_hash": model_set_hash,

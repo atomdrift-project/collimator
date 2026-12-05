@@ -15,7 +15,7 @@ FIELDS = (
     "route", "experiment_key", "idea", "model_name", "timestamp", "elapsed_seconds",
     "learner", "snapshot_max_id", "training_partitions", "evaluation_revision",
     "experiment_spec", "ensemble_seeds", "save_all_seeds", "seed_search_k",
-    "keyword_selection", "keyword_vocab_sizes", "research_notes",
+    "keyword_selection", "keyword_vocab_sizes", "research_notes", "research_recipes",
 )
 METRICS = (
     "level_budget_contract", "level_budget_level", "level_budget_fp_budget", "level_budget_fp",

@@ -460,7 +460,7 @@ def _require_schema(conn: Any) -> None:
 
 
 @contextmanager
-def _connect(dsn: Path | str, *, repeatable_read: bool = False) -> Iterator[Any]:
+def _connect(dsn: Path | str, *, repeatable_read: bool = False, snapshot: str = "") -> Iterator[Any]:
     """Open a read-only connection to hopper's verdict schema.
 
     PostgreSQL sessions are read-only (default_transaction_read_only), read
@@ -504,9 +504,12 @@ def _connect(dsn: Path | str, *, repeatable_read: bool = False) -> Iterator[Any]
             # (estimated 15.3M against 5.4M on the primary, 2026-11-28).
             "-c cursor_tuple_fraction=1",
         ]
-        snapshot = os.environ.get("COLLIMATOR_PG_SNAPSHOT", "")
-        if snapshot and os.environ.get("COLLIMATOR_PG_SNAPSHOT_DATABASE") != str(dsn):
-            raise ValueError("corpus snapshot belongs to a different database")
+        # An explicit snapshot is one a caller exported from this database itself
+        # (see _ranged_corpus); the environment's comes from the research-pass owner.
+        if not snapshot:
+            snapshot = os.environ.get("COLLIMATOR_PG_SNAPSHOT", "")
+            if snapshot and os.environ.get("COLLIMATOR_PG_SNAPSHOT_DATABASE") != str(dsn):
+                raise ValueError("corpus snapshot belongs to a different database")
         if repeatable_read or snapshot:
             opts.append("-c default_transaction_isolation=repeatable\\ read")
         conn = _retry_pg_connect(
@@ -798,16 +801,47 @@ def _corpus(
     limit: int = 0,
     percent: str | None = None,
     ordered: bool = True,
+    partitions: tuple[str, ...] | None = None,
+    id_range: tuple[int, int] | None = None,
+    tally: dict[str, int] | None = None,
 ) -> Iterator[CorpusRow]:
-    """Yield the usable labeled samples in id order (see stream_corpus)."""
+    """Yield the usable labeled samples in id order (see stream_corpus).
+
+    ``id_range`` keeps ids in ``(low, high]``, one slice of a pass run in ranges.
+    ``tally`` receives the pass's counters in place of the log line, so the
+    caller can report the slices as one pass.
+    """
     mark = _marker(conn)
     where = [LABELED_WHERE]
     params: list[Any] = []
+    buckets = {"test": (0, TEST_BUCKET_MAX), "dev": (TEST_BUCKET_MAX, DEV_BUCKET_MAX),
+               "train": (DEV_BUCKET_MAX, 256)}
+    selected = set(buckets) if partitions is None else set(partitions)
+    if unknown := selected - buckets.keys():
+        raise ValueError(f"unknown corpus partitions: {sorted(unknown)}")
+    if not selected:
+        return
+    restrict = selected != buckets.keys()
+    pushdown = restrict and _pg_conn(conn)
+    if pushdown:
+        # The last byte of this digest is also CorpusRow's canonical split key.
+        # PostgreSQL can reject other partitions before fetching report details.
+        ranges = [buckets[name] for name in sorted(selected, key=buckets.get)]
+        if ranges[-1][1] - ranges[0][0] == sum(end - start for start, end in ranges):
+            ranges = [(ranges[0][0], ranges[-1][1])]
+        clauses = []
+        for start, end in ranges:
+            clauses.append(f"get_byte(s.sha256, 31) BETWEEN {mark} AND {mark}")
+            params.extend((start, end - 1))
+        where.append("(" + " OR ".join(clauses) + ")")
     if percent and (cohort := sample_predicate(percent)):
         where.append(f"({cohort})")
     if max_id > 0:
         where.append(f"s.id <= {mark}")
         params.append(int(max_id))
+    if id_range is not None:
+        where.append(f"s.id > {mark} AND s.id <= {mark}")
+        params.extend((int(id_range[0]), int(id_range[1])))
     if file_types:
         # Expand canonical route labels to every stored spelling (old + new),
         # so the filter still matches rows analyzed before the filetype
@@ -841,6 +875,9 @@ def _corpus(
     try:
         for row in _stream(conn, query, params):
             row_id, sha256, label, file_type, scanned, detail, size, row_path = row
+            digest = bytes(sha256).hex()
+            if restrict and not pushdown and partition_of(digest) not in selected:
+                continue
             score = 0
             if detail is not None:
                 report = decode_report(detail)
@@ -861,19 +898,27 @@ def _corpus(
                 counts["score"] += 1
                 continue
             yield CorpusRow(
-                int(row_id), bytes(sha256).hex(), _label_int(label), file_type or "unknown",
+                int(row_id), digest, _label_int(label), file_type or "unknown",
                 score, row_path or "", int(size or 0),
             )
             counts["rows"] += 1
             if limit and counts["rows"] >= limit:
                 return
     finally:
-        log.info(
-            "corpus pass (max_id=%d file_types=%d scores=%s): %d rows; dropped %d member stub "
-            "reports, %d bad archive filler, %d unreadable reports, %d outside score bounds; %.1fs",
-            max_id, len(file_types or ()), scores, counts["rows"], counts["stub"],
-            counts["filler"], counts["unreadable"], counts["score"], time.monotonic() - started,
-        )
+        if tally is not None:
+            for name, count in counts.items():
+                tally[name] = tally.get(name, 0) + count
+        else:
+            _log_corpus_pass(max_id, file_types, scores, counts, time.monotonic() - started)
+
+
+def _log_corpus_pass(max_id, file_types, scores, counts, seconds, note=""):
+    log.info(
+        "corpus pass (max_id=%d file_types=%d scores=%s): %d rows; dropped %d member stub "
+        "reports, %d bad archive filler, %d unreadable reports, %d outside score bounds; %.1fs%s",
+        max_id, len(file_types or ()), scores, counts.get("rows", 0), counts.get("stub", 0),
+        counts.get("filler", 0), counts.get("unreadable", 0), counts.get("score", 0), seconds, note,
+    )
 
 
 # One nightly asks the same corpus questions in several processes: each
@@ -1006,6 +1051,7 @@ def stream_corpus(
     limit: int = 0,
     percent: str | None = None,
     ordered: bool = True,
+    partitions: tuple[str, ...] | None = None,
 ) -> Iterator[CorpusRow]:
     """Yield every usable labeled sample in id order, from one snapshot.
 
@@ -1013,6 +1059,7 @@ def stream_corpus(
     canonical route labels; ``path_substr`` matches the newest location;
     ``percent`` keeps a digest-hash cohort (sample_predicate), within the
     COLLIMATOR_SAMPLE_PERCENT one LABELED_WHERE already keeps.
+    ``partitions`` limits rows to the requested canonical SHA partitions.
 
     ``score`` is the report's risk, and hopper keeps risk only inside the
     compressed report, so a pass reads it only where it must: ``scores`` is
@@ -1025,7 +1072,7 @@ def stream_corpus(
     arguments = dict(
         max_id=max_id, file_types=file_types, min_score=min_score, max_score=max_score,
         scores=scores, path_substr=path_substr, with_path=with_path, limit=limit,
-        percent=percent, ordered=ordered,
+        percent=percent, ordered=ordered, partitions=partitions,
     )
     directory = os.getenv(CORPUS_PASS_CACHE_ENV, "").strip()
     if directory and max_id > 0 and limit == 0:
@@ -1047,6 +1094,7 @@ def _stream_corpus_uncached(
     limit: int = 0,
     percent: str | None = None,
     ordered: bool = True,
+    partitions: tuple[str, ...] | None = None,
 ) -> Iterator[CorpusRow]:
     """Yield every usable labeled sample in id order, from one snapshot.
 
@@ -1060,12 +1108,99 @@ def _stream_corpus_uncached(
     "all", "bad" (the malware training gate; the default) or "none", and a
     score bound reads all. Rows whose report was not read report 0.
     """
+    arguments = dict(
+        max_id=max_id, file_types=file_types, min_score=min_score, max_score=max_score,
+        scores=scores, path_substr=path_substr, with_path=with_path, limit=limit,
+        percent=percent, ordered=ordered, partitions=partitions,
+    )
+    workers = _corpus_pass_workers()
+    # Only the whole-corpus pass is worth splitting: it is the one that scans
+    # every labeled row. A pinned pass has a fixed upper id to cut ranges under.
+    if workers > 1 and _is_pg(db_path) and max_id > 0 and limit == 0 and not file_types:
+        yield from _ranged_corpus(db_path, arguments, workers)
+        return
     with _connect(db_path, repeatable_read=True) as conn:
-        yield from _corpus(
-            conn, max_id=max_id, file_types=file_types, min_score=min_score,
-            max_score=max_score, scores=scores, path_substr=path_substr,
-            with_path=with_path, limit=limit, percent=percent, ordered=ordered,
-        )
+        yield from _corpus(conn, **arguments)
+
+
+# A whole-corpus pass is one query read by one process: 37 and 52 minutes for
+# the two the 2026-12-04 nightly ran, with the machine idle. Cut into id ranges
+# it uses the primary key instead of scanning and sorting every sample, and the
+# ranges run side by side. Eight readers were 5x one (44,000 rows/s against
+# 8,700); sixteen were no better. COLLIMATOR_CORPUS_PASS_WORKERS=1 is the old path.
+_CORPUS_PASS_RANGES_PER_WORKER = 8
+
+
+def _corpus_pass_workers() -> int:
+    try:
+        return max(1, int(os.getenv("COLLIMATOR_CORPUS_PASS_WORKERS", "8")))
+    except ValueError:
+        return 8
+
+
+def _corpus_range_bounds(conn: Any, max_id: int, ranges: int) -> list[int]:
+    """Ids that cut the labeled rows up to ``max_id`` into about equal ranges.
+
+    The cuts only balance the work: the ranges cover every id from 0 to
+    ``max_id`` whatever they are, so they need not come from the pass's snapshot.
+    """
+    fractions = [i / ranges for i in range(1, ranges)]
+    row = conn.execute(
+        "SELECT percentile_disc(%s::float8[]) WITHIN GROUP (ORDER BY id) FROM samples"
+        " WHERE label IN ('bad', 'good') AND id <= %s",
+        (fractions, int(max_id)),
+    ).fetchone()
+    cuts = sorted({int(cut) for cut in (row[0] or []) if cut is not None and 0 < int(cut) < max_id})
+    return [0, *cuts, int(max_id)]
+
+
+def _corpus_range_worker(task: tuple[str, str, dict[str, Any], tuple[int, int]]) -> tuple[list[CorpusRow], dict[str, int]]:
+    dsn, snapshot, arguments, id_range = task
+    tally: dict[str, int] = {}
+    with _connect(dsn, repeatable_read=True, snapshot=snapshot) as conn:
+        rows = list(_corpus(conn, id_range=id_range, tally=tally, **arguments))
+    return rows, tally
+
+
+def _ranged_corpus(db_path: Path | str, arguments: dict[str, Any], workers: int) -> Iterator[CorpusRow]:
+    """One corpus pass as id ranges read side by side, from one snapshot, in id order."""
+    import multiprocessing  # noqa: PLC0415
+    from collections import deque  # noqa: PLC0415
+    from concurrent.futures import ProcessPoolExecutor  # noqa: PLC0415
+
+    started = time.monotonic()
+    counts: dict[str, int] = {}
+    max_id = int(arguments["max_id"])
+    with _connect(db_path, repeatable_read=True) as owner:
+        # The owner keeps the snapshot importable until the last range has it.
+        snapshot = os.environ.get("COLLIMATOR_PG_SNAPSHOT", "")
+        if not snapshot:
+            snapshot = owner.execute("SELECT pg_export_snapshot()").fetchone()[0]
+        bounds = _corpus_range_bounds(owner, max_id, workers * _CORPUS_PASS_RANGES_PER_WORKER)
+        tasks = iter([(str(db_path), snapshot, arguments, pair) for pair in itertools.pairwise(bounds)])
+        pending: deque = deque()
+        try:
+            from .worker_guard import exit_with_parent  # noqa: PLC0415
+            with ProcessPoolExecutor(max_workers=workers, initializer=exit_with_parent,
+                                     mp_context=multiprocessing.get_context("spawn")) as pool:
+                while True:
+                    # A bounded lead: finished ranges wait for their turn in memory.
+                    while len(pending) < 2 * workers and (task := next(tasks, None)) is not None:
+                        pending.append(pool.submit(_corpus_range_worker, task))
+                    if not pending:
+                        break
+                    rows, tally = pending.popleft().result()
+                    for name, count in tally.items():
+                        counts[name] = counts.get(name, 0) + count
+                    yield from rows
+        finally:
+            for future in pending:
+                future.cancel()
+            bounded = arguments.get("min_score") is not None or arguments.get("max_score") is not None
+            _log_corpus_pass(max_id, arguments.get("file_types"),
+                             "all" if bounded else arguments.get("scores"), counts,
+                             time.monotonic() - started,
+                             f"; {len(bounds) - 1} id ranges, {workers} readers")
 
 
 # --- report assembly ---------------------------------------------------------
@@ -1091,10 +1226,13 @@ def evaluation_versions(conn: Any, ids: list[int]) -> Iterator[tuple[int, str, l
             f" LEFT JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = {ATOMSCAN}"
             f" WHERE {clause} ORDER BY s.id"
         )
-        rows = list(_execute(conn, query, params))
-        reports = _reports(conn, [int(row[0]) for row in rows])
-        for row_id, xmin, digest, label in rows:
-            yield int(row_id), str(label), _evaluation_version(row_id, xmin, digest, str(label), reports.get(int(row_id)))
+        metadata = {int(row_id): (xmin, digest, str(label))
+                    for row_id, xmin, digest, label in _execute(conn, query, params)}
+        for group, reports in _report_batches(conn, list(metadata)):
+            for row_id in group:
+                xmin, digest, label = metadata[row_id]
+                yield row_id, label, _evaluation_version(row_id, xmin, digest, label, reports.get(row_id))
+            del reports
 
 
 def _members(conn: Any, roots: list[int]) -> dict[int, list[tuple[int, int, int, str]]]:
@@ -1352,6 +1490,20 @@ def _plan(group: list[int], scanned: set[int], tree: dict) -> tuple[set[int], di
     return {r for r in group if r in scanned}, {r: tree[r] for r in group if r in tree}
 
 
+def _report_batches(
+    conn: Any, ids: list[int], evaluation_labels: dict[int, int] | None = None,
+) -> Iterator[tuple[list[int], dict[int, dict[str, Any]]]]:
+    limit = _fetch_file_limit()
+    cache: dict[int, _FileRow] = {}
+    for group, plan in _fetch_groups(conn, ids, limit):
+        reports = _reports(conn, group, evaluation_labels, cache=cache, plan=plan)
+        # Keep some decoded members for the next group without retaining entire archives.
+        for stale in list(itertools.islice(cache, max(0, len(cache) - limit // 2))):
+            del cache[stale]
+        yield group, reports
+        del reports
+
+
 def iter_cleave_results(
     dsn: Path | str, ids: list[int], *, evaluation_labels: dict[int, int] | None = None,
     stats: dict[str, int] | None = None, ordered: bool = False,
@@ -1368,19 +1520,12 @@ def iter_cleave_results(
     pending = list(dict.fromkeys(ids)) if ordered else sorted(set(ids))
     if not pending:
         return
-    limit = _fetch_file_limit()
     stats = stats if stats is not None else {}
     stats.update(rows=0, files=0)
-    cache: dict[int, tuple[Any, ...]] = {}
     with _connect(dsn, repeatable_read=True) as conn:
-        for group, plan in _fetch_groups(conn, pending, limit):
-            result = _reports(conn, group, evaluation_labels, cache=cache, plan=plan)
+        for group, result in _report_batches(conn, pending, evaluation_labels):
             stats["rows"] += len(result)
             stats["files"] += sum(len(item["cleave_result"]["files"]) for item in result.values())
-            # Bounded: drop the oldest half, which a later archive is least likely
-            # to list again. A dropped entry is only decoded a second time.
-            for stale in list(itertools.islice(cache, max(0, len(cache) - limit // 2))):
-                del cache[stale]
             for rid in group:
                 if rid in result:
                     yield rid, result[rid]
@@ -1496,6 +1641,20 @@ def split_keys(db_path: Path | str, row_ids: Iterable[int]) -> dict[int, str]:
     return out
 
 
+def selected_sample_metadata(db_path: Path | str, row_ids: list[int]) -> dict[int, tuple[str, int, str]]:
+    """Return the canonical SHA, label, and file type of explicitly selected rows."""
+    out = {}
+    with _connect(db_path, repeatable_read=True) as conn:
+        size = _PG_CHUNK if _pg_conn(conn) else _SQLITE_CHUNK
+        for chunk in _chunks(sorted(set(row_ids)), size):
+            clause, params = _in(conn, "s.id", chunk)
+            query = (f"SELECT s.id, s.sha256, s.label, COALESCE(NULLIF(s.file_type, ''), 'unknown')"
+                     f" FROM {CORPUS_FROM} WHERE {LABELED_WHERE} AND {clause}")
+            for row_id, digest, label, file_type in _execute(conn, query, params):
+                out[int(row_id)] = (bytes(digest).hex(), _label_int(label), file_type)
+    return out
+
+
 @timed('db.snapshot_pin')
 def snapshot_max_id(db_path: Path | str) -> int:
     """Return max(id) of usable labeled samples at this moment.
@@ -1524,8 +1683,16 @@ def snapshot_max_id(db_path: Path | str) -> int:
 _SCORE_FILTER_DEFAULT: Any = object()
 
 
-def _sample_floor() -> int | None:
+def sample_floor() -> int | None:
+    """MIN_SAMPLE_SCORE as a corpus-pass floor: None unless it can drop a row.
+
+    Any floor makes a pass read every report (risk lives inside them), so a floor
+    of 0, which keeps everything, must not be passed on.
+    """
     return MIN_SAMPLE_SCORE if MIN_SAMPLE_SCORE > 0 else None
+
+
+_sample_floor = sample_floor
 
 
 def stream_samples(
@@ -1606,6 +1773,7 @@ def stream_labeled_metadata_full(
     partition: str | None = None,
     compact: bool = False,
     ordered: bool = True,
+    partitions: tuple[str, ...] | None = None,
 ) -> Iterator[tuple[int, str, str, int, int, str]]:
     """Yield usable labeled sample metadata without loading reports.
 
@@ -1614,12 +1782,12 @@ def stream_labeled_metadata_full(
     benign rows otherwise report 0 (stream_corpus). The metadata extraction
     workers replace it with each report's risk as they read the report.
 
-    If ``partition`` is set ("train", "dev", or "test"), only rows in that
-    partition are yielded.
+    ``partitions`` selects the SHA partitions before applying the limit.
+    ``partition`` applies a single partition filter after the limit.
     """
     for row in stream_corpus(
         db_path, max_id=max_id, min_score=min_score, max_score=max_score,
-        path_substr=path_substr, with_path=not compact, limit=limit, ordered=ordered,
+        path_substr=path_substr, with_path=not compact, limit=limit, ordered=ordered, partitions=partitions,
     ):
         if partition is not None and row.partition != partition:
             continue
@@ -1635,6 +1803,7 @@ def stream_labeled_metadata_full_with_size(
     limit: int = 0,
     max_id: int = 0,
     partition: str | None = None,
+    partitions: tuple[str, ...] | None = None,
 ) -> Iterator[tuple[int, str, str, int, int, int, str]]:
     """Yield full-corpus metadata plus a report size estimate.
 
@@ -1643,11 +1812,12 @@ def stream_labeled_metadata_full_with_size(
     relative weight for batch packing (an archive's members are not counted).
     ``score`` is as in stream_labeled_metadata_full.
 
-    If ``partition`` is set, only rows from that partition are yielded.
+    ``partitions`` selects the SHA partitions before applying the limit.
+    ``partition`` applies a single partition filter after the limit.
     """
     for row in stream_corpus(
         db_path, max_id=max_id, min_score=min_score, max_score=max_score,
-        path_substr=path_substr, with_path=True, limit=limit,
+        path_substr=path_substr, with_path=True, limit=limit, partitions=partitions,
     ):
         if partition is not None and row.partition != partition:
             continue

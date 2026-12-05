@@ -605,3 +605,14 @@ _No specs ran._
 
 </details>
 
+## December 3, 2026 · Retained-model transfer
+
+With L25 cuts fitted on older dev rows, the primary-only policy caught 10,389 of 11,676 newer dev malware at one FP. Adding the three eligible HTML retained models caught 11,264 at five FPs among the same 29,655 benign files. The allowance was one FP. [Chronological dev comparison](../../out/experiments/l25-campaign-20261203/html-pe-scoped-chronological-dev.json)
+
+On two disjoint SHA-split dev halves, a zero-fit-FP agreement requirement on `html_hnm_recovery` and the HTML specialist caught 5,557 and 5,302 malware at one and three FPs. The respective primary-only policies caught 5,253 and 5,148 at zero and three FPs. One of the two agreement results exceeded the allowance of one FP. No new models were trained. [Agreement thresholds and cohorts](../../out/experiments/l25-campaign-20261203/pe-html-retained-guard-dev.json)
+
+### Benign-tail-scaled blend
+
+A weighted log-odds blend used each route's benign tail to set its scale. The coefficients and cutoff follow Scan's existing policy math. With cuts fitted on older dev, the blend including three eligible retained models caught 10,432 of 11,676 newer malware with zero FPs. The recalibrated primary policy caught 10,389 with one FP across 29,655 benign files. The scaled retained blend made zero and one FPs when transferred in the two directions between disjoint SHA dev halves. [Runtime-equivalent dev replay](../../out/experiments/l25-campaign-20261203/html/tail_scaled_blend/exact-dev-transfer.json)
+
+On 13 individually scanned test malware absent from the published table, the frozen full-dev blend caught one. The primary-only scaled blend caught nine and the published routed policy caught 13. Each produced zero FPs among 4,129 benign files. The retained blend stays in research. The existing frozen artifacts contributed only to the published comparison. Zero fits used. [Locked result](../../out/experiments/l25-campaign-20261203/html/tail_scaled_blend/test-result.json)

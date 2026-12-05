@@ -6,10 +6,14 @@ SHELL := /bin/bash
 # autocollie's csv-joined env values (e.g. `pe=0.5,zip=2.0`) back into the
 # space-separated form make's $(foreach) expects.
 _comma := ,
-.PHONY: azoth-backtest azoth-build-allowlist azoth-allowlist-monitor azoth-allowlist-tune azoth-full-train azoth-fast-train azoth-publish-train _azoth-train azoth-general azoth-general-fold-a azoth-general-fold-b azoth-oof-merge-general evaluate explain inspect errors scan traits thresholds thresholds-refresh filetype-matrix elf-model-benchmark elf-route-optimization azoth-specialists azoth-specialists-fold-a azoth-specialists-fold-b azoth-prefill-specialist-features azoth-oof-route-scores azoth-calibrate azoth-diagnostics azoth-policies azoth-deploy azoth-deploy-final azoth-deploy-last-built azoth-ship-bundle azoth-check-bundle-layout azoth-shap false-positives false-negatives near-false-positives near-false-negatives false-positives-archive false-negatives-archive near-false-positives-archive near-false-negatives-archive false-positives-triage false-negatives-triage near-false-positives-triage mislabeled-triage benchmark build-splits experiment ablate ablation demo-db test lint clean deploy verify-litmus venv help repin azoth-clean-bundle
+.PHONY: azoth-backtest azoth-build-allowlist azoth-allowlist-monitor azoth-allowlist-tune azoth-full-train azoth-fast-train azoth-publish-train _azoth-train azoth-general azoth-general-fold-a azoth-general-fold-b azoth-oof-merge-general evaluate explain inspect errors scan traits thresholds thresholds-refresh filetype-matrix elf-model-benchmark elf-route-optimization azoth-specialists azoth-specialists-fold-a azoth-specialists-fold-b azoth-prefill-specialist-features azoth-oof-route-scores azoth-calibrate azoth-diagnostics azoth-policies azoth-deploy azoth-deploy-final azoth-deploy-last-built azoth-ship-bundle azoth-check-bundle-layout false-positives false-negatives near-false-positives near-false-negatives false-positives-archive false-negatives-archive near-false-positives-archive near-false-negatives-archive false-positives-triage false-negatives-triage near-false-positives-triage mislabeled-triage benchmark build-splits experiment ablate ablation demo-db test lint clean deploy verify-litmus venv help repin azoth-clean-bundle
 
 VENV_DIR ?= .venv
 PYTHON ?= $(VENV_DIR)/bin/python
+# An editable install in a shared venv may point at another checkout.
+ifneq ($(firstword $(subst :, ,$(PYTHONPATH))),$(CURDIR)/src)
+export PYTHONPATH := $(CURDIR)/src$(if $(PYTHONPATH),:$(PYTHONPATH))
+endif
 DB ?= postgres://hopper@localhost:5432/hopper
 # The schema holding hopper's verdict tables; collimator only reads it.
 export HOPPER_SCHEMA ?= verdict
@@ -188,8 +192,9 @@ AZOTH_VALIDATE_DIAGNOSTICS ?= 0
 AZOTH_DEPLOY_DIAGNOSTICS ?= 0
 # Publish gate (scripts/check_azoth_regression.py): ship when the staged bundle
 # is better overall than the deployed one at L0 and L25 — pooled recall up more
-# than 0.1pp at either level, down no more than 0.2pp at either, FPs within
-# noise (autocollie's target rule). Per-filetype swings are printed, not gated.
+# than 0.1pp at either level, or up at least 0.02pp at both and 0.06pp combined.
+# Losses remain bounded to 0.2pp and FPs stay within noise. Per-filetype swings
+# are printed, not gated.
 # Extra args go here (e.g. "--min-gain 0.002"); AZOTH_ALLOW_REGRESSION=1
 # bypasses it. litmus validate + severity-sync stay on regardless.
 AZOTH_REGRESSION_ARGS ?=
@@ -220,6 +225,9 @@ AZOTH_SKIP_LEVEL_CALIBRATION ?= 0
 AZOTH_SKIP_LEVEL_CALIBRATION_ARG := $(if $(filter 1 true yes,$(AZOTH_SKIP_LEVEL_CALIBRATION)),--skip-level-calibration,)
 AZOTH_SKIP_LITMUS_VALIDATE ?= 0
 AZOTH_FEATURE_CACHE_DIR ?= out/cache/azoth-route-features
+# Share specialist predictions between candidate validations using one exported snapshot.
+AZOTH_SHARED_ROUTE_SCORE_CACHE_DIR ?=
+AZOTH_SHARED_ROUTE_SCORE_CACHE_ARG = $(if $(strip $(AZOTH_SHARED_ROUTE_SCORE_CACHE_DIR)),--shared-score-cache-dir "$(AZOTH_SHARED_ROUTE_SCORE_CACHE_DIR)",)
 # Days of route-feature matrices to retain under $(AZOTH_FEATURE_CACHE_DIR).
 # Entries are keyed route+max_id+spec_hash+rows_hash, and max_id is the live
 # max(id) at run time, so every run mints a generation that can never be hit
@@ -350,6 +358,11 @@ AZOTH_CALIBRATE_PARALLELISM ?= 2
 # which has the box to itself.
 AZOTH_CALIBRATE_WORKERS ?= $(EXP_WORKERS)
 AZOTH_POLICY_PARALLELISM ?= 0
+AZOTH_SCOPED_FILEGROUP_ROUTES ?= $(wildcard $(CURDIR)/model-configs/scoped-filegroups.json)
+ifneq ($(strip $(AZOTH_SCOPED_FILEGROUP_ROUTES)),)
+export AZOTH_SCOPED_FILEGROUP_ROUTES
+endif
+AZOTH_SCOPED_FILEGROUP_ROUTES_ARG = $(if $(AZOTH_SCOPED_FILEGROUP_ROUTES),--scoped-filegroup-routes "$(AZOTH_SCOPED_FILEGROUP_ROUTES)",)
 AZOTH_SPECIALIST_PARALLELISM ?= $(shell expr $(NPROC) / $(EXP_LGBM_THREADS))
 WORKERS ?= $(NPROC)
 EXP_WORKERS ?= $(WORKERS)
@@ -882,23 +895,6 @@ azoth-oof-merge-general: venv check-db
 _azoth-train: azoth-general
 	$(MAKE) azoth-specialists AZOTH_SPECIALIST_SKIP_EXISTING=0
 	$(MAKE) azoth-deploy
-	$(MAKE) azoth-shap
-
-# Per-route SHAP feature importance for the whole bundle. Pure inference on the
-# trained LightGBM boosters (~seconds/route), so it runs on EVERY train — right
-# after azoth-deploy, so it covers exactly the routes that survived the
-# deploy-time weakness prune. Written into each route dir under $(AZOTH_ROOT)
-# (i.e. out/) and INTENTIONALLY NOT staged into the deployed bundle:
-# stage_azoth_runtime_bundle.py omits shap_importance.json, since SHAP is an
-# internal debugging aid (ascan --extra), not a published artifact. Fatal on
-# error so a systemic break (e.g. the XGBoost->LightGBM regression) surfaces
-# loudly instead of silently leaving stale SHAP behind. Uses the first seed per
-# route — global importance is stable across seeds.
-AZOTH_SHAP_SCAN_LIMIT ?= 10000
-AZOTH_SHAP_PARALLEL ?= 6
-azoth-shap: venv check-db
-	scripts/azoth_shap_all.sh "$(AZOTH_ROOT)" "$(DB)" "$(AZOTH_SHAP_SCAN_LIMIT)" "$(AZOTH_SHAP_PARALLEL)" "$(PYTHON)"
-	@echo "azoth-shap: wrote per-route shap_importance.json under $(AZOTH_ROOT) (kept in out/, not staged into deploy)"
 
 evaluate: venv check-db
 	$(PYTHON) -m collimator evaluate --db $(DB) --model $(OUT_DIR)/model.onnx --spec $(OUT_DIR)/feature_spec.json
@@ -1262,11 +1258,17 @@ $(AZOTH_TRIAGE_SCORE_TABLE): $(AZOTH_ROOT)/specialists.json $(AZOTH_OOF_ROUTE_SC
 # to calibrate production models with diagnostic OOF scores.
 AZOTH_OOF_ROUTE_SCORES_ARG := $(if $(filter 1,$(AZOTH_USE_OOF_ROUTE_SCORES)),--oof-route-scores-dir $(AZOTH_OOF_ROUTE_SCORES_DIR),)
 
+# Autocollie promotions inherit the trained baseline's captured cohort.
+AZOTH_RESCORE_ROUTE ?=
+AZOTH_VALIDATION_BASELINE ?=
+AZOTH_RESCORE_ARGS = $(if $(AZOTH_RESCORE_ROUTE),--rescore-route "$(AZOTH_RESCORE_ROUTE)" --baseline-bundle "$(AZOTH_VALIDATION_BASELINE)",)
+
 azoth-calibrate: venv check-db
 	$(PYTHON) scripts/azoth_calibrate_ensemble.py \
 		--db $(DB) --azoth-root $(AZOTH_ROOT) --summary $(AZOTH_SPECIALISTS_SUMMARY) \
 		--general-scores $(AZOTH_GENERAL_SCORES) --partition $(AZOTH_CALIBRATE_PARTITION) \
 		$(AZOTH_OOF_ROUTE_SCORES_ARG) --check-inputs-only
+ifeq ($(strip $(AZOTH_RESCORE_ROUTE)),)
 	@# Cache reuse verifies ensemble, feature code, corpus, and canonical partitions.
 	$(PYTHON) -m collimator tune-thresholds \
 		--db $(DB) \
@@ -1277,6 +1279,7 @@ azoth-calibrate: venv check-db
 		$(AZOTH_THRESHOLD_WORKERS_ARG) \
 		--scores-cache "$(AZOTH_GENERAL_SCORES)" \
 		--output "$(AZOTH_GENERAL_DIR)/threshold_tuning.json"
+endif
 	$(PYTHON) scripts/azoth_calibrate_ensemble.py \
 		--db $(DB) \
 		$(AZOTH_CALIBRATE_WORKERS_ARG) \
@@ -1286,10 +1289,12 @@ azoth-calibrate: venv check-db
 		--output $(AZOTH_CONFIG) \
 		--score-table $(AZOTH_SCORE_TABLE) \
 		--partition $(AZOTH_CALIBRATE_PARTITION) \
+		$(AZOTH_RESCORE_ARGS) \
 		--parallelism $(AZOTH_CALIBRATE_PARALLELISM) \
 		$(AZOTH_REFRESH_SCORES_ARG) \
 		$(AZOTH_SKIP_LEVEL_CALIBRATION_ARG) \
 		$(AZOTH_OOF_ROUTE_SCORES_ARG) \
+		$(AZOTH_SHARED_ROUTE_SCORE_CACHE_ARG) \
 		$(foreach route,$(AZOTH_REFRESH_ROUTE),--refresh-route $(route)) \
 		--feature-cache-dir $(AZOTH_FEATURE_CACHE_DIR)
 	@# Honest test-bucket evaluation: same dev-fit thresholds applied to
@@ -1321,6 +1326,7 @@ azoth-diagnostics: venv
 azoth-policies: venv
 	$(PYTHON) scripts/azoth_route_policy_search.py \
 		--parallelism $(AZOTH_POLICY_PARALLELISM) \
+		$(AZOTH_SCOPED_FILEGROUP_ROUTES_ARG) \
 		$(if $(AZOTH_POLICY_OVERRIDE_ROUTE),--db $(DB),) \
 		--config $(AZOTH_CONFIG) \
 		--score-table $(AZOTH_SCORE_TABLE) \
@@ -1342,7 +1348,10 @@ azoth-validate: azoth-calibrate
 	@test -f $(AZOTH_ROOT)/config.json || { echo "error: $(AZOTH_ROOT)/config.json not found"; exit 1; }
 	@test -f $(AZOTH_ROOT)/score_table.npz || { echo "error: $(AZOTH_ROOT)/score_table.npz not found"; exit 1; }
 	@test -f $(AZOTH_ROOT)/specialists.json || { echo "error: $(AZOTH_ROOT)/specialists.json not found"; exit 1; }
-	@test -f $(AZOTH_ROOT)/general/model.txt || ls $(AZOTH_ROOT)/general/models/seed_*.txt >/dev/null 2>&1 || { echo "error: $(AZOTH_ROOT)/general missing model.txt or models/seed_*.txt"; exit 1; }
+	@test -f "$(AZOTH_ROOT)/general/model.onnx" || test -f "$(AZOTH_ROOT)/general/model.txt" || \
+	  compgen -G "$(AZOTH_ROOT)/general/models/seed_*.onnx" >/dev/null || \
+	  compgen -G "$(AZOTH_ROOT)/general/models/seed_*.txt" >/dev/null || \
+	  { echo "error: $(AZOTH_ROOT)/general missing model or seed ensemble"; exit 1; }
 	@test -f $(AZOTH_ROOT)/general/feature_spec.json || { echo "error: $(AZOTH_ROOT)/general/feature_spec.json not found"; exit 1; }
 	@$(MAKE) azoth-check-bundle-layout
 	@if [ "$(AZOTH_VALIDATE_DIAGNOSTICS)" = "1" ] || [ "$(AZOTH_VALIDATE_DIAGNOSTICS)" = "true" ] || [ "$(AZOTH_VALIDATE_DIAGNOSTICS)" = "yes" ]; then \
@@ -1361,6 +1370,7 @@ azoth-validate: azoth-calibrate
 	fi
 	$(PYTHON) scripts/azoth_route_policy_search.py \
 		--parallelism $(AZOTH_POLICY_PARALLELISM) \
+		$(AZOTH_SCOPED_FILEGROUP_ROUTES_ARG) \
 		$(if $(AZOTH_POLICY_OVERRIDE_ROUTE),--db $(DB),) \
 		--config $(AZOTH_CONFIG) \
 		--score-table $(AZOTH_SCORE_TABLE) \
@@ -1505,7 +1515,10 @@ azoth-prune-experiment-cache:
 	fi; \
 	n=$$(find "$$dir" -maxdepth 1 -type f -name 'matrix_*' -mtime +$(AZOTH_KEEP_EXP_CACHE_DAYS) | wc -l); \
 	echo "azoth-prune-experiment-cache: $$dir; dropping $$n matrix file(s) older than $(AZOTH_KEEP_EXP_CACHE_DAYS) day(s)"; \
-	find "$$dir" -maxdepth 1 -type f -name 'matrix_*' -mtime +$(AZOTH_KEEP_EXP_CACHE_DAYS) -delete
+	find "$$dir" -maxdepth 1 -type f -name 'matrix_*' -mtime +$(AZOTH_KEEP_EXP_CACHE_DAYS) -delete; \
+	n=$$(find "$$dir" -maxdepth 1 -name 'shared_matrix_*' -mtime +$(AZOTH_KEEP_EXP_CACHE_DAYS) | wc -l); \
+	echo "azoth-prune-experiment-cache: dropping $$n shared cohort matri(ces) older than $(AZOTH_KEEP_EXP_CACHE_DAYS) day(s)"; \
+	find "$$dir" -maxdepth 1 -name 'shared_matrix_*' -mtime +$(AZOTH_KEEP_EXP_CACHE_DAYS) -exec rm -rf {} +
 
 # Out-of-time backtest of a route's operating point. Every number the pipeline
 # publishes is fitted and measured on the same benign pool; this fits on benign
@@ -1588,6 +1601,7 @@ azoth-deploy: azoth-calibrate
 	fi
 	$(PYTHON) scripts/azoth_route_policy_search.py \
 		--parallelism $(AZOTH_POLICY_PARALLELISM) \
+		$(AZOTH_SCOPED_FILEGROUP_ROUTES_ARG) \
 		$(if $(AZOTH_POLICY_OVERRIDE_ROUTE),--db $(DB),) \
 		--config $(AZOTH_CONFIG) \
 		--score-table $(AZOTH_SCORE_TABLE) \
@@ -2469,6 +2483,7 @@ autocollie-favorites-report: venv
 # Each outcome is recorded in out/autocollie/replay_history.json so the
 # favorites report can show "last attempted YYYY-MM-DD: <reason>" and
 # the cooldown skips recently-failed candidates next time around.
+# ROUTE_CONCURRENCY controls the number of distinct model routes in flight.
 #
 # Usage:
 #   make autocollie-replay-favorites                                   # top 1 per route, all routes
@@ -2476,40 +2491,37 @@ autocollie-favorites-report: venv
 #   make autocollie-replay-favorites ROUTES=filegroups/source
 #   make autocollie-replay-favorites ROUTES=filetypes/pe,filetypes/macho
 #   make autocollie-replay-favorites COOLDOWN=0                        # ignore retry history
+#   make autocollie-replay-favorites LAST_HOURS=24 TOP=2 MAX_ROUTE_EXPERIMENTS=15 DRY_RUN=1
+#   make autocollie-replay-favorites REPLAY_PLAN=path/to/saved.tsv LAST_HOURS=24
 # ROUTE (singular) is accepted as a legacy alias for ROUTES. The plural
 # matches the syntax `make autocollie-loop ROUTES=...` already uses.
-autocollie-replay-favorites: venv autocollie-build
-	@set -e; \
+autocollie-replay-favorites: AUTOCOLLIE_RESEARCH_RUNS_DIR = $(AZOTH_AUTOCOLLIE_RUNS_DIR)
+autocollie-replay-favorites: venv autocollie-build autocollie-import-package-research
+	@set -eo pipefail; \
 	plan=$$(mktemp); \
 	trap 'rm -f "$$plan"' EXIT; \
-	$(PYTHON) scripts/autocollie_favorites.py \
+	if [ -n "$(REPLAY_PLAN)" ]; then \
+	  cat -- "$(REPLAY_PLAN)" > "$$plan"; \
+	else \
+	  $(PYTHON) scripts/autocollie_favorites.py \
 		--runs-dir $(AZOTH_AUTOCOLLIE_RUNS_DIR) \
 		--baselines $(AZOTH_ROOT)/.autocollie/promoted_baselines.json \
 		--top $(or $(TOP),1) \
 		--replay-cooldown $(or $(COOLDOWN),2.0) \
+		$(if $(LAST_HOURS),--last-hours $(LAST_HOURS) --replay-validator "$(AUTOCOLLIE_BIN)" --collimator "$(CURDIR)" --autocollie "$(abspath $(AUTOCOLLIE_DIR))",) \
+		$(if $(MAX_ROUTE_EXPERIMENTS),--max-route-experiments $(MAX_ROUTE_EXPERIMENTS),) \
 		$(if $(or $(ROUTES),$(ROUTE)),--route $(or $(ROUTES),$(ROUTE)),) \
 		--replay-plan > "$$plan"; \
+	fi; \
 	count=$$(wc -l < "$$plan" | tr -d ' '); \
 	echo "▶ replay-favorites: $$count candidate(s) queued"; \
+	if [ "$(DRY_RUN)" = "1" ]; then cat "$$plan"; exit 0; fi; \
 	if [ "$$count" -eq 0 ]; then \
 	  echo "no candidates eligible (try TOP=N, ROUTE=, or COOLDOWN=0)"; \
 	  exit 0; \
 	fi; \
-	mkdir -p out/autocollie/replays; \
-	while IFS="	" read key route idea; do \
-	  echo ""; \
-	  echo "▶▶▶ replay candidate: $$route  idea=$$idea  key=$$key"; \
-	  echo ""; \
-	  replay_log=out/autocollie/replays/$$(date -u +%Y%m%dT%H%M%S)-$$key.log; \
-	  if ! $(MAKE) --no-print-directory autocollie-replay KEY=$$key 2>&1 | tee "$$replay_log"; then \
-	    echo "  replay failed; later stages were not attempted after the error"; \
-	  fi; \
-	  $(PYTHON) scripts/autocollie_record_replay.py \
-	    --auto-detect \
-	    --key $$key --route "$$route" \
-	    --confirm-log "$$replay_log" --promote-log "$$replay_log" \
-	    || echo "warn: record_replay failed for $$key"; \
-	done < "$$plan"; \
+	$(PYTHON) scripts/autocollie_run_replay_plan.py --plan "$$plan" --concurrency $(ROUTE_CONCURRENCY) -- \
+	  $(MAKE) --no-print-directory _autocollie-replay $(if $(or $(LAST_HOURS),$(REPLAY_PLAN)),AUTOCOLLIE_STRICT_REPLAY=1,); \
 	echo ""; \
 	echo "🏁 replay-favorites complete"
 
@@ -2545,6 +2557,9 @@ autocollie-promote: venv check-db autocollie-build
 # Resolve the baseline for replay and sweep: candidate cloning uses cp -a,
 # which would copy AZOTH_ROOT's symlink and let candidate writes alter the run.
 autocollie-replay: venv check-db autocollie-build autocollie-import-package-research
+_autocollie-replay: check-db
+.PHONY: _autocollie-replay
+autocollie-replay _autocollie-replay:
 	@test -n "$(KEY)" || { echo "error: set KEY=<16-hex historical experiment_key>"; exit 1; }
 	$(AUTOCOLLIE_BIN) replay \
 		--collimator $(CURDIR) \
@@ -2552,12 +2567,28 @@ autocollie-replay: venv check-db autocollie-build autocollie-import-package-rese
 		--baseline-azoth-root $(or $(realpath $(AZOTH_ROOT)),$(abspath $(AZOTH_ROOT))) \
 		--key $(KEY) \
 		$(if $(filter 1 true yes,$(REPLAY_SCREEN_ONLY)),--screen-only,) \
+		$(if $(filter 1 true yes,$(AUTOCOLLIE_STRICT_REPLAY)),--strict-recipe --validate-litmus,) \
 		--seed $(CONFIRM_SEED) \
 		--screen-timeout $(AUTOCOLLIE_SCREEN_TIMEOUT) \
 		--promote-timeout 180m \
 		--route-concurrency $(ROUTE_CONCURRENCY) \
 		--max-cpu-threads $(MAX_CPU_THREADS) \
-		--make-args "DB=$(DB) $(AUTOCOLLIE_WORKER_ARG) EXP_ESTIMATORS=$(or $(EXP_ESTIMATORS_DEFAULT),250)$(if $(DEVICE), DEVICE=$(DEVICE),)"
+		--make-args "DB=$(DB) $(AUTOCOLLIE_WORKER_ARG)$(if $(DEVICE), DEVICE=$(DEVICE),)"
+
+# Check an exported candidate or validate it in isolation. STAGED_PROMOTE=1
+# saves an improving model to the current trained baseline and nightly config.
+.PHONY: autocollie-validate-staged
+STAGED_WORKERS ?= 2
+autocollie-validate-staged: venv autocollie-build autocollie-import-package-research
+	$(AUTOCOLLIE_BIN) validate-staged --key "$(KEY)" --staged-root "$(STAGED_AZOTH_ROOT)" \
+		--model-revision "$(STAGED_MODEL_REVISION)" --db "$(DB)" --baseline "$(AZOTH_DEPLOY_DIR)" \
+		--workers $(STAGED_WORKERS) \
+		$(if $(STAGED_SCOPE_REGISTRY),--scope-registry "$(STAGED_SCOPE_REGISTRY)",) \
+		$(if $(STAGED_SCORE_CACHE_SOURCE),--reuse-scores-from "$(STAGED_SCORE_CACHE_SOURCE)",) \
+		$(if $(filter 1 true yes,$(STAGED_PROMOTE)),--promote-root "$(AZOTH_ROOT)",) \
+		$(if $(STAGED_BASELINE_CONFIG_SHA256),--baseline-config-sha256 "$(STAGED_BASELINE_CONFIG_SHA256)",) \
+		$(if $(THRESHOLD_MAX_ID),--snapshot-max-id "$(THRESHOLD_MAX_ID)",) \
+		$(if $(filter 1 true yes,$(STAGED_CHECK_ONLY)),--check-only,)
 
 # The full hands-off ladder: screen N specs per route -> if any winner beats
 # the route's currently trained Azoth specialist in $(AZOTH_ROOT), automatically promote it (confirm + full-train

@@ -56,7 +56,7 @@ def test_memory_budget_grows_and_drains_without_oversubmitting(monkeypatch, budg
     def wait(pending, *, timeout, return_when):
         nonlocal clock, headroom
         assert return_when == features.FIRST_COMPLETED
-        assert timeout == pytest.approx(30)
+        assert timeout == pytest.approx(features._WORKER_BUDGET_REFRESH_SECONDS)
         sizes.append(len(pending))
         if len(sizes) == 1:
             # No task completes during this interval. Recheck and grow even
@@ -135,7 +135,7 @@ def test_serial_recovery_waits_without_dropping_a_batch(monkeypatch, budget_env)
 
     def sleep(seconds):
         nonlocal recovered
-        assert seconds == 30
+        assert seconds == features._WORKER_BUDGET_REFRESH_SECONDS
         recovered = True
 
     def work(value):
@@ -184,7 +184,7 @@ def test_ordered_stall_reports_blocking_batch_and_completed_followers(monkeypatc
         calls += 1
         if calls == 1:
             pool.submitted[1][0].set_result(1)
-            clock += timeout
+            clock += features._ORDERED_STALL_LOG_SECONDS  # a stall long enough to report
             return set(), pending
         future = next(iter(pending))
         if not future.done():

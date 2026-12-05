@@ -4,16 +4,19 @@ import copy
 from contextlib import nullcontext
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import lightgbm as lgb
 import numpy as np
 import pytest
 import scipy.sparse as sp
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import azoth_calibrate_ensemble as calibrate
+import azoth_fit_package_findings as package_fit
 import azoth_oof_score as oof
 import azoth_policy_global_metrics as global_metrics
 import azoth_route_policy_eval as policy_eval
@@ -22,8 +25,43 @@ import azoth_stacker_experiment as stacker
 import convert_bundle_to_onnx as convert
 import stage_azoth_runtime_bundle as stage
 import validate_azoth_bundle as validate
-from collimator import bundle, cache_identity, export, features, model, model_bounds, policy, route_prune, train
+from collimator import bundle, cache_identity, data, export, features, model, model_bounds, policy, route_prune, train
 from collimator.thresholds import _inspect
+
+
+def test_package_report_augmentation_requires_distinct_training_archives(tmp_path):
+    known = "ab" * 32
+    record = json.dumps({"files": [{"sha": known}]}) + "\n"
+    path = tmp_path / "reports.jsonl"
+    path.write_text(record)
+    digests = []
+    assert list(package_fit.augmentation_reports((path,), {known: 1}, digests)) == [(json.loads(record), 1)]
+    assert digests == [hashlib.sha256(record.encode()).hexdigest()]
+    with pytest.raises(ValueError, match="outside the validated training rows"):
+        list(package_fit.augmentation_reports((path,), {"cd" * 32: 1}, []))
+    with pytest.raises(ValueError, match="duplicate archive augmentation"):
+        list(package_fit.augmentation_reports((path, path), {known: 1}, []))
+
+
+def test_package_training_seed_binds_native_model_and_feature_order(tmp_path):
+    names = ["script:file_count", "script:with_facts"]
+    spec = features.FeatureSpec.package_findings(names)
+    matrix = np.zeros((8, spec.total_features), dtype=np.float32)
+    matrix[:, -1] = np.arange(len(matrix))
+    original = lgb.train({"objective": "binary", "min_data_in_leaf": 1, "num_threads": 1, "verbosity": -1},
+                         lgb.Dataset(matrix, label=[0] * 4 + [1] * 4), num_boost_round=1)
+    package_fit.write_bundle(original, spec, tmp_path)
+    saved = package_fit.write_package_provenance(tmp_path)
+    seed, fingerprint = package_fit.load_training_seed(tmp_path, spec)
+    assert fingerprint == saved["native_model_sha256"]
+    np.testing.assert_array_equal(seed.predict(matrix), original.predict(matrix))
+
+    with pytest.raises(ValueError, match="different package feature layout"):
+        package_fit.load_training_seed(tmp_path, features.FeatureSpec.package_findings(names[::-1]))
+    with (tmp_path / "model.txt").open("a") as handle:
+        handle.write("\n")
+    with pytest.raises(ValueError, match="native seed does not match"):
+        package_fit.load_training_seed(tmp_path, spec)
 
 
 def test_calibration_fingerprints_preserve_selected_labels_order_and_missing_rows(monkeypatch):
@@ -624,7 +662,13 @@ def test_specialist_cache_invalidates_changed_row_positions(tmp_path, monkeypatc
     (tmp_path / "feature_spec.json").write_text("{}")
     monkeypatch.setattr(cache_identity, "database_revision", lambda p: "revision")
     monkeypatch.setattr(features.FeatureSpec, "load", lambda p: SimpleNamespace(total_features=1, standardized=False))
-    monkeypatch.setattr(calibrate, "_fetch_rows", lambda *a, **kw: [(1, 1), (2, 0)])
+    queried_partitions = []
+
+    def fetch_rows(_db, *, file_types, max_id, partitions):
+        queried_partitions.append(partitions)
+        return [(1, 1), (2, 0)]
+
+    monkeypatch.setattr(calibrate, "_fetch_rows", fetch_rows)
     calls = []
     monkeypatch.setattr(bundle.Ensemble, "load_bundle", lambda p: calls.append(p) or SimpleNamespace(
         predict_proba=lambda x: np.array([.7, .2], dtype=np.float32)))
@@ -633,7 +677,8 @@ def test_specialist_cache_invalidates_changed_row_positions(tmp_path, monkeypatc
     ]))
     route = {"output_dir": str(tmp_path), "route": "filetypes/vsix", "name": "vsix",
              "kind": "filetype", "file_types": ["vsix"]}
-    options = dict(max_id=2, workers=1, refresh=False, refresh_routes=set(), feature_cache_dir=None)
+    options = dict(max_id=2, workers=1, refresh=False, refresh_routes=set(), feature_cache_dir=None,
+                   score_partitions=("dev", "test"))
     for _ in range(2):
         result = calibrate._score_route("unused", route, row_index={1: 0, 2: 1}, **options)
         assert result["indices"].tolist() == [0, 1]
@@ -641,6 +686,93 @@ def test_specialist_cache_invalidates_changed_row_positions(tmp_path, monkeypatc
     result = calibrate._score_route("unused", route, row_index={1: 1, 2: 0}, **options)
     assert result["indices"].tolist() == [1, 0]
     assert len(calls) == 2
+    assert queried_partitions == [("dev", "test"), ("dev", "test")]
+
+
+def test_shared_score_context_binds_snapshot_roster_labels_and_partitions(monkeypatch):
+    db = "postgres://example/hopper"
+    labels = np.array([1, 0])
+    ids = np.array([10, 20])
+    monkeypatch.delenv(calibrate.SNAPSHOT_ENV, raising=False)
+    with pytest.raises(ValueError, match="live exported PostgreSQL snapshot"):
+        calibrate._shared_score_context(db, ids, labels, ("dev", "test"))
+    monkeypatch.setenv(calibrate.SNAPSHOT_ENV, "snapshot-a")
+    monkeypatch.setenv(calibrate.DATABASE_ENV, "postgres://different/hopper")
+    with pytest.raises(ValueError, match="this database"):
+        calibrate._shared_score_context(db, ids, labels, ("dev", "test"))
+    monkeypatch.setenv(calibrate.DATABASE_ENV, db)
+    checked = []
+    monkeypatch.setattr(cache_identity, "database_revision", lambda db: checked.append(db) or "revision")
+    reference = calibrate._shared_score_context(db, ids, labels, ("dev", "test"))
+    assert checked == [db]
+    assert reference == calibrate._shared_score_context(db, ids, labels, ("dev", "test"))
+    assert reference != calibrate._shared_score_context(db, ids[::-1], labels, ("dev", "test"))
+    assert reference != calibrate._shared_score_context(db, ids, labels[::-1], ("dev", "test"))
+    assert reference != calibrate._shared_score_context(db, ids, labels, ("dev",))
+    monkeypatch.setenv(calibrate.SNAPSHOT_ENV, "snapshot-b")
+    assert reference != calibrate._shared_score_context(db, ids, labels, ("dev", "test"))
+
+
+def test_shared_specialist_cache_reuses_only_matching_scores(tmp_path, monkeypatch):
+    db = "postgres://example/hopper"
+    shared = tmp_path / "shared"
+    first, second = tmp_path / "first", tmp_path / "second"
+    for directory in (first, second):
+        directory.mkdir()
+        (directory / "model.onnx").write_bytes(b"model")
+        (directory / "feature_spec.json").write_text("{}")
+    (second / "benchmark.json").write_text(json.dumps({"feature_env": {
+        calibrate.SNAPSHOT_ENV: "old-snapshot", calibrate.DATABASE_ENV: "old-database",
+        data.CORPUS_PASS_CACHE_ENV: "old-passes",
+    }}))
+    monkeypatch.setenv(calibrate.SNAPSHOT_ENV, "live-snapshot")
+    monkeypatch.setenv(calibrate.DATABASE_ENV, db)
+    monkeypatch.setenv(data.CORPUS_PASS_CACHE_ENV, "caller-passes")
+    monkeypatch.setattr(calibrate, "_capture_row_fingerprints", lambda *args: None)
+    monkeypatch.setattr(features.FeatureSpec, "load", lambda path: SimpleNamespace(total_features=1, standardized=False))
+    queries = []
+
+    def fetch(_db, *, file_types, max_id, partitions):
+        assert os.environ[calibrate.SNAPSHOT_ENV] == "live-snapshot"
+        assert os.environ[calibrate.DATABASE_ENV] == db
+        assert os.environ[data.CORPUS_PASS_CACHE_ENV] == ""
+        queries.append((tuple(file_types), max_id))
+        return [(10, 1), (20, 0)]
+
+    monkeypatch.setattr(calibrate, "_fetch_rows", fetch)
+    monkeypatch.setattr(features, "extract_labeled_from_db_batches", lambda *a, **kw: iter([
+        (sp.csr_matrix([[1], [0]], dtype=np.float32), np.array([1, 0])),
+    ]))
+
+    def load_model(path):
+        positive = .8 if (path / "model.onnx").read_bytes() == b"model" else .6
+        return SimpleNamespace(predict_proba=lambda x: np.array([positive, .2], dtype=np.float32))
+
+    monkeypatch.setattr(bundle.Ensemble, "load_bundle", load_model)
+    route = {"route": "filetypes/vsix", "name": "vsix", "kind": "filetype", "file_types": ["vsix"]}
+    options = dict(row_index={10: 1, 20: 0}, max_id=20, workers=1, refresh=False,
+                   refresh_routes=set(), feature_cache_dir=None, score_partitions=("dev",),
+                   cache_context="shared-snapshot-calibration-roster", shared_score_cache_dir=shared)
+
+    def score(directory, **overrides):
+        return calibrate._score_route(db, route | {"output_dir": str(directory)}, **(options | overrides))
+
+    original = score(first)
+    reused = score(second)
+    np.testing.assert_array_equal(original["probs"], reused["probs"])
+    assert reused["indices"].tolist() == [1, 0]
+    assert len(queries) == 1 and reused["output_dir"] == str(second)
+    assert (first / "calibration_scores.npz").read_bytes() == (second / "calibration_scores.npz").read_bytes()
+    assert os.environ[data.CORPUS_PASS_CACHE_ENV] == "caller-passes"
+
+    score(second, refresh=True)
+    assert len(queries) == 2
+    (second / "model.onnx").write_bytes(b"updated")
+    np.testing.assert_allclose(score(second)["probs"], [.6, .2])
+    assert len(queries) == 3
+    route["file_types"] = ["zip"]
+    score(second)
+    assert queries[-1] == (("zip",), 20) and len(queries) == 4
 
 
 @pytest.mark.parametrize('mutate_model', [False, True])

@@ -41,7 +41,7 @@ from collimator.autocollie_selection import (
     selection_record,
     write_selection_report,
 )
-from collimator.filegroups import FILE_GROUPS, TRAINED_GROUPS
+from collimator.filegroups import FILE_GROUPS, TRAINED_GROUPS, scoped_filegroup_filetypes
 from collimator.fit_resources import claim_oversize_admission, fit_wait_seconds, release_oversize_admission
 from collimator.memory import memory_shares
 
@@ -1189,7 +1189,8 @@ def _train_one(
         db_path,
         file_types=file_types,
         max_id=max_id,
-        min_score=data.MIN_SAMPLE_SCORE if kind == "filegroup" and filegroup_score_filter else None,
+        # A floor of 0 keeps every row; asking for it would only make the pass read every report.
+        min_score=data.sample_floor() if kind == "filegroup" and filegroup_score_filter else None,
         min_malware_score=min_malware_score,
     )
     train_ids_labels = _ids_labels(train_rows, test=False)
@@ -1610,6 +1611,9 @@ _DISCOVERY_THREADS = 6
 
 
 def _targets(args: argparse.Namespace) -> list[dict[str, Any]]:
+    filegroups = dict(DEPLOYMENT_GROUPS)
+    filegroups.update({route.split("/", 1)[1]: filetypes
+                       for route, filetypes in scoped_filegroup_filetypes().items()})
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=max(1, int(os.environ.get("AZOTH_DISCOVERY_THREADS", _DISCOVERY_THREADS))),
         thread_name_prefix="discovery",
@@ -1630,14 +1634,14 @@ def _targets(args: argparse.Namespace) -> list[dict[str, Any]]:
                 args.db,
                 file_types=file_types,
                 max_id=args.max_id,
-                min_score=data.MIN_SAMPLE_SCORE,
+                min_score=data.sample_floor(),
             )
-            for name, file_types in DEPLOYMENT_GROUPS.items()
+            for name, file_types in filegroups.items()
         }
         # Results are read in the original order, so the groups, their log
         # lines and the final list come out exactly as when run in sequence.
         groups: list[dict[str, Any]] = []
-        for name, file_types in DEPLOYMENT_GROUPS.items():
+        for name, file_types in filegroups.items():
             counts = count_futures[name].result()
             if counts["bad"] < args.min_bad or counts["good"] < args.min_good:
                 LOG.info(
@@ -1677,6 +1681,8 @@ def _pool_init(log_level: str) -> None:
     """Initialize logging in each worker. With fork start-method workers
     inherit handlers; with spawn they don't, so set up explicitly."""
     from collimator.profiling import initialize_worker
+    from collimator.worker_guard import exit_with_parent
+    exit_with_parent()
     initialize_worker()
     logging.basicConfig(
         level=getattr(logging, log_level.upper()),
@@ -1722,16 +1728,22 @@ def _train_target_worker(job: dict[str, Any]) -> dict[str, Any]:
 def _fit_in_own_process(job: dict[str, Any]) -> dict[str, Any]:
     """Pool entrypoint (max_tasks_per_child=1): one fit, plus its peak memory.
 
-    The peak is the largest RSS of this process and its descendants (the
-    extraction workers) summed, sampled every 2s for the life of the fit.
+    The peak is the largest RSS of this process plus its fixed slice of
+    extraction workers (the AZOTH_EXTRACT_WORKERS_MAX largest descendants),
+    sampled every 2s for the life of the fit. It sizes this route's slot in
+    the next run. Workers an elastic pool adds beyond the slice are admitted
+    against live memory as they start, so counting them here would reserve
+    them twice and run the next suite more serially (2026-12-04, 3% sample:
+    archives recorded 60 GB with its whole pool counted).
     """
     peak_kb = 0
     done = threading.Event()
+    slice_workers = max(1, int(os.environ.get("AZOTH_EXTRACT_WORKERS_MAX", "6")))
 
     def watch() -> None:
         nonlocal peak_kb
         while True:
-            peak_kb = max(peak_kb, _tree_rss_kb(os.getpid()))
+            peak_kb = max(peak_kb, _tree_rss_kb(os.getpid(), largest_descendants=slice_workers))
             if done.wait(2):
                 return
 
@@ -1745,20 +1757,30 @@ def _fit_in_own_process(job: dict[str, Any]) -> dict[str, Any]:
     return {**payload, "peak_mem_gb": peak_kb / 2**20}
 
 
-def _tree_rss_kb(pid: int) -> int:
-    """Summed RSS (KiB) of ``pid`` and all its descendants; vanished ones count 0."""
-    total, stack = 0, [pid]
+def _tree_rss_kb(pid: int, largest_descendants: int | None = None) -> int:
+    """Summed RSS (KiB) of ``pid`` and its descendants; vanished ones count 0.
+
+    With ``largest_descendants``, only that many of the largest descendants are added.
+    """
+    sizes, stack = [], [pid]
     while stack:
         p = stack.pop()
         try:
             with open(f"/proc/{p}/status") as status:
-                total += next(int(line.split()[1]) for line in status if line.startswith("VmRSS:"))
+                sizes.append(next(int(line.split()[1]) for line in status if line.startswith("VmRSS:")))
             for task in os.listdir(f"/proc/{p}/task"):
                 with open(f"/proc/{p}/task/{task}/children") as children:
                     stack.extend(int(child) for child in children.read().split())
         except (OSError, StopIteration, ValueError):
+            if p == pid:
+                return 0
             continue
-    return total
+    if not sizes:
+        return 0
+    own, descendants = sizes[0], sorted(sizes[1:], reverse=True)
+    if largest_descendants is not None:
+        descendants = descendants[:max(0, largest_descendants)]
+    return own + sum(descendants)
 
 
 def fit_mem_budget_gb() -> float | None:
@@ -2204,9 +2226,12 @@ def main() -> int:
     accepted_train, accepted_env, accepted_seeds = {}, {}, {}
     explicit_train = _parse_train_overrides(args.train_override)
     explicit_env = _parse_feature_envs(args.feature_env)
+    scoped_routes = scoped_filegroup_filetypes()
     for target in targets:
         route = _route_key_for_target(target)
         accepted = model_config.load(route)
+        if route in scoped_routes and accepted is None:
+            raise ValueError(f"{route}: scoped nightly training requires an accepted model configuration")
         if accepted is not None:
             if accepted.get('ensemble_seeds') is not None:
                 accepted_seeds[route] = accepted['ensemble_seeds']
@@ -2299,6 +2324,14 @@ def main() -> int:
         "each fit: %d extraction workers, up to %s LightGBM threads; up to %d fits at once",
         extract_workers, lgbm_threads or "all", args.parallelism,
     )
+    if args.workers and os.environ.get("AZOTH_ELASTIC_WORKERS", "1") == "1":
+        # A fit keeps its slice while siblings run, and takes more once memory, Postgres
+        # connections and idle CPU allow it, so the long routes use the whole box when
+        # they are the only ones left. Set before any fit process is spawned.
+        os.environ["COLLIMATOR_ELASTIC_WORKERS"] = "1"
+        os.environ["COLLIMATOR_ELASTIC_WORKERS_DSN"] = args.db
+        LOG.info("elastic extraction workers: on (a fit may grow past %d when resources allow)",
+                 extract_workers)
     fit_mem_file = args.fit_mem_file or Path("out/cache/fit-mem") / f"{args.output_root.name}.json"
     measured_mem = _load_fit_mem(fit_mem_file)
 

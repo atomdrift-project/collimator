@@ -14,6 +14,7 @@ Usage:
 
 Outcomes (free-form, but conventional values):
   promoted          — replay passed confirmation and publication gates
+  screened          — custom package refit completed its DEV assessment
   confirm-failed    — confirm rejected (seed-spread or PR_AUC regression)
   rejected          — promote ran but azoth-validate / regression check rejected
   error             — unexpected crash; reason captures the tail
@@ -22,9 +23,12 @@ Outcomes (free-form, but conventional values):
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+
+from collimator import bundle
 
 
 def detect_outcome_from_logs(
@@ -65,6 +69,10 @@ def detect_outcome_from_logs(
         if line.startswith("SKIP-PROMOTE:"):
             return ("rejected", line.strip())
 
+    for line in promote_text.splitlines():
+        if line.startswith("PACKAGE-REPLAY: original_key="):
+            return ("screened", line.strip())
+
     # Promote attempted — look for PASS or REJECTED in promote log.
     for line in promote_text.splitlines():
         if "=== promote " in line and ": PASS ===" in line:
@@ -89,7 +97,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--key", required=True)
     parser.add_argument("--outcome", default=None,
-                        choices=["promoted", "confirm-failed", "rejected",
+                        choices=["promoted", "screened", "confirm-failed", "rejected",
                                  "promote-failed", "error"],
                         help="Explicit outcome. Mutually exclusive with --auto-detect.")
     parser.add_argument("--auto-detect", action="store_true",
@@ -119,34 +127,25 @@ def main() -> int:
         return 2
 
     args.history.parent.mkdir(parents=True, exist_ok=True)
-    if args.history.is_file():
+    with args.history.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             data = json.loads(args.history.read_text())
         except (OSError, ValueError):
             data = {}
-    else:
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
-    attempts = data.setdefault("attempts", {})
-    entry = attempts.setdefault(args.key, {})
-    now = datetime.now(timezone.utc).isoformat()
-    entry["last_ts"] = now
-    entry["last_outcome"] = args.outcome
-    entry["last_reason"] = args.reason[:500]  # truncate; full reason in logs
-    if args.route:
-        entry["route"] = args.route
-    history = entry.setdefault("attempts", [])
-    history.append({
-        "ts": now,
-        "outcome": args.outcome,
-        "reason": args.reason[:500],
-    })
-    # Atomic write so a partial-write doesn't corrupt the file under
-    # concurrent replays.
-    tmp = args.history.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2))
-    tmp.replace(args.history)
+        if not isinstance(data, dict):
+            data = {}
+        attempts = data.setdefault("attempts", {})
+        entry = attempts.setdefault(args.key, {})
+        now = datetime.now(timezone.utc).isoformat()
+        entry["last_ts"] = now
+        entry["last_outcome"] = args.outcome
+        entry["last_reason"] = args.reason[:500]  # truncate; full reason in logs
+        if args.route:
+            entry["route"] = args.route
+        history = entry.setdefault("attempts", [])
+        history.append({"ts": now, "outcome": args.outcome, "reason": args.reason[:500]})
+        bundle.atomic_write_json(args.history, data)
     print(f"recorded {args.outcome} for {args.key[:16]} ({args.reason[:80]})")
     return 0
 

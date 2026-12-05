@@ -79,6 +79,7 @@ Feature groups:
 
 from __future__ import annotations
 
+from . import elastic_workers
 from .profiling import timed
 
 import collections
@@ -96,6 +97,7 @@ import re
 import shutil
 import subprocess
 import time
+import uuid
 import tempfile
 from collections import Counter, defaultdict
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
@@ -191,6 +193,7 @@ EXTENDED_KEYWORD_MODEL_ABI_VERSION = 23
 ENSEMBLE_AGGREGATION_SPEC_VERSION = 24
 PACKAGE_FINDINGS_SPEC_VERSION = 25
 PACKAGE_SHAPES_SPEC_VERSION = 26
+ADDITIVE_PACKAGE_SHAPES_SPEC_VERSION = 27
 PACKAGE_FINDINGS_BUCKETS = 1 << 15
 
 # Curated code metrics — covers binary, text, string, and PE analysis.
@@ -1993,23 +1996,39 @@ class FeatureSpec:
             total_features=len(names),
         )
 
-    def _validate_package_findings(self) -> None:
-        if not self.package_findings_v1:
-            return
-        if (
-            self.version < PACKAGE_FINDINGS_SPEC_VERSION
-            or self.standardized
-            or len(self.feature_names) != self.total_features
-            or self.total_features < PACKAGE_FINDINGS_BUCKETS
-            or any(name != f"package_findings:{i}"
-                   for i, name in enumerate(self.feature_names[:PACKAGE_FINDINGS_BUCKETS]))
-        ):
-            raise ValueError("package findings require the ordered v25 bucket layout without standardization")
-        shapes = self.feature_names[PACKAGE_FINDINGS_BUCKETS:]
+    def with_package_member_shapes(self, member_shapes: list[str]) -> FeatureSpec:
+        """Append package member measurements to an ordinary feature layout."""
+        if not member_shapes:
+            return self
+        if self.package_findings_v1 or self.standardized:
+            raise ValueError("appending package shapes requires an unstandardized ordinary layout")
+        names = self.feature_names + [f"package_shape:{name}" for name in member_shapes]
+        spec = replace(self, version=max(self.version, ADDITIVE_PACKAGE_SHAPES_SPEC_VERSION),
+                       feature_names=names, total_features=len(names))
+        spec._validate_package_layout()
+        return spec
+
+    def _validate_package_layout(self) -> None:
+        if self.package_findings_v1:
+            if (
+                self.version < PACKAGE_FINDINGS_SPEC_VERSION
+                or self.standardized
+                or len(self.feature_names) != self.total_features
+                or self.total_features < PACKAGE_FINDINGS_BUCKETS
+                or any(name != f"package_findings:{i}"
+                       for i, name in enumerate(self.feature_names[:PACKAGE_FINDINGS_BUCKETS]))
+            ):
+                raise ValueError("package findings require the ordered v25 bucket layout without standardization")
+            shapes = self.feature_names[PACKAGE_FINDINGS_BUCKETS:]
+            minimum = PACKAGE_SHAPES_SPEC_VERSION
+        else:
+            shapes = [name for name in self.feature_names if name.startswith("package_shape:")]
+            minimum = ADDITIVE_PACKAGE_SHAPES_SPEC_VERSION
         if shapes:
             valid = {f"package_shape:{name}" for name in package_shape_names()}
-            if self.version < PACKAGE_SHAPES_SPEC_VERSION or len(set(shapes)) != len(shapes) or not set(shapes) <= valid:
-                raise ValueError("package member shapes require unique supported columns in a v26 spec")
+            if (self.version < minimum or self.total_features != len(self.feature_names)
+                    or len(set(shapes)) != len(shapes) or not set(shapes) <= valid):
+                raise ValueError(f"package member shapes require unique supported columns in a v{minimum} spec or later")
 
     def with_ensemble_aggregation(self, aggregation: str) -> FeatureSpec:
         """Version the artifact so an older scanner cannot silently serve a median as a mean."""
@@ -2088,7 +2107,7 @@ class FeatureSpec:
         return presence, bigram, trigram
 
     def save(self, path: Path) -> None:
-        self._validate_package_findings()
+        self._validate_package_layout()
         path.parent.mkdir(parents=True, exist_ok=True)
         presence_vocab, bigram_vocab, trigram_vocab = self._litmus_offset_vocabs()
         # Records the exact emitted layout. Any prune/reorder changes it, so an
@@ -2207,7 +2226,7 @@ class FeatureSpec:
             ensemble_aggregation=aggregation,
             package_findings_v1=data.get("package_findings_v1", False),
         )
-        spec._validate_package_findings()
+        spec._validate_package_layout()
         return spec
 
 
@@ -3204,7 +3223,7 @@ class _ExtractContext:
     )
 
     def __init__(self, spec: FeatureSpec) -> None:
-        spec._validate_package_findings()
+        spec._validate_package_layout()
         self.package_findings_v1 = spec.package_findings_v1
         config = feature_config_from_env()
         self.blindfold = config.include_blindfold
@@ -3219,8 +3238,8 @@ class _ExtractContext:
         self.absolute_lookup = name_to_idx
         self.package_shape_slots = {
             name.removeprefix("package_shape:"): i
-            for i, name in enumerate(spec.feature_names[PACKAGE_FINDINGS_BUCKETS:], PACKAGE_FINDINGS_BUCKETS)
-        } if self.package_findings_v1 else {}
+            for i, name in enumerate(spec.feature_names) if name.startswith("package_shape:")
+        }
         self.metric_contract = None
         if spec.metric_transforms is not None:
             all_getters = {s: getter for table in (
@@ -5206,12 +5225,12 @@ def _extract_into(
     cluster_id: int = -1,
 ) -> None:
     """Extract features from a report into a pre-allocated vector."""
+    if ctx.package_shape_slots:
+        for name, value in package_member_shapes(report).items():
+            _assign(vec, ctx.package_shape_slots.get(name), value)
     if ctx.package_findings_v1:
         for index, value in package_finding_buckets(report).items():
             vec[index] = value
-        if ctx.package_shape_slots:
-            for name, value in package_member_shapes(report).items():
-                _assign(vec, ctx.package_shape_slots.get(name), value)
         return
     profile = report.get("fp")
     if profile is not None:
@@ -5461,6 +5480,18 @@ def _count_ngrams(paths, order, counts, family, document, benign_family="", *, n
     counts.increment_combinations(family, paths, order, document, benign_family, n=n)
 
 
+def _vocab_merge_ranges() -> int:
+    """Writers for RangedMerge: COLLIMATOR_VOCAB_MERGE_RANGES; 0 or 1 keeps the single writer.
+
+    Measured 2026-12-04 on 54 real archive shards (224M keys): single writer 581 s,
+    4 writers 128 s, 8 writers 97 s, 16 writers 82 s, identical counts.
+    """
+    try:
+        return max(0, int(os.getenv("COLLIMATOR_VOCAB_MERGE_RANGES", "16")))
+    except ValueError:
+        return 0
+
+
 @contextmanager
 def _vocabulary_counts(checkpoint_dir: Path | None = None):
     if checkpoint_dir is not None:
@@ -5473,12 +5504,18 @@ def _vocabulary_counts(checkpoint_dir: Path | None = None):
                 if (orphan.name.startswith(("workers-", "materialize-"))
                         and orphan.is_dir() and not orphan.is_symlink()):
                     shutil.rmtree(orphan)
+                elif orphan.name.startswith("range-") and orphan.is_file():
+                    orphan.unlink()  # an interrupted ranged merge's slices
             with tempfile.TemporaryDirectory(prefix="workers-", dir=checkpoint_dir.resolve()) as scratch:
                 with VocabularyCounts(str(checkpoint_dir / "counts.sqlite"), durable=True,
                                       resume=True, check_same_thread=False, cache_size_mib=256,
-                                      defer_signatures=True, materialize_workers=max(1, int(os.getenv(
-                                          "COLLIMATOR_VOCAB_REDUCE_WORKERS", "2"))),
-                                      materialize_merge_size=int(os.getenv("COLLIMATOR_VOCAB_MERGE_GROUP", "1"))) as counts:
+                                      defer_signatures=True, materialize_workers=_vocab_reduce_workers(),
+                                      materialize_merge_size=int(os.getenv("COLLIMATOR_VOCAB_MERGE_GROUP", "8"))) as counts:
+                    # Shards reach this file through RangedMerge and one final commit, with
+                    # their receipts: an interrupted count starts over, a finished one is
+                    # published and reused. COLLIMATOR_VOCAB_MERGE_RANGES=1 restores the
+                    # single writer and its per-shard commits.
+                    counts.merge_ranges = _vocab_merge_ranges()
                     yield counts, scratch
             if (checkpoint_dir / "feature_spec.json").is_file():
                 # The spec is sufficient for pass 2 and future retries. Keep
@@ -5493,13 +5530,12 @@ def _vocabulary_counts(checkpoint_dir: Path | None = None):
         # the parent queries it only after the thread has joined.
         with VocabularyCounts(str(Path(scratch) / "merged.sqlite"), durable=True,
                               check_same_thread=False, cache_size_mib=256, defer_signatures=True,
-                              materialize_workers=max(1, int(os.getenv(
-                                  "COLLIMATOR_VOCAB_REDUCE_WORKERS", "2"))),
-                              materialize_merge_size=int(os.getenv("COLLIMATOR_VOCAB_MERGE_GROUP", "1"))) as counts:
+                              materialize_workers=_vocab_reduce_workers(),
+                              materialize_merge_size=int(os.getenv("COLLIMATOR_VOCAB_MERGE_GROUP", "8"))) as counts:
             # Scratch is discarded on failure, so shards may be combined in parallel runs
-            # that are not durable. A checkpointed destination keeps one durable commit
-            # per shard, which is what lets an interrupted run resume.
+            # that are not durable.
             counts.tiered_merge = os.getenv("COLLIMATOR_VOCAB_TIERED_MERGE", "1") != "0"
+            counts.merge_ranges = _vocab_merge_ranges()
             yield counts, scratch
 
 
@@ -5512,9 +5548,21 @@ def _background_vocab_merges(counts):
 
     Scratch destinations use ``TieredMerge``: shards are combined in parallel sorted runs and
     the destination is built from the last few, instead of upserting every shard, one at a
-    time, into the growing destination (about 100k keys/s). A checkpointed destination keeps
-    the single durable writer. Either way every shard has been merged when the block exits.
+    time, into the growing destination. A checkpointed destination keeps the single durable
+    writer, which is also the faster of the two on shards with shared token ids (see
+    _vocabulary_counts). Either way every shard has been merged when the block exits.
     """
+    ranges = getattr(counts, "merge_ranges", 0)
+    if ranges > 1:
+        from .vocabulary import RangedMerge
+        merger = RangedMerge(counts, ranges=ranges)
+        try:
+            yield merger.add
+        except BaseException:
+            merger.abort()
+            raise
+        merger.finish()
+        return
     if getattr(counts, "tiered_merge", False):
         from .vocabulary import TieredMerge
         merger = TieredMerge(
@@ -5676,7 +5724,9 @@ class MetadataExtractionPool:
     def __enter__(self):
         if self.pool is not None:
             raise RuntimeError("metadata extraction pool is already open")
-        self._manager = _feature_worker_pool(self.n_workers)
+        # Recycled like every other extraction pool: an idle worker otherwise keeps its
+        # all-time peak resident, and the budget plans every worker at the largest one.
+        self._manager = _feature_worker_pool(self.n_workers, max_tasks_per_child=_extract_tasks_per_worker())
         self.pool = self._manager.__enter__()
         return self
 
@@ -5728,11 +5778,40 @@ def _cached_spec_context(spec_path: str) -> tuple["FeatureSpec", "_ExtractContex
     return cached
 
 
+@contextmanager
+def _job_feature_env(env):
+    """Extract one job under the feature settings its model was trained with.
+
+    ``env`` is a tuple of ``(name, value)`` pairs or None. Settings change feature values
+    even when the columns are the same, so a model scored under other settings sees
+    features it was not trained on (2026-12-04: 201 of 231 pdf test rows moved by more
+    than 0.01, mean 0.38).
+    """
+    if not env:
+        yield
+        return
+    previous = {name: os.environ.get(name) for name, _ in env}
+    try:
+        os.environ.update(env)
+        feature_config_from_env.cache_clear()
+        allowed_features.cache_clear()
+        yield
+    finally:
+        for name, value in previous.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        feature_config_from_env.cache_clear()
+        allowed_features.cache_clear()
+
+
 def _extract_multi_spec_db_batch_worker(args):
     """Fetch and decode one batch of rows once, then extract it under each job's spec.
 
     ``args`` is ``(dsn, batch_meta, jobs)`` with ``jobs`` a tuple of
-    ``(key, spec_path, n_features)``. Returns ``(kept_meta, results, stats)`` where
+    ``(key, spec_path, n_features)`` or ``(key, spec_path, n_features, feature_env)``;
+    a job's ``feature_env`` (see ``_job_feature_env``) applies to its extraction only. Returns ``(kept_meta, results, stats)`` where
     ``results`` is a list of ``(key, rows, cols, vals, labels, extract_sec)``. Every job
     sees the same decoded reports, so a row that several routes score is read from
     PostgreSQL and parsed once, not once per route.
@@ -5753,12 +5832,13 @@ def _extract_multi_spec_db_batch_worker(args):
     batch = [(reports_map[int(row[0])], int(row[4])) for row in kept_meta]
     results = []
     context_sec = 0.0
-    for key, spec_path, _n_features in jobs:
-        started = time.monotonic()
-        spec, context = _cached_spec_context(spec_path)
-        context_sec += time.monotonic() - started
-        started = time.monotonic()
-        rows, cols, vals, labels = _extract_batch_worker((0, batch, spec), context=context)
+    for key, spec_path, _n_features, *settings in jobs:
+        with _job_feature_env(settings[0] if settings else None):
+            started = time.monotonic()
+            spec, context = _cached_spec_context(spec_path)
+            context_sec += time.monotonic() - started
+            started = time.monotonic()
+            rows, cols, vals, labels = _extract_batch_worker((0, batch, spec), context=context)
         results.append((key, rows, cols, vals, labels, time.monotonic() - started))
     stats = {
         "rows": len(kept_meta),
@@ -5799,7 +5879,7 @@ def extract_labeled_metadata_multi_spec_unordered(
     def tasks() -> Iterator[tuple[Any, list[LabeledMetadata], tuple]]:
         for rows, jobs in groups:
             jobs = tuple(jobs)
-            for key, _path, n_features in jobs:
+            for key, _path, n_features, *_settings in jobs:
                 widths[key] = n_features
             for batch in _weighted_metadata_batches(rows, max_items=eff_batch_size, max_weight=max_batch_bytes):
                 yield db_path, batch, jobs
@@ -5846,12 +5926,47 @@ def _init_extract_worker(spec: FeatureSpec) -> None:
     _worker_ctx = _ExtractContext(spec)
 
 
+def _task_spec(spec: FeatureSpec | None) -> FeatureSpec:
+    """The spec a task runs with: its own, or the one its pool was initialized with.
+
+    A pool built by _extract_pool gives every worker the spec once. Tasks for such
+    a pool carry None: a large vocabulary is megabytes to pickle, and sending it
+    with each batch kept the parent's queue feeder busy while workers waited.
+    """
+    if spec is None:
+        spec = _worker_spec
+    if spec is None:
+        raise RuntimeError("extraction worker has no initialized feature spec")
+    return spec
+
+
 # Extraction parses reports into millions of small objects. pymalloc returns an
 # arena only once every block in it is free, and a few survivors pin most of
 # them, so an idle worker keeps its all-time peak resident (seen: 86 MB live,
 # 13 GB RSS). Recycling bounds that to the peak of its last N tasks. A task is
 # ~1s and a respawn ~1s, so 500 costs well under 1% of throughput.
 _EXTRACT_TASKS_PER_WORKER = 500
+
+
+def _vocab_reduce_workers() -> int:
+    """Expansion partition processes: COLLIMATOR_VOCAB_REDUCE_WORKERS, within free memory.
+
+    A partition process was measured under 2.3 GiB; it is planned at 3 and never fewer
+    than one runs, as the serial path would use that much anyway.
+    """
+    try:
+        wanted = max(1, int(os.getenv("COLLIMATOR_VOCAB_REDUCE_WORKERS", "8")))
+    except ValueError:
+        wanted = 2
+    return max(1, clamp_workers_to_available_ram(wanted, log_budget=False, per_worker_gb=3.0))
+
+
+def _extract_tasks_per_worker() -> int:
+    """Tasks a persistent scoring worker runs before it is replaced."""
+    try:
+        return max(1, int(os.getenv("COLLIMATOR_EXTRACT_TASKS_PER_WORKER", _EXTRACT_TASKS_PER_WORKER)))
+    except ValueError:
+        return _EXTRACT_TASKS_PER_WORKER
 # How many times one extraction may replace a pool whose worker died before it fails.
 _EXTRACT_POOL_RESTARTS = int(os.getenv("COLLIMATOR_EXTRACTION_POOL_RESTARTS", "3"))
 
@@ -5879,6 +5994,7 @@ def _extract_batch_worker(
 ) -> tuple[list[int], list[int], list[float], list[int]]:
     """Extract features from a batch of (item, label) pairs. CPU-only."""
     offset, batch, spec = args
+    spec = _task_spec(spec)
     ctx = context if context is not None else _context(spec)
     vec = np.zeros(spec.total_features, dtype=np.float32)
     rows: list[int] = []
@@ -5971,6 +6087,8 @@ def _tune_worker_gc() -> int | None:
 
 def _init_worker_oom(initializer: Callable | None, initargs: tuple) -> None:
     """Spawn-safe pool initializer: prefer this worker for the OOM killer, quiet its GC, then chain."""
+    from .worker_guard import exit_with_parent
+    exit_with_parent()
     _prefer_worker_for_oom_kill()
     _tune_worker_gc()
     if initializer is not None:
@@ -6014,6 +6132,8 @@ def _feature_worker_pool(
         ) as pool:
             yield pool
     finally:
+        from .fit_resources import release_extraction
+        release_extraction()  # a closed pool's workers will not grow
         for name, value in previous.items():
             if value is None:
                 os.environ.pop(name, None)
@@ -6107,8 +6227,22 @@ def _cgroup_anon_gb() -> float:
 def clamp_workers_to_available_ram(n_workers: int, *, log_budget: bool = True,
                                    allow_zero: bool = False, running: int = 0,
                                    per_worker_gb: float | None = None,
-                                   held_per_worker_gb: float = 0.0) -> int:
+                                   held_per_worker_gb: float = 0.0,
+                                   growth_gb: float | None = None,
+                                   ledger_key: str | None = None,
+                                   existing_workers: int = 0,
+                                   new_worker_gb: float | None = None,
+                                   settle: Callable[[int], int] | None = None) -> int:
     """Best-effort cap on the DB-fetch worker count from currently-available RAM.
+
+    ``growth_gb`` is what the running workers may still grow by, measured by
+    the caller (_ObservedWorkerMemory); without it every running worker is
+    assumed able to grow to ``per_worker_gb``. With ``ledger_key`` and a run
+    resource directory, free memory is not split by COLLIMATOR_MEM_SHARES:
+    the pool plans on all of it less the growth other pools have recorded, and
+    records its own (fit_resources.extraction_ledger). ``settle`` turns the
+    memory cap into the count actually admitted (an elastic budget may admit
+    fewer) before that is recorded.
 
     Each concurrent fetch worker opens its own postgres backend and holds a
     fetch/count buffer, so on a co-tenanted host (hopper + scan) launching the
@@ -6150,9 +6284,29 @@ def clamp_workers_to_available_ram(n_workers: int, *, log_budget: bool = True,
         return resolved  # non-Linux or unparseable /proc/meminfo: leave as requested
     per_worker = max(per_worker, 0.1)
     live = max(0, int(running))
-    free = headroom / shares - live * max(0.0, per_worker - max(0.0, held_per_worker_gb))
-    spare = math.floor(free / per_worker)  # negative when over committed
-    cap = max(0 if allow_zero else 1, live + spare)
+    growth = (max(0.0, float(growth_gb)) if growth_gb is not None
+              else live * max(0.0, per_worker - max(0.0, held_per_worker_gb)))
+    from .fit_resources import extraction_ledger
+    with extraction_ledger(ledger_key) as ledger:
+        if ledger is None:
+            free = headroom / shares - growth
+        else:
+            shares = 1
+            free = headroom - ledger.others_gb - growth
+        # A new worker is expected to hold what the pool's workers usually do.
+        spare = math.floor(free / (new_worker_gb if new_worker_gb else per_worker))  # negative when over committed
+        cap = max(0 if allow_zero else 1, live + spare)
+        if ledger is not None:
+            admitted = min(cap, resolved)
+            if settle is not None:
+                admitted = settle(cap)
+            # Processes that exist are already in ``growth``, busy or idle; only
+            # workers still to be started are booked, at what one usually holds.
+            ledger.commit(growth + max(0, admitted - max(live, existing_workers))
+                          * (new_worker_gb if new_worker_gb else per_worker))
+            return admitted
+    if settle is not None:
+        return settle(cap)
     share_note = f", shares={shares}" if shares > 1 else ""
     if cap < resolved:
         if log_budget:
@@ -6285,8 +6439,9 @@ def extract_stream_batches(
     """
     nw = resolve_worker_count(n_workers)
     eff_batch_size = batch_size if batch_size is not None and batch_size > 0 else _feature_batch_size(nw)
+    task_spec = None if nw > 1 else spec  # pooled workers already hold it
     batch_iter = (
-        (0, batch, spec)
+        (0, batch, task_spec)
         for _offset, batch in _enumerate_batches(report_labels, eff_batch_size)
     )
 
@@ -6344,8 +6499,9 @@ def extract_stream(
             vals.extend(b_vals)
             labels.extend(b_labels)
 
+    task_spec = None if nw > 1 else spec  # pooled workers already hold it
     batch_args = (
-        (offset, batch, spec)
+        (offset, batch, task_spec)
         for offset, batch in _enumerate_batches(report_labels, batch_size)
     )
 
@@ -6407,7 +6563,12 @@ def _bounded_iter(pool: ProcessPoolExecutor, fn, it: Iterable,
             pass
 
 
-_WORKER_BUDGET_REFRESH_SECONDS = 30.0
+# Workers fill in tens of seconds, so a budget older than that plans on memory
+# that is gone; 30 s also took 9 minutes to bring a cut pool back (2026-12-04).
+_WORKER_BUDGET_REFRESH_SECONDS = 10.0
+_ORDERED_STALL_LOG_SECONDS = 30.0
+_WORKER_SETTLE_SECONDS = 60.0
+_WORKER_MEAN_MARGIN = 1.15
 
 
 # Finished batches wait for an earlier one before they are handed back in order.
@@ -6452,6 +6613,7 @@ def _bounded_ordered_dynamic_iter(pool, fn, it, budget, *, describe=None):
     exhausted = False
     refresh_at = 0.0
     limit = 0
+    stall_logged_at = float("-inf")
 
     def held() -> int:
         total = 0
@@ -6494,7 +6656,12 @@ def _bounded_ordered_dynamic_iter(pool, fn, it, budget, *, describe=None):
             outstanding = [entry[0] for entry in pending if not entry[0].done()]
             done, _ = wait(outstanding, timeout=max(0, refresh_at - time.monotonic()),
                            return_when=FIRST_COMPLETED)
-            if not done and describe is not None:
+            # The budget is rechecked more often than a heavy batch takes; report a
+            # stall only once the head batch has waited as long as one is worth noting.
+            if (not done and describe is not None
+                    and time.monotonic() - pending[0][2] >= _ORDERED_STALL_LOG_SECONDS
+                    and time.monotonic() >= stall_logged_at + _ORDERED_STALL_LOG_SECONDS):
+                stall_logged_at = time.monotonic()
                 _log_extraction_wait(pending, limit, describe)
 
 
@@ -6554,7 +6721,8 @@ class _ObservedWorkerMemory:
 
     The estimate is the largest anonymous memory any worker has held, with a
     margin, decaying slowly so one outlier does not pin the budget for hours.
-    It never falls below ``floor_gb``. With nothing observable it is the
+    COLLIMATOR_MEM_WORKER_QUANTILE below 1 (scoring sets 0.9) plans on that quantile of
+    the workers instead, weighted with the largest. It never falls below ``floor_gb``. With nothing observable it is the
     configured COLLIMATOR_MEM_PER_WORKER_GB. Bounded fetches cap a worker near
     2 GiB, so the maximum is a safe thing to plan on.
     """
@@ -6563,6 +6731,16 @@ class _ObservedWorkerMemory:
         self.default_gb = float(os.getenv("COLLIMATOR_MEM_PER_WORKER_GB", "2"))
         self.floor_gb = float(os.getenv("COLLIMATOR_MEM_WORKER_FLOOR_GB", "1"))
         self.margin, self.decay, self.peak = margin, decay, 0.0
+        try:
+            self.quantile = min(1.0, max(0.5, float(os.getenv("COLLIMATOR_MEM_WORKER_QUANTILE", "1"))))
+        except ValueError:
+            self.quantile = 1.0
+        # What the running workers may still grow by (see estimate), and the
+        # name this pool records it under for other pools to read.
+        self.growth_gb: float | None = None
+        self.key = uuid.uuid4().hex[:12]
+        self.workers, self.typical_gb, self.mean_peak = 0, None, 0.0
+        self._first_seen: dict[int, float] = {}
 
     def estimate(self, pool) -> tuple[float, float]:
         """``(planning figure, mean now)`` per worker, both in GiB."""
@@ -6570,25 +6748,91 @@ class _ObservedWorkerMemory:
         held = [gb for gb in map(_worker_anon_gb, pids) if gb is not None]
         if not held:
             return self.default_gb, 0.0
+        # One booking per pool, however many passes run over it. Scoring reuses one pool
+        # for every unit; with a name per pass, each finished pass's booking stayed for
+        # 30 s and the pool counted it as another pool's (2026-12-04, 3% sample: up to
+        # 521 GiB booked for 42 workers holding 62 GiB, 33 of 41 passes started at 0 workers).
+        self.key = f"pool-{id(pool):x}"
+        self.mean_peak = max(self.mean_peak, getattr(pool, "_collimator_mean_peak", 0.0))
         self.peak = max(max(held), self.peak * self.decay)
-        return max(self.floor_gb, self.margin * self.peak), sum(held) / len(held)
+        plan = self.peak
+        if self.quantile < 1.0 and len(held) >= 8:
+            # A few workers on outsized inputs must not size the whole pool. Plan on the
+            # bulk, and on the share of workers above it reaching the largest seen.
+            bulk = sorted(held)[min(len(held) - 1, int(self.quantile * len(held)))]
+            plan = self.quantile * bulk + (1.0 - self.quantile) * self.peak
+        plan = max(self.floor_gb, self.margin * plan)
+        self.growth_gb = self._growth(pids, plan)
+        try:
+            pool._collimator_mean_peak = self.mean_peak   # the next pass starts from what this one saw
+        except AttributeError:
+            pass
+        return plan, sum(held) / len(held)
+
+    def _growth(self, pids, plan: float) -> float:
+        """GiB the running workers may still take.
+
+        Workers trade places as their inputs change, so what a pool holds is
+        about its worker count times the mean, not times the largest worker.
+        The target per worker is the highest mean the pool's settled workers
+        (older than _WORKER_SETTLE_SECONDS) have shown, with a margin; settled
+        workers are booked together up to it, young ones one by one. Only a
+        pool with no settled worker falls back to the planning figure.
+        Measured 2026-12-04: booking each worker up to 1.25x the largest ever
+        seen reserved 31.5 GiB for 28 workers holding 31.6 GiB (largest 1.73).
+        """
+        now = time.monotonic()
+        sizes = {pid: gb for pid in pids if (gb := _worker_anon_gb(pid)) is not None}
+        self._first_seen = {pid: self._first_seen.get(pid, now) for pid in sizes}
+        settled = [gb for pid, gb in sizes.items()
+                   if now - self._first_seen[pid] >= _WORKER_SETTLE_SECONDS]
+        young = [gb for pid, gb in sizes.items()
+                 if now - self._first_seen[pid] < _WORKER_SETTLE_SECONDS]
+        if settled:
+            self.mean_peak = max(self.mean_peak, sum(settled) / len(settled))
+        target = min(plan, _WORKER_MEAN_MARGIN * self.mean_peak) if self.mean_peak else plan
+        self.workers, self.typical_gb = len(sizes), target
+        return (max(0.0, len(settled) * target - sum(settled))
+                + sum(max(0.0, target - gb) for gb in young))
+
+
+def _pool_workers(n_workers: int) -> int:
+    """Processes a pool may grow to: the request, or the elastic ceiling when that is enabled."""
+    return max(n_workers, elastic_workers.pool_ceiling())
+
+
+def _admitted_workers(n_workers, elastic, *, running, per_worker, held, log_budget, memory=None):
+    """Workers to admit now: the fixed request, or the elastic budget bounded by live memory."""
+    observed = (dict(growth_gb=memory.growth_gb, ledger_key=memory.key,
+                     existing_workers=memory.workers, new_worker_gb=memory.typical_gb)
+                if memory is not None else {})
+    if elastic is None:
+        return clamp_workers_to_available_ram(n_workers, log_budget=log_budget, allow_zero=True,
+                                              running=running, per_worker_gb=per_worker,
+                                              held_per_worker_gb=held, **observed)
+    # Memory is asked about the whole ceiling, so the answer is how many workers it covers now.
+    return clamp_workers_to_available_ram(elastic.ceiling, log_budget=False, allow_zero=True,
+                                          running=running, per_worker_gb=per_worker,
+                                          held_per_worker_gb=held,
+                                          settle=lambda cap: elastic.update(cap, running), **observed)
 
 
 def _extraction_budget(n_workers):
     previous = None
     memory = _ObservedWorkerMemory()
+    elastic = elastic_workers.ElasticBudget.maybe(n_workers)
 
     def budget(running=0, pool=None):
         nonlocal previous
         per_worker, held = memory.estimate(pool) if pool is not None else (None, 0.0)
-        current = clamp_workers_to_available_ram(n_workers, log_budget=previous is None,
-                                                 allow_zero=True, running=running,
-                                                 per_worker_gb=per_worker,
-                                                 held_per_worker_gb=held)
+        current = _admitted_workers(n_workers, elastic, running=running, per_worker=per_worker,
+                                    held=held, log_budget=previous is None,
+                                    memory=memory if pool is not None else None)
         if current != previous:
             log.info('extraction worker budget: %s -> %d/%d; preserving row order '
                      '(%d running, %.2f GiB per worker)',
-                     previous if previous is not None else 'initial', current, n_workers,
+                     previous if previous is not None else 'initial', current,
+                     elastic.ceiling if elastic else n_workers,
                      running, per_worker if per_worker is not None else memory.default_gb)
             previous = current
         return current
@@ -6630,18 +6874,23 @@ def _bounded_unordered_iter(
             yield future.result()
 
 
-def _memory_budgeted_unordered_iter(pool, fn, it, *, n_workers: int) -> Iterator:
+def _memory_budgeted_unordered_iter(pool, fn, it, *, n_workers: int,
+                                    elastic: bool = False) -> Iterator:
+    """Run ``fn`` over ``it``; ``elastic`` lets the pool grow past ``n_workers`` (see elastic_workers).
+
+    The pool must have been created with ``_pool_workers(n_workers)`` for growth to take effect.
+    """
     previous = None
     memory = _ObservedWorkerMemory()
+    grower = elastic_workers.ElasticBudget.maybe(n_workers) if elastic else None
 
     def budget(running=0, pool=None):
         nonlocal previous
         per_worker, held = memory.estimate(pool) if pool is not None else (None, 0.0)
-        admitted = clamp_workers_to_available_ram(n_workers, log_budget=previous is None,
-                                                  allow_zero=True, running=running,
-                                                  per_worker_gb=per_worker,
-                                                  held_per_worker_gb=held)
-        if os.getenv("COLLIMATOR_SPLIT_WORKERS_BY_SHARES") == "1":
+        admitted = _admitted_workers(n_workers, grower, running=running, per_worker=per_worker,
+                                     held=held, log_budget=previous is None,
+                                     memory=memory if pool is not None else None)
+        if grower is None and os.getenv("COLLIMATOR_SPLIT_WORKERS_BY_SHARES") == "1":
             # Concurrent stages (OOF merge: general scores beside route scores) share one
             # Postgres, and throughput stops rising near 36-48 fetch workers in total, so
             # each takes its share of the ceiling while a sibling runs and the whole of
@@ -6650,7 +6899,8 @@ def _memory_budgeted_unordered_iter(pool, fn, it, *, n_workers: int) -> Iterator
         if admitted != previous:
             log.info("worker budget: %s -> %d/%d workers; rechecking every %.0fs "
                      "(%d running, %.2f GiB per worker)",
-                     previous if previous is not None else "initial", admitted, n_workers,
+                     previous if previous is not None else "initial", admitted,
+                     grower.ceiling if grower else n_workers,
                      _WORKER_BUDGET_REFRESH_SECONDS, running,
                      per_worker if per_worker is not None else memory.default_gb)
             previous = admitted
@@ -6688,6 +6938,7 @@ def _extract_partitioned_batch_worker(
     numbering note below).
     """
     _train_offset, _test_offset, batch, spec = args
+    spec = _task_spec(spec)
     ctx = _context(spec)
     vec = np.zeros(spec.total_features, dtype=np.float32)
 
@@ -6808,6 +7059,7 @@ def _extract_partitioned_db_batch_worker(
     from . import data  # noqa: PLC0415 — deferred to avoid circular import in workers
 
     train_offset, test_offset, dsn, batch_ids, spec, *capture = args
+    spec = _task_spec(spec)
     ids = [rid for rid, _l, _t in batch_ids]
     found: set[int] = set()
     if capture and capture[0]:
@@ -7025,7 +7277,7 @@ def extract_labeled_from_db_batches(
         while True:
             remaining = row_ids_labels[handed_back * eff_batch_size:]
             try:
-                with _extract_pool(nw, spec) as pool:
+                with _extract_pool(_pool_workers(nw), spec) as pool:
                     tasks = ((db_path, batch, None) for batch in _batched(remaining, eff_batch_size))
                     for matrix, labels, kept in _bounded_ordered_dynamic_iter(
                         pool, _extract_labeled_db_csr_worker, tasks, _extraction_budget(nw),
@@ -7918,10 +8170,10 @@ def _count_vocab_rows(db_path, row_ids_labels, n_workers, counts, scratch):
 
     if nw > 1:
         with _background_vocab_merges(counts) as merge:
-            with _feature_worker_pool(nw) as pool:
+            with _feature_worker_pool(_pool_workers(nw)) as pool:
                 for res, sealed, n_rows in _memory_budgeted_unordered_iter(
                     pool, _vocab_labeled_db_shard_worker, batch_args,
-                    n_workers=nw,
+                    n_workers=nw, elastic=True,
                 ):
                     _merge_batch(*res, n_rows=n_rows)
                     if sealed:
@@ -8051,9 +8303,10 @@ def _count_benign_prevalence(db_path, benign_ids, nw, counts, scratch, source, p
                 if f"{prefix}:{i}" not in done)
         pending, merged = {}, set()
         with _background_vocab_merges(counts) as merge:
-            with _feature_worker_pool(nw, initializer=_init_trigram_candidates, initargs=(source,)) as pool:
+            with _feature_worker_pool(_pool_workers(nw), initializer=_init_trigram_candidates,
+                                      initargs=(source,)) as pool:
                 for result, sealed in _memory_budgeted_unordered_iter(
-                    pool, _vocab_benign_trigram_shard_worker, args, n_workers=nw,
+                    pool, _vocab_benign_trigram_shard_worker, args, n_workers=nw, elastic=True,
                 ):
                     if result.path not in merged:
                         pending[result.path] = result
@@ -8583,8 +8836,9 @@ def extract_partitioned_from_db(
     # Sort to ensure predictable row assignment if needed (not strictly required for sparse).
     mixed_ids.sort(key=lambda x: x[0])
 
+    task_spec = None if nw > 1 else spec  # pooled workers already hold it
     batch_args = (
-        (train_offset, test_offset, db_path, batch, spec, identity is not None)
+        (train_offset, test_offset, db_path, batch, task_spec, identity is not None)
         for train_offset, test_offset, batch in _enumerate_partitioned_batches(
             mixed_ids,
             batch_size,
@@ -8616,12 +8870,14 @@ def extract_partitioned_from_db(
             train_row_ids=np.frombuffer(train_ids, dtype=np.int64),
             test_row_ids=np.frombuffer(test_ids, dtype=np.int64),
             test_row_digests=evaluation_digest_prefixes(bytes(test_digests), len(test_ids)),
+            # The full digests let a caller hash the revision of any subset of rows.
+            test_digests=bytes(test_digests),
             evaluation_revision=revision.hexdigest(),
         )
         return matrices
 
     if nw > 1:
-        with _extract_pool(nw, spec) as pool:
+        with _extract_pool(_pool_workers(nw), spec) as pool:
             results = _bounded_iter(pool, _extract_partitioned_db_batch_worker, batch_args,
                                     max_inflight=_extraction_budget(nw))
             return assemble(results)

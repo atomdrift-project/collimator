@@ -39,18 +39,20 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 from collimator import data as cdata  # noqa: E402
-from collimator.filegroups import FILE_GROUPS  # noqa: E402
+from collimator.filegroups import FILE_GROUPS, scoped_filegroup_filetypes  # noqa: E402
 
 
 def _filetypes_for_route(route: str, bundle_root: Path) -> list[str] | None:
-    """``filetypes/X`` → X and stored aliases; ``filegroups/X`` → filefacts'
+    """``filetypes/X`` → X and its runtime spellings; ``filegroups/X`` → filefacts'
     group X, or for a group filefacts no longer has, its members in the
     bundle's filetype_to_group; ``general`` → None (means all)."""
     if route == "general":
         return None
     if route.startswith("filetypes/"):
-        return list(cdata.expand_filetype_aliases((route.split("/", 1)[1],)))
+        return list(cdata.expand_route_filetypes((route.split("/", 1)[1],)))
     if route.startswith("filegroups/"):
+        if filetypes := scoped_filegroup_filetypes().get(route):
+            return list(filetypes)
         group = route.split("/", 1)[1]
         if group in FILE_GROUPS:
             return list(cdata.expand_filetype_aliases(FILE_GROUPS[group]))

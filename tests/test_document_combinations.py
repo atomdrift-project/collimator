@@ -73,6 +73,28 @@ def test_flush_windows_and_buffer_limits_do_not_change_the_totals(monkeypatch):
     assert _bulk(documents, 3) == expected
 
 
+def test_large_document_waits_for_new_keys_before_reducing_again(monkeypatch):
+    import numpy as np
+
+    first = tuple(f"first/{i}" for i in range(7))
+    following = [(first[0], first[1], f"later/{i}") for i in range(8)]
+    documents = [(1, [first, *following])]
+    expected = _reference(documents, 3)
+    monkeypatch.setattr(vocabulary, "_BULK_DOCUMENT_KEYS", 10)
+    reductions = []
+    unique = np.unique
+
+    def track_unique(keys, **kwargs):
+        reductions.append(len(keys))
+        return unique(keys, **kwargs)
+
+    monkeypatch.setattr(np, "unique", track_unique)
+    with VocabularyCounts("") as counts:
+        counts.increment_document_combinations("trigram", documents[0][1], 3, 1)
+        assert reductions == [35, 43]
+        assert _named(counts) == expected
+
+
 def test_bulk_and_per_key_paths_can_be_mixed_for_different_documents():
     documents = _random_documents(5, n_documents=30)
     expected = _reference(documents, 3)

@@ -41,3 +41,6 @@ Rejected before run:
 
 </details>
 
+## December 3 L25 campaign
+
+On the refreshed Plist dev set, the retained score and primary score caught the same two of four malware samples at one FP each among 12,663 benign files. Their fixed equal-logit average caught all four at zero FPs. The dev-locked cutoffs produced zero FPs for all three scores on 421 previously unscored benign SHA-test files. That set had zero malware. On the published SHA-test roster, rescored on one current report snapshot, the locked blend and both component cutoffs each caught one of two malware and made one FP among 12,251 benign files. The blend remains in research and the component keeps its existing routing role. Zero fits used. [Frozen cutoff](../../out/experiments/l25-campaign-20261203/plist/locked_blend/policy-lock.json) · [Benign test](../../out/experiments/l25-campaign-20261203/plist/locked_blend/test-result.json) · [Archived test replay](../../out/experiments/l25-campaign-20261203/plist/locked_blend/archived-test-result.json)

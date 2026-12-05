@@ -69,10 +69,10 @@ OOMPolicy=stop
 Restart=on-abnormal
 RestartSec=300
 # Bound growth after admission, including child processes and swap. The last
-# full-corpus run exceeded 112G during holdout preparation. Allow 160G on
+# full-corpus run exceeded 112G during holdout preparation. Allow 172G on
 # the co-tenanted 251G host; MemoryHigh applies reclaim before the hard cap.
-MemoryHigh=156G
-MemoryMax=160G
+MemoryHigh=168G
+MemoryMax=172G
 MemorySwapMax=16G
 EOF
 

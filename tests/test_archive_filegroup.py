@@ -8,14 +8,16 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import azoth_calibrate_ensemble as calibrate  # noqa: E402
+import azoth_score_deployed as baseline  # noqa: E402
 import azoth_specialist_suite as suite  # noqa: E402
 import route_sample_counts as counts  # noqa: E402
-from collimator import data  # noqa: E402
+from collimator import data, features  # noqa: E402
 from collimator.demo import create_demo_db  # noqa: E402
 from collimator.experiment import _route_file_types, sample_partitioned_reports  # noqa: E402
 from collimator.filegroups import FILE_GROUPS  # noqa: E402
@@ -80,3 +82,74 @@ def test_archive_pool_includes_legacy_rows_and_excludes_wrappers(tmp_path):
     coverage = counts._filetypes_for_route("filegroups/archives", tmp_path / "absent-bundle")
     totals = counts._count_labeled(str(db_path), coverage)
     assert totals["malware"] + totals["benign"] == len(archive_rows)
+
+
+def test_tar_screen_and_deployed_baseline_share_runtime_coverage(tmp_path, monkeypatch):
+    db_path = tmp_path / "tar.db"
+    create_demo_db(db_path, n_benign=40, n_malware=40, seed=7)
+    route = "filetypes/tar"
+    archive_types = {"tar", "tgz", "tar.gz", "tar.bz2", "tar.xz", "tar.zst"}
+    stored_types = sorted(archive_types | {"gz", "xz", "python_sdist", "zip"})
+    with sqlite3.connect(db_path) as conn:
+        ids = [row[0] for row in conn.execute("SELECT id FROM samples ORDER BY id")]
+        conn.executemany("UPDATE samples SET file_type=? WHERE id=?", [
+            (stored_types[i % len(stored_types)], rid) for i, rid in enumerate(ids)
+        ])
+        rows = [(rid, sha) for rid, sha, kind in conn.execute(
+            "SELECT id, lower(hex(sha256)), file_type FROM samples"
+        ) if kind in archive_types]
+    sampled = sample_partitioned_reports(db_path, train_samples=0, route_file_types=_route_file_types(route))
+    assert {row.row_id for row in sampled.train_samples + sampled.test_samples} == {
+        rid for rid, sha in rows if data.partition_of(sha) != "test"
+    }
+    scope = baseline._file_types_for_route(route, tmp_path, tmp_path)
+    assert set(scope) == set(counts._filetypes_for_route(route, tmp_path)) == archive_types
+    expected_test = {rid for rid, sha in rows if data.partition_of(sha) == "test"}
+    assert set(baseline._test_partition_row_ids(str(db_path), scope)) == expected_test
+
+    route_dir = tmp_path / route
+    route_dir.mkdir(parents=True)
+    (route_dir / "model.onnx").write_bytes(b"mock TAR model")
+    features.FeatureSpec().save(route_dir / "feature_spec.json")
+    extracted = []
+
+    def predict(*, route_dir, db_path, row_ids, workers):
+        extracted.append(set(row_ids))
+        return np.full(len(row_ids), 0.5, dtype=np.float32)
+
+    monkeypatch.setattr(baseline, "_extract_and_predict", predict)
+    argv = ["azoth_score_deployed", "--db", str(db_path), "--route", route,
+            "--deploy-root", str(tmp_path), "--cache-root", str(tmp_path / "scores"),
+            "--output", str(tmp_path / "baseline.json")]
+    monkeypatch.setattr(sys, "argv", argv + ["--file-type", "tar"])
+    assert baseline.main() == 0
+    monkeypatch.setattr(sys, "argv", argv)
+    assert baseline.main() == 0
+    assert extracted[0] < expected_test
+    assert extracted[1:] == [expected_test]
+
+
+def test_registered_filegroup_has_the_same_screen_train_and_baseline_scope(tmp_path, monkeypatch):
+    route = "filegroups/archive_recovery"
+    registry = tmp_path / "scoped-filegroups.json"
+    registry.write_text(json.dumps({"tar": [route], "zip": [route]}))
+    monkeypatch.setenv("AZOTH_SCOPED_FILEGROUP_ROUTES", str(registry))
+    expected = set(data.expand_route_filetypes(("tar", "zip")))
+
+    def count(_db, *, file_types, **_options):
+        if set(file_types) == expected:
+            return {"bad": 110, "good": 120, "total": 230}
+        return {"bad": 0, "good": 0, "total": 0}
+
+    monkeypatch.setattr(suite, "_count_rows", count)
+    monkeypatch.setattr(suite, "_eligible_filetypes", lambda *_args, **_kwargs: [])
+    targets = suite._targets(SimpleNamespace(db="unused", max_id=0, min_bad=50, min_good=50,
+                                             only=["archive_recovery"]))
+    assert [target["name"] for target in targets] == ["archive_recovery"]
+    assert set(targets[0]["file_types"]) == expected
+    assert set(_route_file_types(route)) == expected
+    assert set(counts._filetypes_for_route(route, tmp_path)) == expected
+    assert set(baseline._file_types_for_route(route, tmp_path, tmp_path)) == expected
+    monkeypatch.delenv("AZOTH_SCOPED_FILEGROUP_ROUTES")
+    with pytest.raises(ValueError, match="unknown experiment filegroup"):
+        _route_file_types(route)

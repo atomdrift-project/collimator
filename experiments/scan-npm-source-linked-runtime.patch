@@ -1,0 +1,542 @@
+diff --git a/src/bin/package_member_scores.rs b/src/bin/package_member_scores.rs
+--- a/src/bin/package_member_scores.rs
++++ b/src/bin/package_member_scores.rs
+@@ -14,6 +14,7 @@
+         .context("expected a model directory")?;
+     let input = std::io::stdin().lock();
+     let mut output = std::io::BufWriter::new(std::io::stdout().lock());
++    let linked = std::env::args().any(|argument| argument == "--source-linked");
+     if std::env::args().any(|argument| argument == "--pre-scored") {
+         #[derive(serde::Deserialize)]
+         struct Stored {
+@@ -25,7 +26,11 @@
+             let value: Stored = serde_json::from_str(&line?)?;
+             let report: CompactReport = serde_json::from_slice(&std::fs::read(value.path)?)?;
+             let root = report.files.first().context("report has no root")?;
+-            let vector = Model::package_pool_vector(&report, &value.members);
++            let vector = if linked {
++                Model::npm_source_linked_vector(&report, &value.members)
++            } else {
++                Model::package_pool_vector(&report, &value.members)
++            };
+             let sparse = vector
+                 .into_iter()
+                 .enumerate()
+@@ -62,7 +67,12 @@
+         };
+         let mut row = json!({"sha256": root.sha, "members": members, "root": scores});
+         if pool_vector {
+-            row["pool_vector"] = json!(Model::package_pool_vector(&report, &members));
++            if linked {
++                row["source_linked_vector"] =
++                    json!(Model::npm_source_linked_vector(&report, &members));
++            } else {
++                row["pool_vector"] = json!(Model::package_pool_vector(&report, &members));
++            }
+         }
+         serde_json::to_writer(&mut output, &row)?;
+         output.write_all(b"\n")?;
+diff --git a/src/engine/pipeline.rs b/src/engine/pipeline.rs
+--- a/src/engine/pipeline.rs
++++ b/src/engine/pipeline.rs
+@@ -895,22 +895,22 @@
+         members.insert(ef.id, ef);
+     }
+ 
+-    if !fetched
+-        && let Some((score, candidate)) = model.npm_package_score(
++    if !fetched {
++        for (score, candidate) in model.npm_package_scores(
+             compact,
+             members
+                 .iter()
+                 .map(|(&id, member)| (id as u32, member.model_scores.as_slice())),
+-        )?
+-    {
+-        model_scores.push(score);
+-        if let Some(candidate) = candidate {
+-            if candidate.class == Classification::Hostile {
+-                if decision_outranks(&candidate, &decision) {
+-                    decision = candidate;
++        )? {
++            model_scores.push(score);
++            if let Some(candidate) = candidate {
++                if candidate.class == Classification::Hostile {
++                    if decision_outranks(&candidate, &decision) {
++                        decision = candidate;
++                    }
++                } else if !matches!(decision.level, Level::At(level) if level <= 25) {
++                    decision.level = candidate.level;
+                 }
+-            } else if !matches!(decision.level, Level::At(level) if level <= 25) {
+-                decision.level = candidate.level;
+             }
+         }
+     }
+diff --git a/src/features/package_pool.rs b/src/features/package_pool.rs
+--- a/src/features/package_pool.rs
++++ b/src/features/package_pool.rs
+@@ -1,7 +1,7 @@
+-//! Feature assembly for the npm package member-pooling model (v1).
++//! Feature assembly for npm package models that use member scores.
+ 
+ use std::cmp::Reverse;
+-use std::collections::HashMap;
++use std::collections::{BTreeSet, HashMap};
+ 
+ use cleave::types::{CompactFile, CompactReport};
+ 
+@@ -74,13 +74,18 @@
+         }
+     }
+ 
+-    fn into_vector(self) -> Vec<f32> {
++    fn vector(&self) -> Vec<f32> {
+         let mut vector = vec![0.0; WIDTH];
+-        for (key, value) in self.values {
+-            vector[slot(&key)] += value as f32;
++        for (key, value) in &self.values {
++            vector[slot(key)] += *value as f32;
+         }
+         vector
+     }
++}
++
++fn short_probability(score: f32) -> f64 {
++    // The trainer reads the short f32 decimals in serialized RouteScores.
++    score.to_string().parse().unwrap_or(f64::from(score))
+ }
+ 
+ fn language(kind: &str) -> bool {
+@@ -294,7 +299,7 @@
+             if let Some(score) = score {
+                 // Values in the Python inputs go through JSON's short f32
+                 // representation before the group averages are taken.
+-                let decimal = score.to_string().parse().unwrap_or(f64::from(score));
++                let decimal = short_probability(score);
+                 let key = (role, kind);
+                 if let Some((_, group)) = groups.iter_mut().find(|(group, _)| *group == key) {
+                     group.push(decimal);
+@@ -321,10 +326,117 @@
+     }
+ }
+ 
+-pub(crate) fn vector(
++fn accumulate_linked(
++    report: &CompactReport,
++    scores: &HashMap<u32, &[RouteScore]>,
++    pooled: &mut OrderedFeatures,
++) {
++    let Some(root) = report.files.first() else {
++        return;
++    };
++    let mut members = HashMap::new();
++    let mut distributions: Vec<(&str, Vec<(u32, f64)>)> = Vec::new();
++    for file in report.files.iter().skip(1) {
++        let Some(readings) = scores.get(&file.id).filter(|row| !row.is_empty()) else {
++            continue;
++        };
++        let (mut general, mut specialist) = (0.0_f32, 0.0_f32);
++        for reading in *readings {
++            if reading.model == "az" {
++                general = general.max(reading.raw);
++            } else {
++                specialist = specialist.max(reading.raw);
++            }
++        }
++        let category = role(file, false);
++        let general = short_probability(general);
++        members.insert(file.id, (category, general, short_probability(specialist)));
++        if let Some((_, domain)) = distributions.iter_mut().find(|(name, _)| *name == category) {
++            domain.push((file.id, general));
++        } else {
++            distributions.push((category, vec![(file.id, general)]));
++        }
++    }
++    for (_, domain) in &mut distributions {
++        domain.sort_by(|a, b| a.1.total_cmp(&b.1));
++    }
++    let mut associated = BTreeSet::new();
++    let mut evidence: Vec<(String, BTreeSet<u32>)> = Vec::new();
++    let mut evidence_index = HashMap::new();
++    for finding in &root.findings {
++        if finding.criticality < 3 {
++            continue;
++        }
++        let Some(family) = family(&finding.id) else {
++            continue;
++        };
++        for id in finding
++            .from
++            .iter()
++            .map(|source| source.file)
++            .collect::<BTreeSet<_>>()
++        {
++            let Some(&(category, general, specialist)) = members.get(&id) else {
++                continue;
++            };
++            let domain = distributions
++                .iter()
++                .find(|(name, _)| *name == category)
++                .unwrap();
++            let rank = domain.1.partition_point(|(_, score)| *score <= general) as f64
++                / domain.1.len() as f64;
++            let prefix = format!("linked:{category}:{family}");
++            pooled.maximum(format!("{prefix}:source_general"), general);
++            pooled.maximum(format!("{prefix}:source_specialist"), specialist);
++            pooled.maximum(format!("{prefix}:relative_rank"), rank);
++            pooled.maximum(
++                format!("{prefix}:weighted_severity"),
++                f64::from(finding.criticality) * general,
++            );
++            let position = *evidence_index.entry(prefix.clone()).or_insert_with(|| {
++                let position = evidence.len();
++                evidence.push((prefix, BTreeSet::new()));
++                position
++            });
++            evidence[position].1.insert(id);
++            associated.insert(id);
++        }
++    }
++    for (family, seen) in evidence {
++        pooled.maximum(format!("{family}:sources"), (seen.len() as f64).ln_1p());
++    }
++    for (category, points) in distributions {
++        let mut here = points
++            .iter()
++            .rev()
++            .filter(|(id, _)| associated.contains(id));
++        if let Some((_, peak)) = here.next() {
++            pooled.maximum(format!("linked:{category}:highest_associated"), *peak);
++            pooled.maximum(
++                format!("linked:{category}:associated_fraction"),
++                (1 + here.count()) as f64 / points.len() as f64,
++            );
++            if let Some((_, incidental)) =
++                points.iter().rev().find(|(id, _)| !associated.contains(id))
++            {
++                pooled.maximum(
++                    format!("linked:{category}:positive_contrast"),
++                    (peak - incidental).max(0.0),
++                );
++                pooled.maximum(
++                    format!("linked:{category}:negative_contrast"),
++                    (incidental - peak).max(0.0),
++                );
++            }
++        }
++    }
++}
++
++pub(crate) fn vectors(
+     report: &CompactReport,
+     scores: impl IntoIterator<Item = (u32, impl AsRef<[RouteScore]>)>,
+-) -> Vec<f32> {
++    include_linked: bool,
++) -> (Vec<f32>, Option<Vec<f32>>) {
+     let mut pooled = OrderedFeatures::default();
+     let scores: HashMap<_, _> = scores.into_iter().collect();
+     let borrowed = scores
+@@ -333,5 +445,10 @@
+         .collect();
+     accumulate_report(report, &mut pooled);
+     accumulate_scores(report, &borrowed, &mut pooled);
+-    pooled.into_vector()
+-}
++    let regular = pooled.vector();
++    let linked = include_linked.then(|| {
++        accumulate_linked(report, &borrowed, &mut pooled);
++        pooled.vector()
++    });
++    (regular, linked)
++}
+diff --git a/src/model.rs b/src/model.rs
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -152,6 +152,15 @@
+ /// bundle that omits the field still operates where it was tuned.
+ pub const DEFAULT_SEVERITY_LEVEL: u16 = 25;
+ const NPM_MEMBER_POOL_ROUTE: &str = "package_rules/npm_member_pooling";
++const NPM_SOURCE_LINKED_ROUTE: &str = "package_rules/npm_source_linked";
++
++#[derive(Debug)]
++struct NpmPackageModel {
++    name: &'static str,
++    linked: bool,
++    backend: backend::OnnxModel,
++    cutoff: f32,
++}
+ 
+ /// The default level prescribed by the bundle's `config.json`
+ /// (`default_severity_level`), or `None` when the bundle names none.
+@@ -196,7 +205,7 @@
+     /// Largest grid level; caps `suspicious_ceiling(active, grid_max)`.
+     grid_max: u16,
+     /// Optional package-level vote from the completed npm member readings.
+-    npm_member_pool: Option<(backend::OnnxModel, f32)>,
++    npm_package_models: Vec<NpmPackageModel>,
+ }
+ 
+ /// One route's score for a file, before it is split into the decision input
+@@ -303,14 +312,11 @@
+             policies,
+             names,
+         );
+-        let requires_pool = cfg
+-            .required_routes
+-            .iter()
+-            .any(|name| name == NPM_MEMBER_POOL_ROUTE);
++        let npm_package_models = Self::load_npm_package_models(model_dir, &cfg.required_routes)?;
+         let ordinary_required = cfg
+             .required_routes
+             .into_iter()
+-            .filter(|name| name != NPM_MEMBER_POOL_ROUTE)
++            .filter(|name| name != NPM_MEMBER_POOL_ROUTE && name != NPM_SOURCE_LINKED_ROUTE)
+             .collect::<Vec<_>>();
+         routes.check_required(&ordinary_required)?;
+ 
+@@ -335,52 +341,78 @@
+             cfg.general_grid,
+             cfg.grid_max,
+         );
+-        let pool_path = model_dir.join("npm_member_pooling.json");
+-        let onnx = model_dir.join("npm_member_pooling.onnx");
+-        if requires_pool {
+-            use sha2::Digest as _;
+-
+-            #[derive(serde::Deserialize)]
+-            #[serde(deny_unknown_fields)]
+-            struct Config {
+-                schema: String,
+-                cutoff: f32,
+-                model_sha256: String,
++        model.npm_package_models = npm_package_models;
++        Ok(model)
++    }
++
++    fn load_npm_package_models(
++        model_dir: &Path,
++        required_routes: &[String],
++    ) -> Result<Vec<NpmPackageModel>> {
++        use sha2::Digest as _;
++
++        #[derive(serde::Deserialize)]
++        #[serde(deny_unknown_fields)]
++        struct Config {
++            schema: String,
++            cutoff: f32,
++            model_sha256: String,
++            pool_descriptor_sha256: Option<String>,
++        }
++
++        let mut loaded = Vec::new();
++        let mut pool_digest = None;
++        for (name, route, linked) in [
++            ("npm_member_pooling", NPM_MEMBER_POOL_ROUTE, false),
++            ("npm_source_linked", NPM_SOURCE_LINKED_ROUTE, true),
++        ] {
++            let descriptor = model_dir.join(format!("{name}.json"));
++            let onnx = model_dir.join(format!("{name}.onnx"));
++            if !required_routes.iter().any(|item| item == route) {
++                anyhow::ensure!(
++                    !descriptor.try_exists()? && !onnx.try_exists()?,
++                    "{name} artifacts require {route} in required_routes"
++                );
++                continue;
+             }
+-
+-            let contents = std::fs::read(pool_path)
+-                .context("reading required npm member pooling configuration")?;
++            anyhow::ensure!(
++                !linked || !loaded.is_empty(),
++                "{route} requires {NPM_MEMBER_POOL_ROUTE}"
++            );
++            let contents = std::fs::read(descriptor)
++                .with_context(|| format!("reading required {name} configuration"))?;
+             let config: Config = serde_json::from_slice(&contents)
+-                .context("invalid npm member pooling configuration")?;
++                .with_context(|| format!("invalid {name} configuration"))?;
+             anyhow::ensure!(
+-                config.schema == "azoth.npm_member_pooling.v1"
+-                    && (0.0..=1.0).contains(&config.cutoff),
+-                "invalid npm member pooling schema or cutoff"
++                config.schema == format!("azoth.{name}.v1") && (0.0..=1.0).contains(&config.cutoff),
++                "invalid {name} schema or cutoff"
+             );
+-            let digest = sha2::Sha256::digest(
+-                std::fs::read(&onnx).context("reading required npm member pooling model")?,
++            anyhow::ensure!(
++                config.pool_descriptor_sha256 == pool_digest,
++                "{name} was calibrated against a different npm member pooling model"
+             );
+-            let hex = b"0123456789abcdef";
+-            let digest_hex = digest
+-                .iter()
+-                .flat_map(|byte| [hex[usize::from(byte >> 4)], hex[usize::from(byte & 0x0f)]]);
++            let digest = crate::digest::sha256_file(&onnx)
++                .with_context(|| format!("reading required {name} model"))?;
+             anyhow::ensure!(
+-                digest_hex.eq(config.model_sha256.bytes()),
+-                "npm member pooling model digest differs from its configuration"
++                digest == config.model_sha256,
++                "{name} model digest differs from its configuration"
+             );
+             let backend = backend::OnnxModel::load(&onnx)?;
+             anyhow::ensure!(
+                 backend.n_features() == crate::features::package_pool::WIDTH,
+-                "invalid npm member pooling feature width"
++                "invalid {name} feature width"
+             );
+-            model.npm_member_pool = Some((backend, config.cutoff));
+-        } else {
+-            anyhow::ensure!(
+-                !pool_path.try_exists()? && !onnx.try_exists()?,
+-                "npm member pooling artifacts require {NPM_MEMBER_POOL_ROUTE} in required_routes"
+-            );
+-        }
+-        Ok(model)
++            if !linked {
++                pool_digest = Some(crate::digest::hex(&sha2::Sha256::digest(&contents)));
++            }
++            loaded.push(NpmPackageModel {
++                name,
++                linked,
++                backend,
++                cutoff: config.cutoff,
++            });
++        }
++        Ok(loaded)
+     }
+ 
+     fn new(
+@@ -404,7 +436,7 @@
+             active_level,
+             general_grid,
+             grid_max,
+-            npm_member_pool: None,
++            npm_package_models: Vec::new(),
+         }
+     }
+ 
+@@ -487,49 +519,83 @@
+         report: &cleave::types::CompactReport,
+         readings: &[(u32, Vec<RouteScore>)],
+     ) -> Vec<f32> {
+-        crate::features::package_pool::vector(report, readings.iter().map(|(id, row)| (*id, row)))
+-    }
+-
+-    pub(crate) fn npm_package_score<'a>(
++        crate::features::package_pool::vectors(
++            report,
++            readings.iter().map(|(id, row)| (*id, row)),
++            false,
++        )
++        .0
++    }
++
++    /// Replay the complete npm vector with source-linked member evidence.
++    #[doc(hidden)]
++    pub fn npm_source_linked_vector(
++        report: &cleave::types::CompactReport,
++        readings: &[(u32, Vec<RouteScore>)],
++    ) -> Vec<f32> {
++        crate::features::package_pool::vectors(
++            report,
++            readings.iter().map(|(id, row)| (*id, row)),
++            true,
++        )
++        .1
++        .expect("requested the linked feature vector")
++    }
++
++    pub(crate) fn npm_package_scores<'a>(
+         &self,
+         report: &cleave::types::CompactReport,
+         readings: impl IntoIterator<Item = (u32, &'a [RouteScore])>,
+-    ) -> Result<Option<(RouteScore, Option<Decision>)>> {
+-        let (Some((backend, cutoff)), Some(active)) = (&self.npm_member_pool, self.active_level)
+-        else {
+-            return Ok(None);
++    ) -> Result<Vec<(RouteScore, Option<Decision>)>> {
++        let Some(active) = self.active_level else {
++            return Ok(Vec::new());
+         };
+-        if report
+-            .files
+-            .first()
+-            .is_none_or(|file| file.file_type != "npm")
++        if self.npm_package_models.is_empty()
++            || report
++                .files
++                .first()
++                .is_none_or(|file| file.file_type != "npm")
+         {
+-            return Ok(None);
+-        }
+-        let probability =
+-            backend.predict(&crate::features::package_pool::vector(report, readings))?;
+-        let fires = probability >= *cutoff;
+-        let vote = RouteScore {
+-            model: "az/npm_member_pooling".into(),
+-            probability,
+-            raw: probability,
+-            classification: if fires {
+-                Classification::Hostile
+-            } else {
+-                Classification::Benign
+-            },
+-        };
+-        let decision = fires.then_some(Decision {
+-            class: if active >= 25 {
+-                Classification::Hostile
+-            } else {
+-                Classification::Benign
+-            },
+-            probability,
+-            threshold: *cutoff,
+-            level: Level::At(25),
+-        });
+-        Ok(Some((vote, decision)))
++            return Ok(Vec::new());
++        }
++        let linked = self.npm_package_models.iter().any(|model| model.linked);
++        let (pooled, source_linked) =
++            crate::features::package_pool::vectors(report, readings, linked);
++        self.npm_package_models
++            .iter()
++            .map(|model| {
++                let features = if model.linked {
++                    source_linked
++                        .as_ref()
++                        .expect("requested the linked feature vector")
++                } else {
++                    &pooled
++                };
++                let probability = model.backend.predict(features)?;
++                let fires = probability >= model.cutoff;
++                let vote = RouteScore {
++                    model: format!("az/{}", model.name),
++                    probability,
++                    raw: probability,
++                    classification: if fires {
++                        Classification::Hostile
++                    } else {
++                        Classification::Benign
++                    },
++                };
++                let decision = fires.then_some(Decision {
++                    class: if active >= 25 {
++                        Classification::Hostile
++                    } else {
++                        Classification::Benign
++                    },
++                    probability,
++                    threshold: model.cutoff,
++                    level: Level::At(25),
++                });
++                Ok((vote, decision))
++            })
++            .collect()
+     }
+ 
+     /// Replay a package challenger through Scan's ordinary ONNX loader.

@@ -80,8 +80,8 @@ azoth="$(dirname "$PWD")/azoth"
 # for other supervisors that already impose a memory limit.
 if [[ ${NIGHTLY_MEMORY_SCOPE:-1} != 0 && ${NIGHTLY_IN_SCOPE:-0} != 1 ]] &&
    ! rg -q '/azoth-(nightly|autocollie)\.service$' /proc/self/cgroup; then
-  hard_limit=$([ "$mode" = train ] && echo 160G || echo 64G)
-  soft_limit=$([ "$mode" = train ] && echo 156G || echo 48G)
+  hard_limit=$([ "$mode" = train ] && echo 172G || echo 64G)
+  soft_limit=$([ "$mode" = train ] && echo 168G || echo 48G)
   echo "nightly($mode): entering memory scope (high=$soft_limit, max=$hard_limit)"
   exec systemd-run --user --scope --collect --quiet \
     --unit="azoth-${mode}-manual-$$" \
@@ -211,9 +211,22 @@ fi
 # Keep a small allowance for further host growth; callers can override it.
 export COLLIMATOR_MEM_RESERVE_GB="${COLLIMATOR_MEM_RESERVE_GB:-2}"
 echo "nightly($mode): host memory reserve $COLLIMATOR_MEM_RESERVE_GB GiB"
-default_ceiling=$([ "$mode" = train ] && echo 144 || echo 48)
+# The train ceiling sits 4 GiB under the unit's MemoryHigh (168G): above it the
+# kernel reclaims from the run instead of the run declining to start work.
+default_ceiling=$([ "$mode" = train ] && echo 164 || echo 48)
 export COLLIMATOR_MEM_CEILING_GB="${NIGHTLY_MEM_CEILING_GB-$default_ceiling}"
 echo "nightly($mode): memory ceiling ${COLLIMATOR_MEM_CEILING_GB:-none} GB"
+# Admission stops while the kernel has less than this immediately available
+# (not counting the ZFS cache, which shrinks slowly). Budgets are rechecked
+# every 10 s, so 4 GiB is a stop line the pools reach before the host is short.
+export COLLIMATOR_MEM_MIN_AVAILABLE_GB="${COLLIMATOR_MEM_MIN_AVAILABLE_GB:-4}"
+if [ "$mode" = train ] && [ "${NIGHTLY_ELASTIC_WORKERS:-1}" != 0 ]; then
+  # Extraction pools start at their configured size and grow while memory, idle
+  # cores and database connections allow (collimator.elastic_workers).
+  export COLLIMATOR_ELASTIC_WORKERS=1
+  export COLLIMATOR_ELASTIC_WORKERS_DSN="${DB:-postgres://hopper@localhost:5432/hopper}"
+  echo "nightly($mode): elastic extraction workers on"
+fi
 
 rc=0
 source scripts/azoth_resources.sh
@@ -323,6 +336,10 @@ else
   echo "ERROR: could not resolve a consistent snapshot; refusing to train"
   exit 1
 fi
+
+# CPU, worker memory and Postgres connections every 30s beside the log, so a slow
+# stage can be told apart from an idle one afterwards. Read-only; ends with this shell.
+.venv/bin/python scripts/utilization_sampler.py "${nightly_log%.log}-util.tsv" 30 $$ &
 
 echo "== azoth-publish-train (trains + gated OOF-deploy into $azoth) =="
 if make azoth-publish-train; then

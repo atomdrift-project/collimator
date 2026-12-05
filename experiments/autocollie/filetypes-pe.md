@@ -2836,3 +2836,9 @@ _No specs ran._
 
 </details>
 
+## December 3, 2026 · Retained-model transfer
+
+With L25 cuts fitted on older dev rows, the primary-only policy caught 148,892 of 163,876 newer dev malware at four FPs. Adding the eligible `native_previous` and `pe_previous` artifacts caught 153,040 at eight FPs among the same 15,973 benign files. The allowance was one FP. [Chronological dev comparison](../../out/experiments/l25-campaign-20261203/html-pe-scoped-chronological-dev.json)
+
+On two disjoint SHA-split dev halves, a zero-fit-FP agreement requirement on `pe_previous` and the PE specialist caught 91,434 and 90,404 malware at seven and two FPs. The respective primary-only policies caught 90,139 and 83,376 at seven and zero FPs. Both halves allowed one FP. The score-only policies remain research entries. No new models were trained. [Agreement thresholds and cohorts](../../out/experiments/l25-campaign-20261203/pe-html-retained-guard-dev.json)
+

@@ -85,8 +85,7 @@
 #                                     scores) + diagnostics + policy search +
 #                                     routed metrics + regression gate + litmus
 #                                     validate + mirror into the deploy dir
-#   8. azoth-shap                ~min per-route SHAP against the deployed
-#                                     boosters (ascan --extra refuses stale)
+#   8. (removed)                 per-route SHAP; nothing deployed reads it
 #   9. headline numbers          reads the eval JSON stage 7 already wrote
 #
 # Stages 0-2 and 4-5 are scheduled by the chains above, not in numeric order;
@@ -653,16 +652,8 @@ else
     skipped 7 "azoth-deploy"
 fi
 
-# Per-route SHAP against the freshly deployed boosters. Pure inference
-# (~seconds/route) but not optional: ascan --extra refuses a bundle whose SHAP
-# feature-space digest doesn't match its models, so skipping it ships a bundle
-# with stale SHAP. Runs after stage 7 against the verified production bundle.
-if stage_active 8; then
-    banner 8 "Regenerate per-route SHAP (azoth-shap)"
-    time timed_stage shap make azoth-shap || { report_mem_watch; exit 1; }
-else
-    skipped 8 "azoth-shap"
-fi
+# (Stage 8, per-route SHAP, was removed: only an unused `ascan --extra` aid read it, and the scanner
+# treats a missing shap_importance.json as optional.)
 
 if stage_active 9 && [[ -f "$EVAL_OUT_JSON" ]]; then
     banner 9 "Headline numbers (from the eval stage 7 wrote)"

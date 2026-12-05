@@ -54,6 +54,7 @@ if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
 
 from collimator import bundle, data, features  # noqa: E402
+from collimator.artifact_features import scoring_feature_env, temporary_feature_env  # noqa: E402
 from collimator.model import load_model, predict_proba  # noqa: E402
 from collimator.profiling import event, timed  # noqa: E402
 
@@ -157,6 +158,23 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _feature_settings(bundle_dir: Path, spec: features.FeatureSpec) -> tuple[tuple[str, str], ...]:
+    """The feature settings ``bundle_dir``'s model was trained with, as sorted pairs."""
+    return tuple(sorted(scoring_feature_env(bundle_dir, spec).items()))
+
+
+def _extract_under(settings: dict[str, str], db_path, rows, spec, workers):
+    """Extract ``rows`` in workers started under ``settings``.
+
+    The shared worker pool was started under this process's settings, so this path
+    starts its own: a model must see features extracted the way it was trained
+    (``azoth_calibrate_ensemble._score_route`` does the same).
+    """
+    with temporary_feature_env(settings):
+        yield from features.extract_labeled_metadata_from_db_batches_unordered(
+            db_path, rows, spec, n_workers=workers)
+
+
 def _score_route_shared_extract(
     db_path: Path | str,
     rows: list[tuple[int, str, str, int, int, str]],
@@ -197,6 +215,9 @@ def _score_route_shared_extract(
     if spec_path_ref is None:
         return None
     spec = features.FeatureSpec.load(spec_path_ref)
+    settings = [_feature_settings(bd, spec) for bd in bundles_by_fold.values()]
+    if any(other != settings[0] for other in settings[1:]):
+        return None  # one extraction cannot serve models trained under different settings
     bundles = {
         fold: bundle.Ensemble.load_bundle(bd)
         for fold, bd in bundles_by_fold.items()
@@ -220,8 +241,8 @@ def _score_route_shared_extract(
         for fold in bundles
     }
 
-    for batch_meta, x_matrix, y, _stats in features.extract_labeled_metadata_from_db_batches_unordered(
-        db_path, rows_to_extract, spec, n_workers=workers, worker_pool=worker_pool,
+    for batch_meta, x_matrix, y, _stats in _extract_under(
+        dict(settings[0]), db_path, rows_to_extract, spec, workers,
     ):
         if not batch_meta:
             continue
@@ -308,8 +329,8 @@ def _score_rows(
     pred_batches: list[np.ndarray] = []
     label_batches: list[np.ndarray] = []
     sample_buffer: list[Any] = []
-    for batch_meta, x_matrix, y, stats in features.extract_labeled_metadata_from_db_batches_unordered(
-        db_path, rows, spec, n_workers=workers, worker_pool=worker_pool,
+    for batch_meta, x_matrix, y, stats in _extract_under(
+        dict(_feature_settings(bundle_dir, spec)), db_path, rows, spec, workers,
     ):
         if first_batch_sec is None:
             first_batch_sec = time.monotonic() - started
@@ -520,7 +541,9 @@ def _score_units_with_shared_decode(
                              "eval will see NaN test probs", route, len(subset))
                     continue
                 spec_path = bundle_dir / "feature_spec.json"
-                jobs.append(((route, fold), str(spec_path), features.FeatureSpec.load(spec_path).total_features))
+                spec = features.FeatureSpec.load(spec_path)
+                jobs.append(((route, fold), str(spec_path), spec.total_features,
+                             _feature_settings(bundle_dir, spec)))
                 ensembles[(route, fold)] = bundle.Ensemble.load_bundle(bundle_dir)
             if jobs:
                 groups.append((subset, tuple(jobs)))
@@ -647,6 +670,10 @@ def main() -> int:
         ),
     )
     args = parser.parse_args()
+    # Scoring workers are sized by the bulk of the pool, not the single largest worker:
+    # a few archive-heavy batches otherwise hold the whole pool to a quarter of its
+    # workers. The live memory admission still applies. Set to 1 for the old plan.
+    os.environ.setdefault("COLLIMATOR_MEM_WORKER_QUANTILE", "0.9")
     logging.basicConfig(
         level=args.log_level.upper(),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",

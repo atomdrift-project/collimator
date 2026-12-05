@@ -1,0 +1,771 @@
+diff --git a/src/engine/pipeline.rs b/src/engine/pipeline.rs
+index 6a9228c..208d6a0 100644
+--- a/src/engine/pipeline.rs
++++ b/src/engine/pipeline.rs
+@@ -705,6 +705,7 @@ fn prepare(mut report: AnalysisReport, req: &ClassifyRequest<'_>) -> Prepared {
+         compact
+     };
+     validate_report_references(req.label, &compact);
++    capture_package_training_report(&compact);
+     // Attach the fetch edge log at report level (`source_sha256 → content_sha256`
+     // per reference). Report-level, not per-file: a fetch is a per-event
+     // observation, so it never falsely dedups when content is exploded by hash.
+@@ -734,6 +735,32 @@ fn prepare(mut report: AnalysisReport, req: &ClassifyRequest<'_>) -> Prepared {
+     }
+ }
+ 
++fn capture_package_training_report(report: &CompactReport) {
++    let Some(directory) = std::env::var_os("COLLIMATOR_PACKAGE_REPORT_CAPTURE") else {
++        return;
++    };
++    let Some(root) = report.files.first() else {
++        return;
++    };
++    if !matches!(root.file_type.as_str(), "npm" | "whl")
++        || root.sha.len() != 64
++        || !root.sha.bytes().all(|byte| byte.is_ascii_hexdigit())
++    {
++        return;
++    }
++    let directory = std::path::Path::new(&directory);
++    let path = directory.join(format!("{}.json", root.sha));
++    let result = (|| -> anyhow::Result<()> {
++        let mut file = tempfile::NamedTempFile::new_in(directory)?;
++        serde_json::to_writer(file.as_file_mut(), report)?;
++        file.persist(path)?;
++        Ok(())
++    })();
++    if let Err(error) = result {
++        tracing::error!(sha256 = %root.sha, %error, "package training report was not captured");
++    }
++}
++
+ /// Per fetch edge, the byte length of the reference it cites — the span a
+ /// dependency backref pins (1 when unknown). Read before compaction, which may
+ /// release the typed graph that knows it.
+@@ -825,7 +852,7 @@ fn score(prepared: &Prepared, req: &ClassifyRequest<'_>) -> Result<Scored> {
+     // The cleave file_type drives ensemble routing.
+     let root = compact.files.first();
+     let file_type = root.map_or("unknown", |f| f.file_type.as_str());
+-    let (mut decision, model_scores, skipped_models) =
++    let (mut decision, mut model_scores, skipped_models) =
+         model.predict_for_report_detailed(file_type, &raw_features, &parsed)?;
+     let finding_counts = count_findings(compact);
+     tracing::debug!(
+@@ -844,22 +871,6 @@ fn score(prepared: &Prepared, req: &ClassifyRequest<'_>) -> Result<Scored> {
+         "classified file",
+     );
+ 
+-    // Trait floor on the root's own findings. The pre-floor decision is kept so
+-    // the result can report the model and the floor as separate opinions.
+-    let root_model = decision;
+-    let root_floor = apply_trait_floor(
+-        &mut decision,
+-        root_findings(compact),
+-        model.active_level(),
+-        model.grid_max(),
+-        label,
+-    );
+-    let root = OwnReading {
+-        verdict: decision,
+-        model: root_model,
+-        floor: root_floor,
+-    };
+-
+     // Every embedded file (depth > 0) is scored on its own and may elevate the
+     // parent. A count cap here would make the result depend on archive ordering
+     // and permit a hostile tail member to evade elevation.
+@@ -884,6 +895,41 @@ fn score(prepared: &Prepared, req: &ClassifyRequest<'_>) -> Result<Scored> {
+         members.insert(ef.id, ef);
+     }
+ 
++    if !fetched
++        && let Some((score, candidate)) = model.npm_package_score(
++            compact,
++            members
++                .iter()
++                .map(|(&id, member)| (id as u32, member.model_scores.as_slice())),
++        )?
++    {
++        model_scores.push(score);
++        if let Some(candidate) = candidate {
++            if candidate.class == Classification::Hostile {
++                if decision_outranks(&candidate, &decision) {
++                    decision = candidate;
++                }
++            } else if !matches!(decision.level, Level::At(level) if level <= 25) {
++                decision.level = candidate.level;
++            }
++        }
++    }
++
++    // Trait floor on the root's own findings. Keep the pre-floor model opinion.
++    let root_model = decision;
++    let root_floor = apply_trait_floor(
++        &mut decision,
++        root_findings(compact),
++        model.active_level(),
++        model.grid_max(),
++        label,
++    );
++    let root = OwnReading {
++        verdict: decision,
++        model: root_model,
++        floor: root_floor,
++    };
++
+     let (backrefs, adopted) = dependency_verdicts(prepared, &members, model);
+ 
+     // The same fold, over the model's own readings: a member the floor raised
+diff --git a/src/features.rs b/src/features.rs
+index 984b740..1f0058d 100644
+--- a/src/features.rs
++++ b/src/features.rs
+@@ -107,6 +107,7 @@ mod context;
+ mod keywords;
+ mod names;
+ mod package_findings;
++pub(crate) mod package_pool;
+ mod package_shapes;
+ mod report;
+ mod spec;
+diff --git a/src/model.rs b/src/model.rs
+index 02eeeea..8a5e881 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -151,6 +151,7 @@ use self::policy::{
+ /// Keep it equal to the level the deployed model is calibrated for, so a
+ /// bundle that omits the field still operates where it was tuned.
+ pub const DEFAULT_SEVERITY_LEVEL: u16 = 25;
++const NPM_MEMBER_POOL_ROUTE: &str = "package_rules/npm_member_pooling";
+ 
+ /// The default level prescribed by the bundle's `config.json`
+ /// (`default_severity_level`), or `None` when the bundle names none.
+@@ -194,6 +195,8 @@ pub struct Model {
+     general_grid: Vec<(u16, f32)>,
+     /// Largest grid level; caps `suspicious_ceiling(active, grid_max)`.
+     grid_max: u16,
++    /// Optional package-level vote from the completed npm member readings.
++    npm_member_pool: Option<(backend::OnnxModel, f32)>,
+ }
+ 
+ /// One route's score for a file, before it is split into the decision input
+@@ -300,7 +303,16 @@ impl Model {
+             policies,
+             names,
+         );
+-        routes.check_required(&cfg.required_routes)?;
++        let requires_pool = cfg
++            .required_routes
++            .iter()
++            .any(|name| name == NPM_MEMBER_POOL_ROUTE);
++        let ordinary_required = cfg
++            .required_routes
++            .into_iter()
++            .filter(|name| name != NPM_MEMBER_POOL_ROUTE)
++            .collect::<Vec<_>>();
++        routes.check_required(&ordinary_required)?;
+ 
+         tracing::info!(
+             n_members = general.backend.n_members(),
+@@ -315,14 +327,60 @@ impl Model {
+             filetypes = routes.filetypes.len(),
+             "model loaded",
+         );
+-        Ok(Self::new(
++        let mut model = Self::new(
+             general,
+             thresholds,
+             routes,
+             active_level,
+             cfg.general_grid,
+             cfg.grid_max,
+-        ))
++        );
++        let pool_path = model_dir.join("npm_member_pooling.json");
++        let onnx = model_dir.join("npm_member_pooling.onnx");
++        if requires_pool {
++            use sha2::Digest as _;
++
++            #[derive(serde::Deserialize)]
++            #[serde(deny_unknown_fields)]
++            struct Config {
++                schema: String,
++                cutoff: f32,
++                model_sha256: String,
++            }
++
++            let contents = std::fs::read(pool_path)
++                .context("reading required npm member pooling configuration")?;
++            let config: Config = serde_json::from_slice(&contents)
++                .context("invalid npm member pooling configuration")?;
++            anyhow::ensure!(
++                config.schema == "azoth.npm_member_pooling.v1"
++                    && (0.0..=1.0).contains(&config.cutoff),
++                "invalid npm member pooling schema or cutoff"
++            );
++            let digest = sha2::Sha256::digest(
++                std::fs::read(&onnx).context("reading required npm member pooling model")?,
++            );
++            let hex = b"0123456789abcdef";
++            let digest_hex = digest
++                .iter()
++                .flat_map(|byte| [hex[usize::from(byte >> 4)], hex[usize::from(byte & 0x0f)]]);
++            anyhow::ensure!(
++                digest_hex.eq(config.model_sha256.bytes()),
++                "npm member pooling model digest differs from its configuration"
++            );
++            let backend = backend::OnnxModel::load(&onnx)?;
++            anyhow::ensure!(
++                backend.n_features() == crate::features::package_pool::WIDTH,
++                "invalid npm member pooling feature width"
++            );
++            model.npm_member_pool = Some((backend, config.cutoff));
++        } else {
++            anyhow::ensure!(
++                !pool_path.try_exists()? && !onnx.try_exists()?,
++                "npm member pooling artifacts require {NPM_MEMBER_POOL_ROUTE} in required_routes"
++            );
++        }
++        Ok(model)
+     }
+ 
+     fn new(
+@@ -346,6 +404,7 @@ impl Model {
+             active_level,
+             general_grid,
+             grid_max,
++            npm_member_pool: None,
+         }
+     }
+ 
+@@ -397,6 +456,109 @@ impl Model {
+         self.predict_for_report_detailed(file_type, &features, &parsed)
+     }
+ 
++    /// Score the archived compact members using the scanner's ordinary model path.
++    #[doc(hidden)]
++    pub fn package_member_scores(
++        &self,
++        report: &cleave::types::CompactReport,
++    ) -> Vec<(u32, Vec<RouteScore>)> {
++        use rayon::prelude::*;
++
++        let needs = self.raw_needs(report.files.iter().map(|file| file.file_type.as_str()));
++        report
++            .files
++            .par_iter()
++            .filter(|file| file.depth > 0)
++            .filter_map(|file| {
++                let parsed = ParsedReport::from_compact_file(file, needs);
++                let mut features = self.ctx().extract_from_parsed(&parsed);
++                self.spec().standardize(&mut features);
++                let (_, scores, _) = self
++                    .predict_for_report_detailed(&file.file_type, &features, &parsed)
++                    .ok()?;
++                Some((file.id, scores))
++            })
++            .collect()
++    }
++
++    /// Return the assembled v1 npm package inputs for a replay.
++    #[doc(hidden)]
++    pub fn package_pool_vector(
++        report: &cleave::types::CompactReport,
++        readings: &[(u32, Vec<RouteScore>)],
++    ) -> Vec<f32> {
++        crate::features::package_pool::vector(report, readings.iter().map(|(id, row)| (*id, row)))
++    }
++
++    pub(crate) fn npm_package_score<'a>(
++        &self,
++        report: &cleave::types::CompactReport,
++        readings: impl IntoIterator<Item = (u32, &'a [RouteScore])>,
++    ) -> Result<Option<(RouteScore, Option<Decision>)>> {
++        let (Some((backend, cutoff)), Some(active)) = (&self.npm_member_pool, self.active_level)
++        else {
++            return Ok(None);
++        };
++        if report
++            .files
++            .first()
++            .is_none_or(|file| file.file_type != "npm")
++        {
++            return Ok(None);
++        }
++        let probability =
++            backend.predict(&crate::features::package_pool::vector(report, readings))?;
++        let fires = probability >= *cutoff;
++        let vote = RouteScore {
++            model: "az/npm_member_pooling".into(),
++            probability,
++            raw: probability,
++            classification: if fires {
++                Classification::Hostile
++            } else {
++                Classification::Benign
++            },
++        };
++        let decision = fires.then_some(Decision {
++            class: if active >= 25 {
++                Classification::Hostile
++            } else {
++                Classification::Benign
++            },
++            probability,
++            threshold: *cutoff,
++            level: Level::At(25),
++        });
++        Ok(Some((vote, decision)))
++    }
++
++    /// Replay a package challenger through Scan's ordinary ONNX loader.
++    #[doc(hidden)]
++    pub fn replay_package_scores(
++        path: &Path,
++        rows: impl IntoIterator<Item = Result<Vec<(usize, f32)>>>,
++    ) -> Result<Vec<f32>> {
++        let model = backend::OnnxModel::load(path)?;
++        let mut input = vec![0.0; model.n_features()];
++        rows.into_iter()
++            .map(|row| {
++                input.fill(0.0);
++                let mut previous = None;
++                for (column, value) in row? {
++                    anyhow::ensure!(
++                        column < input.len()
++                            && previous.is_none_or(|i| i < column)
++                            && value.is_finite(),
++                        "invalid sparse package score row"
++                    );
++                    input[column] = value;
++                    previous = Some(column);
++                }
++                model.predict(&input)
++            })
++            .collect()
++    }
++
+     /// Routed prediction from a parsed cleave report (a whole sample or one
+     /// archive member), with per-route scores retained for JSON and `--extra`
+     /// output.
+diff --git a/src/bin/package_member_scores.rs b/src/bin/package_member_scores.rs
+new file mode 100644
+index 0000000..c38d9c0
+--- /dev/null
++++ b/src/bin/package_member_scores.rs
+@@ -0,0 +1,71 @@
++//! Offline member-model score capture for an existing compact report.
++
++use std::io::{BufRead, Write};
++use std::path::PathBuf;
++
++use anyhow::{Context, Result};
++use cleave::types::CompactReport;
++use scan::model::Model;
++use serde_json::json;
++
++fn main() -> Result<()> {
++    let models = std::env::args_os()
++        .nth(1)
++        .context("expected a model directory")?;
++    let input = std::io::stdin().lock();
++    let mut output = std::io::BufWriter::new(std::io::stdout().lock());
++    if std::env::args().any(|argument| argument == "--pre-scored") {
++        #[derive(serde::Deserialize)]
++        struct Stored {
++            path: PathBuf,
++            members: Vec<(u32, Vec<scan::model::RouteScore>)>,
++        }
++
++        for line in input.lines() {
++            let value: Stored = serde_json::from_str(&line?)?;
++            let report: CompactReport = serde_json::from_slice(&std::fs::read(value.path)?)?;
++            let root = report.files.first().context("report has no root")?;
++            let vector = Model::package_pool_vector(&report, &value.members);
++            let sparse = vector
++                .into_iter()
++                .enumerate()
++                .filter(|&(_, cell)| cell != 0.0)
++                .collect::<Vec<_>>();
++            serde_json::to_writer(&mut output, &json!({"sha256": root.sha, "vector": sparse}))?;
++            output.write_all(b"\n")?;
++        }
++        return Ok(());
++    }
++    if std::env::args().any(|argument| argument == "--onnx-only") {
++        let rows = input
++            .lines()
++            .map(|line| -> Result<Vec<(usize, f32)>> { Ok(serde_json::from_str(&line?)?) });
++        for probability in Model::replay_package_scores(&PathBuf::from(models), rows)? {
++            serde_json::to_writer(&mut output, &probability)?;
++            output.write_all(b"\n")?;
++        }
++        return Ok(());
++    }
++    let root_only = std::env::args().any(|argument| argument == "--root-only");
++    let pool_vector = std::env::args().any(|argument| argument == "--pool-vector");
++    let model = Model::load(&PathBuf::from(models), None, Some(25))?;
++    for line in input.lines() {
++        let path = PathBuf::from(line?);
++        let report: CompactReport = serde_json::from_slice(&std::fs::read(&path)?)
++            .with_context(|| format!("decoding {}", path.display()))?;
++        let root = report.files.first().context("report has no root")?;
++        let (_, scores, _) = model.predict_report(&report)?;
++        let members = if root_only {
++            Vec::new()
++        } else {
++            model.package_member_scores(&report)
++        };
++        let mut row = json!({"sha256": root.sha, "members": members, "root": scores});
++        if pool_vector {
++            row["pool_vector"] = json!(Model::package_pool_vector(&report, &members));
++        }
++        serde_json::to_writer(&mut output, &row)?;
++        output.write_all(b"\n")?;
++    }
++    Ok(())
++}
+diff --git a/src/features/package_pool.rs b/src/features/package_pool.rs
+new file mode 100644
+index 0000000..c173cfb
+--- /dev/null
++++ b/src/features/package_pool.rs
+@@ -0,0 +1,337 @@
++//! Feature assembly for the npm package member-pooling model (v1).
++
++use std::cmp::Reverse;
++use std::collections::HashMap;
++
++use cleave::types::{CompactFile, CompactReport};
++
++use super::report::metric_fields;
++use crate::model::RouteScore;
++
++pub(crate) const WIDTH: usize = 4096;
++const MEMBER_CAP: usize = 24;
++const METRICS: &[(&str, &str)] = &[
++    ("binary", "overall_entropy"),
++    ("ast", "function_count"),
++    ("ast", "max_complexity"),
++    ("ast", "max_depth"),
++    ("ast", "max_array_length"),
++    ("ast", "max_string_length"),
++    ("text", "line_count"),
++    ("text", "max_line_length"),
++    ("text", "avg_line_length"),
++    ("text", "whitespace_ratio"),
++    ("code", "code_line_count"),
++    ("code", "comment_line_count"),
++];
++
++/// FeatureHasher's seed-zero x86 MurmurHash3, with the signed magnitude used
++/// by the Python trainer and no alternating sign.
++fn slot(name: &str) -> usize {
++    fn mix(word: u32) -> u32 {
++        word.wrapping_mul(0xcc9e2d51)
++            .rotate_left(15)
++            .wrapping_mul(0x1b873593)
++    }
++    let bytes = name.as_bytes();
++    let words = bytes.chunks_exact(4);
++    let rest = words.remainder();
++    let mut hash = 0u32;
++    for word in words {
++        hash ^= mix(u32::from_le_bytes(
++            word.try_into().expect("four-byte chunk"),
++        ));
++        hash = hash
++            .rotate_left(13)
++            .wrapping_mul(5)
++            .wrapping_add(0xe6546b64);
++    }
++    let mut tail = [0u8; 4];
++    tail[..rest.len()].copy_from_slice(rest);
++    hash ^= mix(u32::from_le_bytes(tail));
++    hash ^= bytes.len() as u32;
++    hash ^= hash >> 16;
++    hash = hash.wrapping_mul(0x85ebca6b);
++    hash ^= hash >> 13;
++    hash = hash.wrapping_mul(0xc2b2ae35);
++    hash ^= hash >> 16;
++    (hash as i32).unsigned_abs() as usize % WIDTH
++}
++
++#[derive(Default)]
++struct OrderedFeatures {
++    index: HashMap<String, usize>,
++    values: Vec<(String, f64)>,
++}
++
++impl OrderedFeatures {
++    fn maximum(&mut self, key: String, value: f64) {
++        if let Some(&position) = self.index.get(&key) {
++            self.values[position].1 = self.values[position].1.max(value);
++        } else {
++            self.index.insert(key.clone(), self.values.len());
++            self.values.push((key, value));
++        }
++    }
++
++    fn into_vector(self) -> Vec<f32> {
++        let mut vector = vec![0.0; WIDTH];
++        for (key, value) in self.values {
++            vector[slot(&key)] += value as f32;
++        }
++        vector
++    }
++}
++
++fn language(kind: &str) -> bool {
++    matches!(
++        kind,
++        "batch"
++            | "javascript"
++            | "powershell"
++            | "python"
++            | "python_bytecode"
++            | "shell"
++            | "typescript"
++    )
++}
++
++fn role(file: &CompactFile, root: bool) -> &'static str {
++    if root {
++        return "root";
++    }
++    let path = file
++        .path
++        .rsplit('!')
++        .next()
++        .unwrap_or(&file.path)
++        .to_ascii_lowercase()
++        .replace('\\', "/");
++    let (directories, leaf) = path.rsplit_once('/').unwrap_or(("", &path));
++    if directories.split('/').any(|part| {
++        matches!(
++            part,
++            "test"
++                | "tests"
++                | "fixtures"
++                | "testdata"
++                | "example"
++                | "examples"
++                | "docs"
++                | "doc"
++                | "vendor"
++                | "vendored"
++                | "_vendor"
++                | "node_modules"
++                | "third_party"
++        )
++    }) {
++        "support"
++    } else if language(&file.file_type) {
++        "script"
++    } else if matches!(
++        file.file_type.as_str(),
++        "elf" | "pe" | "macho" | "wasm" | "dylib" | "so" | "pyd" | "node"
++    ) {
++        "native"
++    } else if matches!(
++        leaf,
++        "package.json" | "metadata" | "entry_points.txt" | "wheel" | "record" | "pyproject.toml"
++    ) {
++        "manifest"
++    } else {
++        "resource"
++    }
++}
++
++fn family(id: &str) -> Option<String> {
++    let path = super::trait_path(id);
++    let mut parts = path.split('/');
++    let top = parts.next()?;
++    if !matches!(
++        top,
++        "anti-analysis"
++            | "communications"
++            | "data"
++            | "defense-evasion"
++            | "discovery"
++            | "evasion"
++            | "execution"
++            | "impact"
++            | "micro-behaviors"
++            | "objectives"
++            | "supply-chain"
++    ) || path.split('/').any(|part| {
++        matches!(
++            part,
++            "family" | "signature" | "ioc" | "sha256" | "known-malware" | "malware-family"
++        )
++    }) {
++        return None;
++    }
++    Some(match parts.next() {
++        Some(sub) => format!("{top}/{sub}"),
++        None => top.to_string(),
++    })
++}
++
++struct Member {
++    role: &'static str,
++    priority: (u8, u8, usize, bool),
++    stats: Vec<(String, f64)>,
++}
++
++fn member(file: &CompactFile, root: bool) -> Option<Member> {
++    let role = role(file, root);
++    let important = matches!(role, "script" | "native" | "manifest");
++    let mut families = OrderedFeatures::default();
++    let (mut local_max, mut max) = (0, 0);
++    for finding in &file.findings {
++        if finding.criticality < 2 {
++            continue;
++        }
++        let Some(family) = family(&finding.id) else {
++            continue;
++        };
++        let origin = if finding.from.is_empty() {
++            local_max = local_max.max(finding.criticality);
++            "local"
++        } else {
++            "propagated"
++        };
++        max = max.max(finding.criticality);
++        families.maximum(
++            format!("family:{origin}:{family}"),
++            f64::from(finding.criticality),
++        );
++    }
++    if file.depth > 0 && families.values.is_empty() && !important {
++        return None;
++    }
++    let mut stats = vec![
++        (format!("role:{role}"), 1.0),
++        ("depth".to_string(), f64::from(file.depth.min(4))),
++    ];
++    if language(&file.file_type) {
++        stats.push((format!("language:{}", file.file_type), 1.0));
++    }
++    if file.size > 0 {
++        stats.push(("member:log_size".into(), ((file.size as f64) + 1.0).log2()));
++    }
++    let values =
++        metric_fields(file.facts.metrics.as_ref().map(|metric| &metric.0)).collect::<Vec<_>>();
++    for &(group, name) in METRICS {
++        let raw = values
++            .iter()
++            .find_map(|&(g, n, value)| (g == group && n == name).then_some(value));
++        if let Some(value) = raw
++            .and_then(serde_json::Value::as_f64)
++            .filter(|x| x.is_finite() && *x >= 0.0)
++        {
++            stats.push((format!("metric:{group}:{name}"), value.ln_1p()));
++        }
++    }
++    stats.push((
++        "member:behavior_count".into(),
++        (families.values.len() as f64).ln_1p(),
++    ));
++    let count = families.values.len();
++    stats.extend(families.values);
++    Some(Member {
++        role,
++        priority: (local_max, max, count, important),
++        stats,
++    })
++}
++
++fn accumulate_report(report: &CompactReport, pooled: &mut OrderedFeatures) {
++    let Some((root, contents)) = report.files.split_first() else {
++        return;
++    };
++    let mut selected: Vec<_> = contents
++        .iter()
++        .filter_map(|file| member(file, false))
++        .collect();
++    pooled.maximum(
++        "archive:eligible_members".into(),
++        ((selected.len() + 1) as f64).ln_1p(),
++    );
++    pooled.maximum(
++        "archive:total_files".into(),
++        (report.files.len() as f64).ln_1p(),
++    );
++    selected.sort_by_key(|member| Reverse(member.priority));
++    for member in member(root, true)
++        .into_iter()
++        .chain(selected.into_iter().take(MEMBER_CAP - 1))
++    {
++        for (name, value) in member.stats {
++            pooled.maximum(format!("{}:{name}", member.role), value);
++        }
++    }
++}
++
++fn accumulate_scores(
++    report: &CompactReport,
++    scores: &HashMap<u32, &[RouteScore]>,
++    pooled: &mut OrderedFeatures,
++) {
++    let mut groups: Vec<((&str, &str), Vec<f64>)> = Vec::new();
++    for file in report.files.iter().skip(1) {
++        let Some(readings) = scores.get(&file.id) else {
++            continue;
++        };
++        let role = role(file, false);
++        // Names in the compact score record can coincide across route kinds.
++        // Training keeps the last probability for each serialized name.
++        let mut unique: HashMap<&str, f32> = readings
++            .iter()
++            .map(|route| (route.model.as_str(), route.raw))
++            .collect();
++        let general = unique.remove("az");
++        let specialist = unique.into_values().reduce(f32::max);
++        for (kind, score) in [("general", general), ("specialist", specialist)] {
++            if let Some(score) = score {
++                // Values in the Python inputs go through JSON's short f32
++                // representation before the group averages are taken.
++                let decimal = score.to_string().parse().unwrap_or(f64::from(score));
++                let key = (role, kind);
++                if let Some((_, group)) = groups.iter_mut().find(|(group, _)| *group == key) {
++                    group.push(decimal);
++                } else {
++                    groups.push((key, vec![decimal]));
++                }
++            }
++        }
++    }
++    for ((role, kind), mut group) in groups {
++        let prefix = format!("member_score:{role}:{kind}");
++        group.sort_by(|a, b| b.total_cmp(a));
++        let count = group.len() as f64;
++        pooled.maximum(format!("{prefix}:max"), group[0]);
++        pooled.maximum(format!("{prefix}:mean"), group.iter().sum::<f64>() / count);
++        pooled.maximum(format!("{prefix}:count"), count.ln_1p());
++        pooled.maximum(
++            format!("{prefix}:high"),
++            group.iter().filter(|&&score| score >= 0.9).count() as f64 / count,
++        );
++        for (index, value) in group.into_iter().take(3).enumerate() {
++            pooled.maximum(format!("{prefix}:top{}", index + 1), value);
++        }
++    }
++}
++
++pub(crate) fn vector(
++    report: &CompactReport,
++    scores: impl IntoIterator<Item = (u32, impl AsRef<[RouteScore]>)>,
++) -> Vec<f32> {
++    let mut pooled = OrderedFeatures::default();
++    let scores: HashMap<_, _> = scores.into_iter().collect();
++    let borrowed = scores
++        .iter()
++        .map(|(key, value)| (*key, value.as_ref()))
++        .collect();
++    accumulate_report(report, &mut pooled);
++    accumulate_scores(report, &borrowed, &mut pooled);
++    pooled.into_vector()
++}

@@ -449,3 +449,7 @@ Rejected before run:
 
 Two historical cutoff-0 artifacts consumed zero fits. The older one caught four of eight dev malware with one FP among 3,031 benign samples. The newer artifact and the deployed model each caught one malware with one FP. The positive count limits what this comparison establishes. [Paired results](../../out/experiments/l25-campaign-20261203/deb/replay/)
 
+The refreshed corpus contained 35 training malware, eight dev malware and ten SHA-test malware. All had standalone package reports. No eligible SHA-test rows followed the prior cutoff `11524279851`. The package-findings layout produced nonempty vectors for all 35 training malware and all 48 sampled benign training reports. [Corpus support and layout coverage](../../out/experiments/l25-campaign-20261203/deb/support/support.json)
+
+Two matched fits used the same 35 malware and 512 benign standalone training packages. The control `321418028a9f54ab` retained the published feature layout. The treatment `51a0f253b3f3ef98` used the shared package-finding layout. On the dev pilot with eight malware and 400 benign packages, including 110 high-scoring benign packages from three earlier models, both refits caught zero malware at one FP. Published caught one at one FP. Both fits remain in research and consumed two of 15 slots. The pilot used no test scores. [Paired pilot and fit evidence](../../out/experiments/l25-campaign-20261203/deb/package_findings_pilot/comparison.json)
+

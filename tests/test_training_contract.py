@@ -1,8 +1,10 @@
 """Regression tests for evaluation identity and effective training settings."""
 
+import hashlib
 import json
 import sqlite3
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -182,6 +184,77 @@ def test_baseline_requires_matching_model_provenance_for_dev(db, tmp_path, monke
         baseline._require_held_out(db, tmp_path, [2])
 
 
+def test_paired_postgres_score_shares_membership_but_checks_each_model(tmp_path, monkeypatch):
+    reads = []
+
+    def split_keys(db, row_ids):
+        reads.append(row_ids)
+        return {2: "0" * 62 + "20"}
+
+    monkeypatch.setattr(baseline, "frozen_corpus", lambda db: nullcontext("snapshot"))
+    monkeypatch.setattr(baseline.collimator_data, "_is_pg", lambda db: True)
+    monkeypatch.setattr(baseline.collimator_data, "split_keys", split_keys)
+    monkeypatch.setattr(cache_identity, "model_revision", lambda root: "model-a")
+    (tmp_path / "training_provenance.json").write_text(json.dumps({
+        "training_partitions": ["train"], "model_revision": "model-a",
+    }))
+    rows = tmp_path / "rows.txt"
+    rows.write_text("2\n")
+    args = SimpleNamespace(db="postgres://local", row_ids_file=rows,
+                           output=tmp_path / "baseline.json", pilot_reference=[])
+    with pytest.raises(ValueError, match="training may include"):
+        baseline._score_subset(args, tmp_path, [(tmp_path / "legacy", tmp_path / "comparison.json")])
+    assert reads == [[2]]
+
+
+def test_paired_postgres_score_shares_only_matching_feature_inputs(tmp_path, monkeypatch):
+    from scipy.sparse import csr_matrix
+
+    monkeypatch.setattr(baseline, "frozen_corpus", lambda db: nullcontext("snapshot"))
+    monkeypatch.setattr(baseline.collimator_data, "_is_pg", lambda db: True)
+    monkeypatch.setattr(baseline.collimator_data, "split_keys", lambda db, ids: {2: "0" * 62 + "20"})
+    monkeypatch.setattr(cache_identity, "model_revision", lambda root: root.name)
+    monkeypatch.setattr(cache_identity, "evaluation_revision", lambda db, ids: "shared-cohort")
+    captured = []
+
+    def extract(db, rows, spec, *, n_workers):
+        assert rows == [(2, 0)]
+        marker = (spec.feature_names[0], features.feature_config_from_env().include_attack_features)
+        captured.append(marker)
+        yield csr_matrix([[float(len(captured))]]), np.zeros(1)
+
+    monkeypatch.setattr(features, "extract_labeled_from_db_batches", extract)
+    names = ("base", "candidate", "different-settings", "different-layout")
+    offsets = {name: index for index, name in enumerate(names)}
+    monkeypatch.setattr(baseline.bundle.Ensemble, "load_bundle", lambda directory: SimpleNamespace(
+        predict_proba=lambda matrix: matrix.toarray().ravel() + offsets[directory.name],
+    ))
+    monkeypatch.setattr(baseline, "_metrics", lambda rows, probs, **kwargs: {
+        "n_rows": len(rows), "scores": probs.tolist(),
+    })
+    arms = []
+    for name in names:
+        directory = tmp_path / name
+        directory.mkdir()
+        feature = "agg:attack_tactic_count" if name == "different-layout" else "agg:attack_technique_count"
+        features.FeatureSpec(feature_names=[feature], total_features=1).save(directory / "feature_spec.json")
+        (directory / "training_provenance.json").write_text(json.dumps({
+            "training_partitions": ["train"], "model_revision": name,
+            "feature_env": {"COLLIMATOR_ATTACK_FEATURES": "0" if name == "different-settings" else "1"},
+        }))
+        arms.append((directory, tmp_path / f"{name}.json"))
+    rows = tmp_path / "rows.txt"
+    rows.write_text("2\n")
+    args = SimpleNamespace(db="postgres://local", row_ids_file=rows, output=arms[0][1], pilot_reference=[],
+                           workers=1, route="general", cache_root=tmp_path / "cache")
+
+    for _ in range(2):
+        assert baseline._score_subset(args, arms[0][0], arms[1:]) == 0
+        assert [json.loads(path.read_text())["scores"] for _, path in arms] == [[1.], [2.], [4.], [6.]]
+    assert captured == [("agg:attack_technique_count", True), ("agg:attack_technique_count", False),
+                        ("agg:attack_tactic_count", True)]
+
+
 def test_baseline_replays_artifact_features_and_invalidates_cached_scores(tmp_path, monkeypatch):
     from scipy.sparse import csr_matrix
 
@@ -263,7 +336,7 @@ def test_saved_threshold_and_holdout_metrics_use_raw_scores():
 
 def test_tail_pilot_requires_dev_rows(db):
     with pytest.raises(ValueError, match="development cohort"):
-        baseline._tail_pilot(SimpleNamespace(db=db), np.array([2, 3]), "revision")
+        baseline._tail_pilot(SimpleNamespace(db=db), np.array([2, 3]))
 
 
 @pytest.mark.parametrize("seeds", [1, 2])
@@ -313,16 +386,29 @@ def test_experiment_artifacts_cache_and_database_mutation(tmp_path, monkeypatch,
     pilot_args.output = pilot_output
     pilot_args.pilot_reference = [baseline_output]
     pilot_args.pilot_benign_cap = 4
+    hashed_cohorts = []
+    original_revision = cache_identity.evaluation_revision
+
+    def track_revision(db, ids, **kwargs):
+        hashed_cohorts.append(len(ids))
+        return original_revision(db, ids, **kwargs)
+
     with monkeypatch.context() as patch:
         patch.setattr(baseline, "PILOT_REFERENCE_TAIL_SIZE", 2)
+        patch.setattr(cache_identity, "evaluation_revision", track_revision)
         assert baseline._score_subset(pilot_args, output) == 0
     pilot = json.loads(pilot_output.read_text())
     assert pilot["evaluation_scope"] == "tail_augmented_dev_pilot"
     assert pilot["pilot"]["reference_benign"] == 2
-    assert pilot["pilot"]["source_evaluation_revision"] == metrics["evaluation_revision"]
+    source_rows = np.array(sorted(first["test_sample_row_ids"]), dtype="<i8")
+    assert pilot["pilot"]["source_row_ids_sha256"] == hashlib.sha256(source_rows.tobytes()).hexdigest()
+    assert pilot["pilot"]["references"] == [{"model_hash": metrics["model_hash_used"],
+                                            "evaluation_revision": metrics["evaluation_revision"]}]
     assert pilot["evaluation_revision"] != metrics["evaluation_revision"]
     assert pilot["n_benign_holdout"] == 4
     assert pilot["n_malware_holdout"] == metrics["n_malware_holdout"]
+    assert hashed_cohorts and set(hashed_cohorts) == {pilot["n_rows"]}
+    assert pilot["n_rows"] < metrics["n_rows"]
     # Cache reuse must restore the keyed artifact without fitting another model.
     with monkeypatch.context() as patch:
         def unexpected_fit(*args, **kwargs):

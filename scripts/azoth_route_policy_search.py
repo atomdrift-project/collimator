@@ -26,6 +26,7 @@ from azoth_calibrate_ensemble import (
     _quantile_severity_threshold,
 )
 from collimator import bundle, features, policy
+from collimator.filegroups import load_scoped_filegroup_routes
 
 
 # Raw float32 model probabilities can equal one. An inactive route needs a
@@ -1856,11 +1857,16 @@ def _process_filetype(file_type: str) -> tuple[str, dict[str, Any]]:
         route_names.append(group_route)
     if type_route in routes:
         route_names.append(type_route)
+    primary_routes = set(route_names)
+    scoped_routes = _SHARED.get("scoped_filegroup_routes", {}).get(file_type, [])
+    route_names.extend(name for name in scoped_routes if name not in primary_routes)
     route_probs = {
         route_name: dense
         for route_name in route_names
         if (dense := _dense_route_probs(routes, route_name, indices)) is not None
     }
+    if missing := set(scoped_routes) - route_probs.keys():
+        raise ValueError(f"{file_type}: scoped filegroups have no dev scores: {sorted(missing)}")
     # Step-2 triage (opt-in, default OFF). A specialist pre-filter is redundant
     # with — and strictly more aggressive than — the policy search's own
     # candidate selection: the search already builds joint-OR candidates with and
@@ -1884,7 +1890,11 @@ def _process_filetype(file_type: str) -> tuple[str, dict[str, Any]]:
             file=sys.stderr,
         )
         del route_probs[type_route]
-    policy_inputs = [dict(route_probs)]
+    # Adding a candidate should leave the existing three-model policies in
+    # the search. A blend fit with an extra input re-estimates every weight.
+    policy_inputs = [{name: values for name, values in route_probs.items() if name in primary_routes}]
+    if len(route_probs) > len(policy_inputs[0]):
+        policy_inputs.append(route_probs)
     specialist_probs = route_probs.get(type_route)
     pareto = (
         _specialist_pareto_curve(specialist_probs, scoped_labels)
@@ -2059,6 +2069,10 @@ def main() -> int:
     parser.add_argument("--markdown", type=Path, default=Path("out/models/azoth/route_policies.md"))
     parser.add_argument("--override-route", action="append", default=[])
     parser.add_argument(
+        "--scoped-filegroup-routes", type=Path,
+        help="JSON mapping filetypes to explicitly scored filegroup candidates for policy search.",
+    )
+    parser.add_argument(
         "--previous-bundle", type=Path, default=None,
         help=(
             "Previous bundle path. When set, the script compares this "
@@ -2111,6 +2125,11 @@ def main() -> int:
     file_types = np.asarray([str(value) for value in score_table["file_types"]])
     filetype_to_group = {str(k): str(v) for k, v in config.get("filetype_to_group", {}).items()}
     routes = _route_arrays(score_table)
+    unique_filetypes = sorted(set(file_types))
+    scoped_filegroup_routes = load_scoped_filegroup_routes(args.scoped_filegroup_routes)
+    for filetype, named_routes in scoped_filegroup_routes.items():
+        if filetype not in unique_filetypes or set(named_routes) - routes.keys():
+            raise ValueError(f"{filetype}: scoped filegroup routes require dev data and scores for {named_routes}")
     _apply_route_overrides(
         db_path=args.db,
         score_table=score_table,
@@ -2134,8 +2153,7 @@ def main() -> int:
     _SHARED["config"] = config
     _SHARED["azoth_root"] = args.azoth_root
     _SHARED["total_benign"] = total_benign
-
-    unique_filetypes = sorted(set(file_types))
+    _SHARED["scoped_filegroup_routes"] = scoped_filegroup_routes
 
     # Recompute on dev. Score-only carry-forward missed label, partition,
     # and search-setting changes and could silently preserve leaky policies.
@@ -2178,6 +2196,8 @@ def main() -> int:
     }
     payload["budget_semantics"] = "resolution_adjusted_per_filetype_v1"
     payload["decision_rule"] = "saved_policy_sweep"
+    if scoped_filegroup_routes:
+        payload["scoped_filegroup_routes"] = scoped_filegroup_routes
     if errors := _swept_budget_errors(payload, config, score_table):
         for message in errors[:20]:
             print(f"policy_search: FP BUDGET: {message}", file=sys.stderr)

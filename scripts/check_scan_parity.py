@@ -132,6 +132,7 @@ def generate(output, args):
         specs.append(spec)
     specs.append(features.FeatureSpec.package_findings())
     specs.append(features.FeatureSpec.package_findings(sorted(features.package_shape_names())))
+    specs.append(base.with_package_member_shapes(sorted(features.package_shape_names())))
     bundles = []
     for index, spec in enumerate(specs):
         directory = output / f"synthetic-{index:02d}"

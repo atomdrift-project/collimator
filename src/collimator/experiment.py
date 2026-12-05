@@ -35,7 +35,7 @@ from sklearn.metrics import (
 from . import bundle, cache_identity, data, export, features, train
 from . import thresholds as _severity  # aliased: a local `thresholds` var shadows the name in recall_at_per_100M
 from .autocollie_selection import replay_feature_env
-from .filegroups import TRAINED_GROUPS
+from .filegroups import TRAINED_GROUPS, scoped_filegroup_filetypes
 from .model import predict_proba
 
 
@@ -131,6 +131,7 @@ def _corpus_cache_key(
     oof_fold_exclude: int | None = None,
     database_revision: str = "",
     evaluation_seed: int = 42,
+    selected_corpus_revision: str = "",
 ) -> str:
     """Deterministic hash for the row-selection parameters.
 
@@ -141,7 +142,7 @@ def _corpus_cache_key(
     the same snapshot cache and the second fold gets the first fold's
     rows back.
     """
-    blob = json.dumps({
+    identity = {
         "code_revision": cache_identity.code_revision("corpus"),
         "database_revision": database_revision,
         "evaluation_seed": evaluation_seed,
@@ -160,7 +161,10 @@ def _corpus_cache_key(
         # Distinct key space from pre-2026-08-03 caches, whose eval rows were
         # score-filtered — those corpora must not be reused.
         "eval_unfiltered": True,
-    }, sort_keys=True)
+    }
+    if selected_corpus_revision:
+        identity["selected_corpus_revision"] = selected_corpus_revision
+    blob = json.dumps(identity, sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
@@ -173,14 +177,21 @@ def _route_file_types(route: str) -> tuple[str, ...]:
         name = normalized.split("/", 1)[1].strip()
         if not name:
             raise ValueError(f"invalid experiment route: {route!r}")
+        if name == data.route_filetype(name):
+            # Corpus selection adds ordinary aliases itself. Preserve explicit
+            # spellings that runtime folds onto the route, such as tar.gz.
+            aliases = set(data.expand_filetype_aliases((name,)))
+            return (name, *(ft for ft in data.expand_route_filetypes((name,)) if ft not in aliases))
         return (name,)
     if normalized.startswith("filegroups/"):
         name = normalized.split("/", 1)[1].strip()
-        try:
+        if name in EXPERIMENT_FILEGROUPS:
             return EXPERIMENT_FILEGROUPS[name]
-        except KeyError as exc:
-            known = ", ".join(sorted(EXPERIMENT_FILEGROUPS))
-            raise ValueError(f"unknown experiment filegroup {name!r}; known groups: {known}") from exc
+        scoped = scoped_filegroup_filetypes()
+        if normalized in scoped:
+            return scoped[normalized]
+        known = ", ".join(sorted(set(EXPERIMENT_FILEGROUPS) | {route.split("/", 1)[1] for route in scoped}))
+        raise ValueError(f"unknown experiment filegroup {name!r}; known groups: {known}")
     raise ValueError(
         f"invalid experiment route {route!r}; expected general, filetypes/<name>, or filegroups/<name>",
     )
@@ -378,6 +389,163 @@ def _shared_nightly_corpus(cache_dir, key, db_path, selection, excluded_fold):
     return result, file_types[mask]
 
 
+# A nightly trains production and both OOF folds of a route from one pinned
+# cohort and, when the route has an accepted vocabulary, one frozen feature
+# spec, so every fold row is a production row with the same features.
+# Extracting all three read every row twice, an hour apart (2026-12-04, general:
+# production 2 h, fold A 60 min, fold B 63 min), and while reports were being
+# regraded the copies disagreed on 1.7% of fold B's rows. The first process to
+# arrive extracts the cohort once; production uses it whole, each fold takes
+# its rows, and nobody writes a per-run matrix cache. azoth-prune-experiment-cache
+# drops these directories on the same schedule as other cached matrices.
+
+
+def _shared_matrix_key(common_key: str, feature_cfg, feature_env: dict[str, str]) -> str:
+    """The cohort and everything that shapes features; not resource settings."""
+    semantic = {key: value for key, value in feature_env.items()
+                if not features._RESOURCE_SETTING.search(key)}
+    return _matrix_cache_key(f"shared:{common_key}", feature_cfg, semantic)
+
+
+def _write_shared_array(array: np.ndarray, path: Path) -> None:
+    """Persist one CSR array, linking the extractor's disk-backed file when it is one."""
+    source = getattr(array, "filename", None)
+    if (isinstance(array, np.memmap) and source and array.offset == 0
+            and os.path.getsize(source) == array.nbytes):
+        try:
+            os.link(source, path)
+            return
+        except OSError:
+            pass
+    np.ascontiguousarray(array).tofile(path)
+
+
+def _row_folds(samples, kept_ids: np.ndarray) -> np.ndarray:
+    """Each kept row's OOF fold (-1 for none), aligned to ``kept_ids``."""
+    ids = np.fromiter((s.row_id for s in samples), dtype=np.int64, count=len(samples))
+    folds = np.fromiter(
+        (-1 if (fold := data.oof_fold_of(s.group_id)) is None else fold for s in samples),
+        dtype=np.int8, count=len(samples))
+    return folds[np.searchsorted(ids, kept_ids)]
+
+
+def _extract_shared_matrix(root, cache_dir, common_key, db_path, selection, spec, n_workers) -> None:
+    corpus, file_types = _shared_nightly_corpus(cache_dir, common_key, db_path, selection, None)
+    _print_dataset_summary(corpus)
+    sorted_train = sorted(corpus.train_samples, key=lambda s: s.row_id)
+    sorted_test = sorted(corpus.test_samples, key=lambda s: s.row_id)
+    log.info("pass 2: extracting the cohort once for production and both folds "
+             "(worker-local DB fetching)")
+    identity: dict[str, Any] = {}
+    X_train, y_train, X_test, y_test = features.extract_partitioned_from_db(
+        db_path, [(s.row_id, s.label) for s in sorted_train],
+        [(s.row_id, s.label) for s in sorted_test], spec,
+        n_workers=features.clamp_workers_to_available_ram(n_workers), identity=identity,
+    )
+    train_ids = np.fromiter((s.row_id for s in sorted_train), dtype=np.int64, count=len(sorted_train))
+    file_types = np.asarray(file_types, dtype=str)[np.searchsorted(train_ids, identity["train_row_ids"])]
+    staging = root.with_name(f"{root.name}.tmp-{os.getpid()}")
+    shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir(parents=True)
+    layout: dict[str, Any] = {}
+    for part, matrix in (("train", X_train), ("test", X_test)):
+        for name in ("data", "indices", "indptr"):
+            array = getattr(matrix, name)
+            _write_shared_array(array, staging / f"{part}_{name}")
+            layout[f"{part}_{name}"] = str(array.dtype)
+        layout[f"{part}_shape"] = list(matrix.shape)
+    np.savez(
+        staging / "rows.npz",
+        y_train=np.asarray(y_train), y_test=np.asarray(y_test), train_file_types=file_types,
+        train_row_ids=identity["train_row_ids"], test_row_ids=identity["test_row_ids"],
+        test_digests=np.frombuffer(identity["test_digests"], dtype=np.uint8),
+        train_folds=_row_folds(sorted_train, identity["train_row_ids"]),
+        test_folds=_row_folds(sorted_test, identity["test_row_ids"]),
+        layout=np.asarray(json.dumps(layout)),
+    )
+    spec.save(staging / "spec.json")
+    os.replace(staging, root)  # the directory's existence marks it complete
+    log.info("shared cohort matrix: %s (%d train, %d test rows)", root, X_train.shape[0], X_test.shape[0])
+
+
+def _load_shared_matrix(root: Path):
+    with np.load(root / "rows.npz", allow_pickle=False) as saved:
+        rows = {name: saved[name] for name in saved.files}
+    layout = json.loads(str(rows.pop("layout")))
+
+    def mapped(part: str) -> sp.csr_matrix:
+        matrix = sp.csr_matrix(tuple(layout[f"{part}_shape"]), dtype=np.float32)
+        for name in ("data", "indices", "indptr"):
+            dtype = np.dtype(layout[f"{part}_{name}"])
+            path = root / f"{part}_{name}"
+            size = path.stat().st_size // dtype.itemsize
+            setattr(matrix, name, np.memmap(path, dtype=dtype, mode="r", shape=(size,))
+                    if size else np.empty(0, dtype=dtype))
+        return matrix
+
+    return features.FeatureSpec.load(root / "spec.json"), mapped("train"), mapped("test"), rows
+
+
+_FOLD_SLICE_ROWS = 100_000
+
+
+def _fold_rows(matrix: sp.csr_matrix, keep: np.ndarray) -> sp.csr_matrix:
+    """The kept rows of a mapped cohort matrix, themselves on disk when a scratch directory is set.
+
+    A fold keeps half the cohort. Sliced in memory that is about 20 GiB of anonymous pages
+    at full size which the fit's reservation (learned from fits that read a mapped matrix)
+    does not cover. Written through MatrixWriter the slice is reclaimable file pages, as a
+    fold's own extraction was. Rows are taken in order, so the source is read front to back.
+    """
+    directory = os.getenv("COLLIMATOR_MATRIX_DISK_DIR")
+    if not directory or not len(keep):
+        return matrix[keep]
+    from .matrix_store import MatrixWriter
+    writer = MatrixWriter(directory, matrix.shape[1])
+    try:
+        for start in range(0, len(keep), _FOLD_SLICE_ROWS):
+            block = matrix[keep[start:start + _FOLD_SLICE_ROWS]]
+            writer.append(block, np.zeros(block.shape[0], dtype=np.float32))
+        sliced, _ = writer.finish()
+    finally:
+        writer.close()
+    return sliced
+
+
+def _shared_nightly_matrix(cache_dir, common_key, key, db_path, selection, spec, n_workers, excluded_fold):
+    """The cohort's matrices for production (``excluded_fold`` None) or one fold.
+
+    Returns what a matrix-cache hit returns, plus the evaluation row digests.
+    """
+    root = cache_dir / f"shared_matrix_{key}"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    with (cache_dir / f"shared_matrix_{key}.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log.info("waiting for the shared cohort matrix; production and folds extract it once")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        if not root.is_dir():
+            _extract_shared_matrix(root, cache_dir, common_key, db_path, selection, spec, n_workers)
+        spec, X_train, X_test, rows = _load_shared_matrix(root)
+    os.utime(root)
+    train_keep = rows["train_folds"] != (-2 if excluded_fold is None else excluded_fold)
+    test_keep = rows["test_folds"] != (-2 if excluded_fold is None else excluded_fold)
+    if excluded_fold is not None:
+        X_train = _fold_rows(X_train, np.flatnonzero(train_keep))
+        X_test = _fold_rows(X_test, np.flatnonzero(test_keep))
+    digests = rows["test_digests"].reshape(-1, 32)[test_keep].tobytes()
+    revision = cache_identity.evaluation_hasher(db_path)
+    revision.update(digests)
+    test_row_ids = rows["test_row_ids"][test_keep]
+    log.info("shared cohort matrix%s: %d train, %d test rows",
+             "" if excluded_fold is None else f" without fold {excluded_fold}",
+             X_train.shape[0], X_test.shape[0])
+    return (spec, X_train, rows["y_train"][train_keep], X_test, rows["y_test"][test_keep],
+            rows["train_file_types"][train_keep], test_row_ids,
+            features.evaluation_digest_prefixes(digests, len(test_row_ids)), revision.hexdigest())
+
+
 @timed('cache.matrix_write')
 def _save_matrix_cache(
     cache_dir: Path,
@@ -487,6 +655,44 @@ class ExperimentCorpus:
     test_samples: list[ExperimentSample]
 
 
+def _validate_selected_corpus(
+    db_path: Path | str,
+    corpus: ExperimentCorpus,
+    *,
+    max_id: int,
+    route_file_types: tuple[str, ...],
+    oof_fold_exclude: int | None,
+) -> tuple[ExperimentCorpus, str]:
+    partitions = tuple(sorted(samples, key=lambda sample: sample.row_id)
+                       for samples in (corpus.train_samples, corpus.test_samples))
+    ids = [sample.row_id for samples in partitions for sample in samples]
+    if not partitions[0] or not partitions[1]:
+        raise ValueError("Selected corpus needs both train and dev rows")
+    if len(set(ids)) != len(ids) or any(row_id <= 0 or row_id > max_id for row_id in ids):
+        raise ValueError("Selected corpus row IDs must be distinct and inside the pinned snapshot")
+    live_samples = data.selected_sample_metadata(db_path, ids)
+    allowed = set(data.expand_filetype_aliases(route_file_types))
+    revision = hashlib.sha256()
+    validated = []
+    for partition, samples in zip(("train", "dev"), partitions, strict=True):
+        validated_partition = []
+        for sample in samples:
+            live = live_samples.get(sample.row_id)
+            if live is None or live[:2] != (sample.group_id, sample.label):
+                raise ValueError(f"Selected corpus row {sample.row_id} has a missing or changed SHA or label")
+            digest, label, file_type = live
+            if data.partition_of(digest) != partition or sample.is_test != (partition == "dev"):
+                raise ValueError(f"Selected corpus row {sample.row_id} must be in the SHA {partition} partition")
+            if allowed and file_type not in allowed:
+                raise ValueError(f"Selected corpus row {sample.row_id} is outside this route: {file_type}")
+            if partition == "train" and oof_fold_exclude is not None and data.oof_fold_of(digest) == oof_fold_exclude:
+                raise ValueError(f"Selected corpus row {sample.row_id} is in the excluded OOF fold")
+            revision.update(json.dumps((partition, sample.row_id, digest, label, file_type, sample.score)).encode())
+            validated_partition.append(ExperimentSample(sample.row_id, label, sample.is_test, digest, sample.score, file_type))
+        validated.append(validated_partition)
+    return ExperimentCorpus(*validated), revision.hexdigest()
+
+
 def _reservoir_update(
     bucket: list[ExperimentSample],
     sample: ExperimentSample,
@@ -522,19 +728,19 @@ def sample_partitioned_reports(
     evaluation_seed: int = 42,
     apply_oof_exclusion: bool = True,
 ) -> ExperimentCorpus:
-    """Reservoir-sample train rows and optionally cap the external test bucket.
+    """Reservoir-sample train rows and optionally cap the development bucket.
 
     If train_samples > 0, we reservoir-sample train rows to that target,
     balancing malware/benign 50/50.
-    If train_samples == 0, we take ALL non-test rows from the stream (natural distribution).
+    If train_samples == 0, we take all eligible train rows from the stream.
 
-    If max_test_samples > 0, we reservoir-sample test rows to that target.
+    If max_test_samples > 0, we reservoir-sample dev rows to that target.
     Default behavior balances malware/benign 50/50 (preserves F1/AUC semantics).
     Setting ``test_natural_prevalence=True`` removes the per-class cap so the
     test set carries the route's true class ratio — important for resolving
     recall@k FP/M, since the metric needs as many benigns as the holdout can
     provide (route benign counts dominate the FP/M denominator).
-    If max_test_samples == 0, we take ALL test rows from the stream (natural distribution).
+    If max_test_samples == 0, we take all dev rows from the stream.
     """
     # Each class/partition owns its RNG. Training budgets, score filters and
     # fit seeds must not move the evaluation cohort (or the benign reservoir).
@@ -588,18 +794,17 @@ def sample_partitioned_reports(
             else:
                 log.warning("ignoring EXP_OOF_FOLD_EXCLUDE=%d (need 0 or 1)", value)
 
-    # Stream the full labeled population. MIN_SAMPLE_SCORE is
-    # a train-side hygiene floor, applied below to train rows only — baked
-    # into the stream it also shrank the EVAL benign pool, which changes the
-    # FP denominator and can flip the 25k operating-point regime (PE: 24,776
-    # vs 25,376 benign = ~10pp of reported L25 recall, pure measurement).
-    # Screens must measure the same benign universe deploy calibrates on.
+    # A legacy total limit counts rows before excluding test, so keep the
+    # original prefix for limited calls. Apply MIN_SAMPLE_SCORE to training
+    # rows below. Applying it in the stream would shrink the dev benign pool
+    # and change the false-positive denominator.
     for row in data.stream_corpus(
         db_path,
         limit=total_limit,
         max_id=max_id,
         file_types=route_file_types or None,
         scores="all" if data.MIN_SAMPLE_SCORE > 0 else "bad",
+        partitions=("train", "dev") if total_limit == 0 else None,
     ):
         row_id, label, score = row.row_id, row.label, row.score
         partition, group_id = row.partition, row.canonical_sha256
@@ -904,8 +1109,13 @@ def run_experiment(
     experiment_idea: str = "adhoc",
     route: str = "general",
     rerun_existing: bool = False,
+    selected_corpus: ExperimentCorpus | None = None,
 ) -> dict[str, object]:
-    """Run a fast subsampled train cycle evaluated on the full external test bucket."""
+    """Run a training experiment with a reserved development cohort.
+
+    A supplied corpus replaces automatic row selection. Its live identities
+    are checked inside the pinned snapshot and key both the fit and caches.
+    """
     started = time.perf_counter()
     from .model_config import parse_ensemble_seeds, feature_spec_digest, pinned_feature_spec
     requested_seeds = parse_ensemble_seeds(os.getenv('COLLIMATOR_ENSEMBLE_SEEDS', ''))
@@ -930,6 +1140,9 @@ def run_experiment(
     pinned_cohort = bool(os.getenv("AZOTH_CHECKPOINT_DIR", "").strip())
     evaluation_seed = int(os.getenv("EXP_EVAL_SEED", "42"))
 
+    # In-process callers may set a new feature environment for each fit.
+    features.feature_config_from_env.cache_clear()
+    features.allowed_features.cache_clear()
     feature_cfg = features.feature_config_from_env()
     feature_env = _collimator_env()
     if drop_feature_prefixes is None:
@@ -976,6 +1189,14 @@ def run_experiment(
     _oof_fold_exclude: int | None = None
     if _oof_fold_exclude_str in {"0", "1"}:
         _oof_fold_exclude = int(_oof_fold_exclude_str)
+    selected_corpus_revision = ""
+    if selected_corpus is not None:
+        selected_corpus, selected_corpus_revision = _validate_selected_corpus(
+            db_path, selected_corpus, max_id=pinned_max_id, route_file_types=route_file_types,
+            oof_fold_exclude=_oof_fold_exclude,
+        )
+        train_samples = len(selected_corpus.train_samples)
+        max_test_samples = len(selected_corpus.test_samples)
     aggregation = bundle.validate_ensemble_aggregation(feature_env.get("COLLIMATOR_ENSEMBLE_AGGREGATION", "mean"))
     experiment_spec: dict[str, object] = {
         "database_revision": db_revision,
@@ -1014,6 +1235,8 @@ def run_experiment(
     }
     if requested_seeds is not None:
         experiment_spec['ensemble_seeds'] = requested_seeds
+    if selected_corpus_revision:
+        experiment_spec["selected_corpus_revision"] = selected_corpus_revision
     pinned_digest = feature_spec_digest(feature_env)
     if pinned_digest:
         experiment_spec['pinned_feature_spec_revision'] = pinned_digest
@@ -1055,6 +1278,7 @@ def run_experiment(
             oof_fold_exclude=_oof_fold_exclude,
             database_revision=corpus_revision,
             evaluation_seed=evaluation_seed,
+            selected_corpus_revision=selected_corpus_revision,
         )
         if cache_dir
         else ""
@@ -1071,15 +1295,39 @@ def run_experiment(
     # database changes later. Old caches without this evidence are rebuilt.
     test_row_ids: np.ndarray | None = None
     test_row_digests: np.ndarray | None = None
-    cached_matrices = _load_matrix_cache(cache_dir, matrix_hash) if cache_dir else None
-    if cached_matrices is not None:
+    shared_matrix = None
+    shared_spec = pinned_feature_spec(feature_env) if cache_dir and selected_corpus is None else None
+    if shared_spec is not None and pinned_cohort and train_samples == max_test_samples == total_limit == 0:
+        common_key = _corpus_cache_key(
+            seed, 0, 0, min_malware_training_score, pinned_max_id, route, route_file_types, 0,
+            test_natural_prevalence=test_natural_prevalence, oof_fold_exclude=None,
+            database_revision=corpus_revision, evaluation_seed=evaluation_seed,
+        )
+        selection = dict(train_samples=0, max_test_samples=0, total_limit=0, seed=seed,
+                         min_malware_training_score=min_malware_training_score,
+                         max_id=pinned_max_id, route_file_types=route_file_types,
+                         test_natural_prevalence=test_natural_prevalence,
+                         evaluation_seed=evaluation_seed)
+        shared_matrix = _shared_nightly_matrix(
+            cache_dir, common_key, _shared_matrix_key(common_key, feature_cfg, feature_env),
+            db_path, selection, shared_spec, n_workers, _oof_fold_exclude)
+    cached_matrices = (_load_matrix_cache(cache_dir, matrix_hash)
+                       if cache_dir and shared_matrix is None else None)
+    if shared_matrix is not None:
+        (spec, X_train, y_train, X_test, y_test, train_file_types, test_row_ids,
+         test_row_digests, eval_revision) = shared_matrix
+        spec.bind_metric_contract()
+        print(f"\nEXPERIMENT (shared cohort matrices: {X_train.shape[0]} train, {X_test.shape[0]} test)")
+    elif cached_matrices is not None:
         spec, X_train, y_train, X_test, y_test, train_file_types, test_row_ids, eval_revision = cached_matrices
         test_row_digests = _load_test_row_digests(cache_dir, matrix_hash)
         spec.bind_metric_contract()
         print(f"\nEXPERIMENT (cached matrices: {X_train.shape[0]} train, {X_test.shape[0]} test)")
     else:
         # --- Cache level 1: corpus row selections + file types ----------------
-        if cache_dir and pinned_cohort and train_samples == max_test_samples == total_limit == 0:
+        if selected_corpus is not None:
+            cached_corpus = None
+        elif cache_dir and pinned_cohort and train_samples == max_test_samples == total_limit == 0:
             common_key = _corpus_cache_key(
                 seed, 0, 0, min_malware_training_score, pinned_max_id, route, route_file_types, 0,
                 test_natural_prevalence=test_natural_prevalence, oof_fold_exclude=None,
@@ -1097,7 +1345,7 @@ def run_experiment(
         if cached_corpus is not None:
             corpus, train_file_types = cached_corpus
         else:
-            corpus = sample_partitioned_reports(
+            corpus = selected_corpus if selected_corpus is not None else sample_partitioned_reports(
                 db_path,
                 train_samples=train_samples,
                 max_test_samples=max_test_samples,
@@ -1166,6 +1414,10 @@ def run_experiment(
         test_row_ids = extracted_identity["test_row_ids"]
         test_row_digests = extracted_identity.get("test_row_digests")
         eval_revision = extracted_identity["evaluation_revision"]
+        if selected_corpus is not None:
+            if (not np.array_equal(extracted_identity["train_row_ids"], [sample.row_id for sample in sorted_train])
+                    or not np.array_equal(test_row_ids, [sample.row_id for sample in sorted_test])):
+                raise ValueError("Feature extraction changed the explicitly selected train or dev rows")
         # Deleted/invalid reports are dropped by extraction. Keep training
         # file-type weights aligned with the actual matrix rows as well.
         if len(extracted_identity["train_row_ids"]) != len(train_ids_labels):

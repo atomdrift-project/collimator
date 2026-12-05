@@ -63,6 +63,7 @@ def test_captured_revision_matches_live_and_survives_cache_reuse(corpus, tmp_pat
 def test_deleted_and_invalid_rows_keep_ids_labels_and_features_aligned(corpus, monkeypatch):
     path, training, evaluation, spec = corpus
     monkeypatch.setattr(features, "_feature_batch_size", lambda _: 80)
+    monkeypatch.setenv("COLLIMATOR_FETCH_MAX_FILES", "5")
     with sqlite3.connect(path) as conn:
         conn.execute("DELETE FROM samples WHERE id IN (?,?)", (training[0][0], evaluation[0][0]))
         set_report(conn, evaluation[1][0], [])

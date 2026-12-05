@@ -302,20 +302,22 @@ def test_parallel_vocab_matches_serial_across_shard_rotation(
         merges = []
         original_merge = VocabularyCounts.merge
 
-        def merge(counts, view):
-            if view.family == "bigram":
+        def merge(counts, view, **options):
+            # RangedMerge's writers call merge() once per slice; those are counted at add().
+            if view.family == "bigram" and "key_range" not in options and not Path(view.path).name.startswith("range-"):
                 merges.append(view.path)
-            original_merge(counts, view)
+            original_merge(counts, view, **options)
 
         monkeypatch.setattr(VocabularyCounts, "merge", merge)
-        # A scratch destination takes shards through the tiered merger instead of merge();
+        # Shards reach the destination through a merger instead of merge();
         # either way each sealed shard must enter the merge exactly once.
-        original_add = TieredMerge.add
-        def add(merger, view):
-            if view.family == "bigram":
-                merges.append(view.path)
-            original_add(merger, view)
-        monkeypatch.setattr(TieredMerge, "add", add)
+        from collimator.vocabulary import RangedMerge
+        for merger_class in (TieredMerge, RangedMerge):
+            def add(merger, view, original_add=merger_class.add):
+                if view.family == "bigram":
+                    merges.append(view.path)
+                original_add(merger, view)
+            monkeypatch.setattr(merger_class, "add", add)
         if reverse_results:
             original_iter = features._bounded_unordered_iter
 
@@ -343,6 +345,7 @@ def test_tiered_merge_in_the_pipeline_builds_the_serial_vocabulary(tmp_path, mon
     monkeypatch.setenv("COLLIMATOR_VOCAB_SHARD_BATCHES", "1")
     monkeypatch.setenv("COLLIMATOR_VOCAB_MERGE_FANIN", str(fan_in))
     monkeypatch.setenv("COLLIMATOR_VOCAB_MERGE_THREADS", "3")
+    monkeypatch.setenv("COLLIMATOR_VOCAB_MERGE_RANGES", "1")  # the ranged merger is the default path
     for name in ("BIGRAM_MIN_FREQ", "TRIGRAM_MIN_FREQ", "TIERED_BIGRAM_MIN_FREQ", "TIERED_TRIGRAM_MIN_FREQ"):
         monkeypatch.setenv(f"COLLIMATOR_{name}", "1")
     for name in ("TIERED_CRIT_BIGRAMS", "TIERED_CRIT_TRIGRAMS", "EXTENDED_METRICS"):

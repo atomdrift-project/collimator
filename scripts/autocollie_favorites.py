@@ -34,8 +34,11 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
+import subprocess
 import sys
 from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -211,7 +214,7 @@ def load_promoted(baselines_path: Path) -> set[str]:
     return keys
 
 
-def extract_run_record(path: Path) -> dict[str, Any] | None:
+def extract_run_record(path: Path, *, package_replays: bool = False) -> dict[str, Any] | None:
     """Pull the gate-relevant fields from a run JSON. Returns None when
     the run lacks the minimum needed to estimate a verdict."""
     try:
@@ -221,6 +224,14 @@ def extract_run_record(path: Path) -> dict[str, Any] | None:
     route = run.get("route")
     if not isinstance(route, str):
         return None
+    if run.get("package_replay"):
+        if not package_replays:
+            return None
+        rank = recent_l25_rank(run)
+        if rank is None:
+            return None
+        return {"route": route, "key": run.get("experiment_key"), "ts": str(run.get("timestamp") or ""),
+                "idea": str(run.get("idea") or ""), "l25_rank": rank, "has_apples": bool(rank[0])}
     metrics = run.get("sampled_test_metrics") or {}
     ap = metrics.get("avg_precision")
     if not _is_finite(ap):
@@ -255,7 +266,58 @@ def extract_run_record(path: Path) -> dict[str, Any] | None:
         "baseline": deployed if has_apples else None,
         "has_apples": has_apples,
         "train_config": run.get("train_config") or {},
+        "l25_rank": recent_l25_rank(run),
     }
+
+
+def recent_l25_rank(run: dict[str, Any]) -> tuple | None:
+    """Prefer the broadest paired dev evidence measured with the L25 FP allowance."""
+    routed = [row for row in (run.get("routed_assessments") or [])
+              if row.get("level") == 25 and not str(row.get("status", "")).startswith("superseded")]
+    if routed and routed[-1].get("status") in {
+        "failed", "rejected", "failed matched archival comparison", "exceeds_archived_allowance",
+        "failed_dev_fp_budget", "recall_regression_on_dev",
+    }:
+        return None
+    sampled = run.get("sampled_test_metrics") or {}
+    deployed = run.get("deployed_on_same_data") or {}
+    evidence = []
+    if deployed.get("held_out") is True and run.get("evaluation_revision") and deployed.get("evaluation_revision") == run["evaluation_revision"]:
+        if (deployed.get("n_benign") == sampled.get("n_benign_holdout")
+                and deployed.get("n_malware") == sampled.get("n_malware_holdout")):
+            evidence.append(sampled | {"deployed_level_budget_recall": deployed.get("level_budget_recall"),
+                                       "deployed_level_budget_fp": deployed.get("level_budget_fp")})
+    evidence.extend(row for row in (run.get("research_evaluations") or []) if row.get("partition") == "dev")
+    paired = []
+    for row in evidence:
+        recall, incumbent = row.get("level_budget_recall"), row.get("deployed_level_budget_recall")
+        fp, incumbent_fp = row.get("level_budget_fp"), row.get("deployed_level_budget_fp")
+        budget = row.get("level_budget_fp_budget")
+        benign, malware = row.get("n_benign_holdout"), row.get("n_malware_holdout")
+        if (row.get("level_budget_level") == 25 and row.get("level_budget_contract") == 1
+                and all(_is_finite(value) for value in (recall, incumbent, fp, incumbent_fp, budget, benign, malware))
+                and benign > 0 and malware > 0):
+            paired.append((benign, malware, recall - incumbent, recall, fp, incumbent_fp, budget))
+    if not paired:
+        fp, budget, recall = (sampled.get(key) for key in ("level_budget_fp", "level_budget_fp_budget", "level_budget_recall"))
+        benign, malware = sampled.get("n_benign_holdout"), sampled.get("n_malware_holdout")
+        if (sampled.get("level_budget_level") == 25 and sampled.get("level_budget_contract") == 1
+                and all(_is_finite(value) for value in (fp, budget, recall, benign, malware))
+                and recall > 0 and fp <= budget and benign > 0 and malware > 0):
+            return 0, recall, recall, -fp, benign, malware
+        return None
+    benign, malware, gain, recall, fp, incumbent_fp, budget = max(paired)
+    if recall <= 0 or fp > budget or gain < 0 or (gain == 0 and fp >= incumbent_fp):
+        return None
+    return 1, gain, recall, -fp, benign, malware
+
+
+def read_timestamp(value: str) -> datetime | None:
+    try:
+        # Collimator's older naive run timestamps use the host's local time.
+        return datetime.fromisoformat(value).astimezone(timezone.utc)
+    except ValueError:
+        return None
 
 
 def ranking_key(record: dict[str, Any]) -> tuple[int, float, float, str]:
@@ -452,7 +514,16 @@ def main() -> int:
                              "candidates whose most-recent failed attempt "
                              "is less than N days ago. Default 2.0. "
                              "0 disables.")
+    parser.add_argument("--last-hours", type=float, help="Replay only runs completed in this rolling window, ranked by measured L25.")
+    parser.add_argument("--replay-validator", type=Path, help="Autocollie binary that checks each selected recipe without training.")
+    parser.add_argument("--collimator", type=Path, default=Path.cwd())
+    parser.add_argument("--autocollie", type=Path, default=Path("../autocollie"))
+    parser.add_argument("--max-route-experiments", type=int, help="Cap fits per route, counting keyed runs in the window and reserving three per replay.")
     args = parser.parse_args()
+    if args.last_hours is not None and (not math.isfinite(args.last_hours) or args.last_hours <= 0 or not args.replay_plan or not args.replay_validator):
+        parser.error("--last-hours requires a positive window, --replay-plan, and --replay-validator")
+    if args.max_route_experiments is not None and (args.last_hours is None or args.max_route_experiments < 1):
+        parser.error("--max-route-experiments requires --last-hours and a positive cap")
 
     if not args.runs_dir.is_dir():
         print(f"error: runs dir {args.runs_dir} not found", file=sys.stderr)
@@ -461,12 +532,34 @@ def main() -> int:
     promoted = set() if args.include_promoted else load_promoted(args.baselines)
 
     records: list[dict[str, Any]] = []
+    recent_keys: dict[str, set[str]] = defaultdict(set)
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(hours=args.last_hours) if args.last_hours is not None else None
     scanned = 0
     for path in sorted(args.runs_dir.glob("*.json")):
         if path.name.endswith("_feature_spec.json"):
             continue
         scanned += 1
-        rec = extract_run_record(path)
+        rec = extract_run_record(path, package_replays=since is not None)
+        if since is not None:
+            # Only the canonical key file counts. Timestamp aliases duplicate fits.
+            if not re.fullmatch(r"[0-9a-f]{16}", path.stem):
+                continue
+            if rec is None:
+                try:
+                    journal = json.loads(path.read_text())
+                except (OSError, ValueError):
+                    continue
+                finished = read_timestamp(str(journal.get("timestamp") or ""))
+                if finished and since <= finished <= now and journal.get("experiment_key") == path.stem and isinstance(journal.get("route"), str):
+                    recent_keys[journal["route"]].add(path.stem)
+                continue
+            finished = read_timestamp(rec["ts"])
+            if not finished or not since <= finished <= now or rec["key"] != path.stem:
+                continue
+            recent_keys[rec["route"]].add(rec["key"])
+            if rec["route"].endswith("_frozen") or rec["l25_rank"] is None:
+                continue
         if rec is None:
             continue
         if rec["key"] in promoted:
@@ -482,8 +575,8 @@ def main() -> int:
         # Filter to ✓-verdict candidates only; further drop ones whose last
         # replay attempt failed within the cooldown window. Per-route dedup
         # so we don't queue the same idea twice.
-        from datetime import datetime, timezone, timedelta  # noqa: PLC0415
-        records = dedup_by_idea(records)
+        if since is None:
+            records = dedup_by_idea(records)
         if args.route:
             # Accept either a single route or a comma-separated list, matching
             # the autocollie binary's `--routes` syntax so operators don't
@@ -496,9 +589,7 @@ def main() -> int:
         if args.replay_cooldown > 0:
             cooldown_cutoff = datetime.now(timezone.utc) - timedelta(days=args.replay_cooldown)
         for rec in records:
-            paired = rec["has_apples"]
-            ok, _ = estimate_current_verdict(rec["candidate"], rec["baseline"], paired)
-            if not ok:
+            if since is None and not estimate_current_verdict(rec["candidate"], rec["baseline"], rec["has_apples"])[0]:
                 continue
             if rec["key"] in history:
                 h = history[rec["key"]]
@@ -525,15 +616,29 @@ def main() -> int:
                             continue  # too soon to retry this one
                     except ValueError:
                         pass
-            eligible.append((replay_score(rec), rec))
+            eligible.append((rec["l25_rank"] + (rec["ts"], rec["key"]) if since is not None else replay_score(rec), rec))
         eligible.sort(key=lambda x: x[0], reverse=True)
         # Top N per route, but emit globally ranked.
         per_route_count: dict[str, int] = {}
+        accepted_ideas: set[tuple[str, str]] = set()
         emitted = 0
         for _, rec in eligible:
             n = per_route_count.get(rec["route"], 0)
             if n >= args.top:
                 continue
+            if args.max_route_experiments is not None and len(recent_keys[rec["route"]]) + 3 * (n + 1) > args.max_route_experiments:
+                continue
+            identity = rec["route"], rec["idea"]
+            if identity in accepted_ideas:
+                continue
+            if args.replay_validator is not None:
+                check = subprocess.run([str(args.replay_validator.resolve()), "replay", "--check-recipe", "--key", rec["key"],
+                                        "--collimator", str(args.collimator.resolve()), "--autocollie", str(args.autocollie.resolve())],
+                                       capture_output=True, text=True, check=False)
+                if check.returncode:
+                    print(f"skip {rec['route']} {rec['key']}: {check.stderr.strip()}", file=sys.stderr)
+                    continue
+            accepted_ideas.add(identity)
             per_route_count[rec["route"]] = n + 1
             print(f"{rec['key']}\t{rec['route']}\t{rec['idea']}")
             emitted += 1

@@ -201,6 +201,26 @@ def test_compact_unordered_metadata_preserves_ids_and_partitions():
         db.unlink()
 
 
+def test_partition_scoped_metadata_matches_canonical_sha_boundaries():
+    from collimator.data import partition_of, stream_labeled_metadata_full, stream_labeled_metadata_full_with_size
+
+    db = _create_test_db([
+        {"sha256": f"{i:062x}{last:02x}", "label": "good", "report": _minimal_report(),
+         "path": f"/example/{i}.txt", "score": i}
+        for i, last in enumerate((0, 31, 32, 63, 64, 255), start=1)
+    ])
+    try:
+        for stream in (stream_labeled_metadata_full, stream_labeled_metadata_full_with_size):
+            full = list(stream(db))
+            assert len(full) == 6
+            for partitions in (("dev", "test"), ("train", "test"), ("dev",), ()):
+                expected = [row for row in full if partition_of(row[-1]) in partitions]
+                assert list(stream(db, partitions=partitions)) == expected
+            assert list(stream(db, partition="dev", limit=1)) == []
+    finally:
+        db.unlink()
+
+
 def test_load_labeled_samples() -> None:
     db = _create_test_db([
         (_sha("a"), "bad", _minimal_report()),

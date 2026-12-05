@@ -49,6 +49,100 @@ def test_experiment_preserves_vocab_worker_request_and_rebudgets_extraction(tmp_
     assert events == [("vocabulary", 48), ("budget", 48), ("extraction", 3)]
 
 
+def test_experiment_reloads_feature_settings_between_fits(tmp_path, monkeypatch):
+    from collimator import experiment
+
+    db_path = tmp_path / "demo.db"
+    create_demo_db(db_path, n_benign=32, n_malware=32, seed=7)
+    observed = []
+
+    class VocabularyReached(Exception):
+        pass
+
+    def vocabulary(*args, **kwargs):
+        observed.append(features.feature_config_from_env().include_context_keywords)
+        raise VocabularyReached
+
+    monkeypatch.delenv("COLLIMATOR_FEATURE_SPEC_FILE", raising=False)
+    monkeypatch.setattr(features, "build_vocab_from_db", vocabulary)
+    try:
+        for enabled in ("0", "1"):
+            monkeypatch.setenv("COLLIMATOR_CONTEXT_KEYWORDS", enabled)
+            with pytest.raises(VocabularyReached):
+                experiment.run_experiment(db_path, train_samples=40, n_workers=1)
+        assert observed == [False, True]
+    finally:
+        features.feature_config_from_env.cache_clear()
+
+
+def test_explicit_cohorts_with_equal_caps_use_distinct_cached_rows(tmp_path, monkeypatch):
+    from collimator import experiment
+
+    db = tmp_path / "demo.db"
+    create_demo_db(db, n_benign=80, n_malware=80, seed=7)
+    roster = experiment.sample_partitioned_reports(db, train_samples=60, max_test_samples=20)
+    first = experiment.ExperimentCorpus(roster.train_samples[:20], roster.test_samples[:10])
+    second = experiment.ExperimentCorpus(roster.train_samples[20:40], roster.test_samples[:10])
+    cache = tmp_path / "shared-cache"
+    extracted_rows, matrix_keys, fit_keys = [], [], []
+    experiment_key = experiment._experiment_key
+
+    def remember_fit_key(spec):
+        key = experiment_key(spec)
+        fit_keys.append(key)
+        return key
+
+    def record_matrix_lookup(directory, key):
+        assert directory == cache
+        matrix_keys.append(key)
+        return None
+
+    class ExtractionReached(Exception):
+        pass
+
+    def extract(db_path, train, dev, spec, **kwargs):
+        extracted_rows.append((train, dev))
+        raise ExtractionReached
+
+    monkeypatch.setattr(experiment, "_experiment_key", remember_fit_key)
+    monkeypatch.setattr(experiment, "_load_matrix_cache", record_matrix_lookup)
+    monkeypatch.setattr(features, "build_vocab_from_db", lambda *a, **kw: features.FeatureSpec())
+    monkeypatch.setattr(features, "extract_partitioned_from_db", extract)
+    monkeypatch.setattr(experiment, "sample_partitioned_reports", lambda *a, **kw: pytest.fail("resampled curated rows"))
+    monkeypatch.delenv("COLLIMATOR_FEATURE_SPEC_FILE", raising=False)
+    monkeypatch.delenv("EXP_OOF_FOLD_EXCLUDE", raising=False)
+    for cohort in (first, second):
+        with pytest.raises(ExtractionReached):
+            experiment.run_experiment(db, cache_dir=cache, selected_corpus=cohort)
+
+    assert len(set(fit_keys)) == len(set(matrix_keys)) == len(list(cache.glob("corpus_*.json"))) == 2
+    assert extracted_rows == [
+        (sorted((s.row_id, s.label) for s in r.train_samples),
+         sorted((s.row_id, s.label) for s in r.test_samples))
+        for r in (first, second)
+    ]
+
+
+def test_explicit_cohort_rejects_stale_label_and_train_rows_as_dev(tmp_path):
+    from dataclasses import replace
+
+    from collimator import experiment
+
+    db = tmp_path / "demo.db"
+    create_demo_db(db, n_benign=40, n_malware=40, seed=7)
+    roster = experiment.sample_partitioned_reports(db, train_samples=40, max_test_samples=20)
+    sample = roster.train_samples[0]
+    wrong_label = replace(sample, label=1 - sample.label)
+    stale = experiment.ExperimentCorpus([wrong_label, *roster.train_samples[1:]], roster.test_samples)
+    with pytest.raises(ValueError, match="changed SHA or label"):
+        experiment.run_experiment(db, selected_corpus=stale)
+
+    wrong_partition = replace(sample, is_test=True)
+    leaked = experiment.ExperimentCorpus(roster.train_samples[1:], [wrong_partition, *roster.test_samples])
+    with pytest.raises(ValueError, match="SHA dev partition"):
+        experiment.run_experiment(db, selected_corpus=leaked)
+
+
 def test_allowlist_content_hash_tracks_content(tmp_path) -> None:
     f = tmp_path / "allow.json"
     f.write_text('["a", "b"]')

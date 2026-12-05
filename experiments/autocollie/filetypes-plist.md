@@ -1424,3 +1424,6 @@ _No specs ran._
 
 </details>
 
+## December 3 L25 campaign
+
+The published primary and profile-compatible recovery each caught the same two of four dev malware samples at one FP. The fixed blend caught four at zero FPs on dev and tied both components at one detection and one FP on the two-positive published SHA test roster. The previously unscored holdout contained 421 benign files and zero malware. No fitting slots were used. [Paired policy research](filegroups-plist_profile_compatible_recovery.md#december-3-l25-campaign) · [Support census](../../out/experiments/l25-campaign-20261203/plist/scope-census.json)

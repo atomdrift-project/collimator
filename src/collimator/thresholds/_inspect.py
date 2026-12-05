@@ -202,6 +202,7 @@ def _score_labeled_corpus(
             max_score=max_score,
             limit=limit,
             max_id=max_id,
+            partitions=partitions if restricted else None,
         )
     else:
         metadata_stream = data.stream_labeled_metadata_full(
@@ -213,6 +214,7 @@ def _score_labeled_corpus(
             max_id=max_id,
             compact=not include_samples,
             ordered=False,
+            partitions=partitions if restricted else None,
         )
     metadata_started = metadata_progress = time.monotonic()
     row_metadata = []

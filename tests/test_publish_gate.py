@@ -88,6 +88,17 @@ def test_no_improvement_does_not_ship(tmp_path, monkeypatch, capsys):
     assert 'neither L0 nor L25 recall rose' in capsys.readouterr().out
 
 
+@pytest.mark.parametrize('l0,l25,expected', [(20, 40, 0), (19, 50, 1), (20, 39, 1), (40, 20, 0)])
+def test_small_gains_at_both_levels(tmp_path, monkeypatch, l0, l25, expected):
+    staged = changed(L0=(30_000 + l0, 100), L25=(40_000 + l25, 400))
+    assert run_gate(tmp_path, monkeypatch, report(staged), report(BASE)) == expected
+
+
+def test_small_gains_still_obey_fp_gate(tmp_path, monkeypatch):
+    staged = changed(L0=(30_040, 100), L25=(40_020, 600))
+    assert run_gate(tmp_path, monkeypatch, report(staged), report(BASE)) == 1
+
+
 def test_recall_bought_with_false_positives_does_not_ship(tmp_path, monkeypatch, capsys):
     staged = changed(L25=(42_000, 600))  # +2pp, but pooled FPs 800 -> 1,000
     assert run_gate(tmp_path, monkeypatch, report(staged), report(BASE)) == 1

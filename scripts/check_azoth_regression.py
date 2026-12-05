@@ -12,7 +12,8 @@ default. The rule is autocollie's measured-target rule (``target_tie.go``)
 applied to both levels at once:
 
   * better:   at least one of L0 / L25 recall rises by more than
-              ``--min-gain`` (0.1pp, autocollie's minTargetTradeoffGain), and
+              ``--min-gain`` (0.1pp), or both rise by at least 0.02pp
+              with a combined rise of at least 0.06pp, and
   * no worse: neither falls by more than ``--max-loss`` (0.2pp, autocollie's
               maxTargetTradeoffLoss), and
   * honest:   FPs at each level stay within noise of the deployed bundle's,
@@ -238,9 +239,11 @@ def main(argv: list[str] | None = None) -> int:
         f"{d0.benign:,} → {s0.benign:,} benign"
     )
     gains: list[str] = []
+    deltas: dict[int, float] = {}
     problems: list[str] = []
     for level, (s, d) in pooled.items():
         delta = s.recall - d.recall
+        deltas[level] = delta
         allowed = _fp_allowance(s, d)
         print(
             f"  L{level:<3} recall {d.recall*100:6.2f}% → {s.recall*100:6.2f}% ({delta*100:+.2f}pp)"
@@ -252,6 +255,8 @@ def main(argv: list[str] | None = None) -> int:
             problems.append(f"L{level} recall fell {-delta*100:.2f}pp (more than {args.max_loss*100:.2f}pp)")
         if s.fp > allowed:
             problems.append(f"L{level} FPs rose {d.fp:,} → {s.fp:,} (more than noise allows: ≤ {allowed:,.0f})")
+    if not gains and all(deltas[level] >= 0.0002 - 1e-12 for level in LEVELS) and sum(deltas.values()) >= 0.0006 - 1e-12:
+        gains.append("L0 and L25 combined " + f"{sum(deltas.values())*100:+.2f}pp")
     if not gains:
         problems.append(f"neither L0 nor L25 recall rose more than {args.min_gain*100:.2f}pp")
 

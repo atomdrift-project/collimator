@@ -1,0 +1,114 @@
+diff --git a/src/model.rs b/src/model.rs
+index 02eeeea..c22ddca 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -397,6 +397,56 @@ impl Model {
+         self.predict_for_report_detailed(file_type, &features, &parsed)
+     }
+ 
++    /// Score the archived compact members using the scanner's ordinary model path.
++    #[doc(hidden)]
++    pub fn package_member_scores(
++        &self,
++        report: &cleave::types::CompactReport,
++    ) -> Vec<(u32, Vec<RouteScore>)> {
++        use rayon::prelude::*;
++
++        let needs = self.raw_needs(report.files.iter().map(|file| file.file_type.as_str()));
++        report
++            .files
++            .par_iter()
++            .filter(|file| file.depth > 0)
++            .filter_map(|file| {
++                let parsed = ParsedReport::from_compact_file(file, needs);
++                let mut features = self.ctx().extract_from_parsed(&parsed);
++                self.spec().standardize(&mut features);
++                let (_, scores, _) = self
++                    .predict_for_report_detailed(&file.file_type, &features, &parsed)
++                    .ok()?;
++                Some((file.id, scores))
++            })
++            .collect()
++    }
++
++    /// Replay a package challenger through Scan's ordinary ONNX loader.
++    #[doc(hidden)]
++    pub fn replay_package_scores(
++        path: &Path,
++        rows: impl IntoIterator<Item = Result<Vec<(usize, f32)>>>,
++    ) -> Result<Vec<f32>> {
++        let model = backend::OnnxModel::load(path)?;
++        let mut input = vec![0.0; model.n_features()];
++        rows.into_iter()
++            .map(|row| {
++                input.fill(0.0);
++                let mut previous = None;
++                for (column, value) in row? {
++                    anyhow::ensure!(
++                        column < input.len() && previous.is_none_or(|i| i < column) && value.is_finite(),
++                        "invalid sparse package score row"
++                    );
++                    input[column] = value;
++                    previous = Some(column);
++                }
++                model.predict(&input)
++            })
++            .collect()
++    }
++
+     /// Routed prediction from a parsed cleave report (a whole sample or one
+     /// archive member), with per-route scores retained for JSON and `--extra`
+     /// output.
+diff --git a/src/bin/package_member_scores.rs b/src/bin/package_member_scores.rs
+new file mode 100644
+index 0000000..be317fd
+--- /dev/null
++++ b/src/bin/package_member_scores.rs
+@@ -0,0 +1,47 @@
++//! Offline member-model score capture for an existing compact report.
++
++use std::io::{BufRead, Write};
++use std::path::PathBuf;
++
++use anyhow::{Context, Result};
++use cleave::types::CompactReport;
++use scan::model::Model;
++use serde_json::json;
++
++fn main() -> Result<()> {
++    let models = std::env::args_os()
++        .nth(1)
++        .context("expected a model directory")?;
++    let input = std::io::stdin().lock();
++    let mut output = std::io::BufWriter::new(std::io::stdout().lock());
++    if std::env::args().any(|argument| argument == "--onnx-only") {
++        let rows = input
++            .lines()
++            .map(|line| -> Result<Vec<(usize, f32)>> { Ok(serde_json::from_str(&line?)?) });
++        for probability in Model::replay_package_scores(&PathBuf::from(models), rows)? {
++            serde_json::to_writer(&mut output, &probability)?;
++            output.write_all(b"\n")?;
++        }
++        return Ok(());
++    }
++    let root_only = std::env::args().any(|argument| argument == "--root-only");
++    let model = Model::load(&PathBuf::from(models), None, Some(25))?;
++    for line in input.lines() {
++        let path = PathBuf::from(line?);
++        let report: CompactReport = serde_json::from_slice(&std::fs::read(&path)?)
++            .with_context(|| format!("decoding {}", path.display()))?;
++        let root = report.files.first().context("report has no root")?;
++        let (_, scores, _) = model.predict_report(&report)?;
++        let members = if root_only {
++            Vec::new()
++        } else {
++            model.package_member_scores(&report)
++        };
++        serde_json::to_writer(
++            &mut output,
++            &json!({"sha256": root.sha, "members": members, "root": scores}),
++        )?;
++        output.write_all(b"\n")?;
++    }
++    Ok(())
++}

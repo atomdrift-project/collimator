@@ -1426,3 +1426,9 @@ Rejected before run:
 
 </details>
 
+
+## December 3, 2026 · Sparse hard-negative artifact replay
+
+The saved 1.5% hard-negative, 12× weight artifact `7312ba02ca00ce32` caught 572 of 619 dev malware (92.41%) versus 566 (91.44%) for the deployed model. Both made one FP on the 800-benign pilot and on the full 4,199-benign assessment. The pilot retained the 100 highest-scoring benign rows from the published dev table. [Paired full dev](../../out/experiments/l25-campaign-20261203/jar/sparse_hnm_replay/full_dev/)
+
+On the unopened SHA-test set of standalone JARs absent from the published table, the fixed full-dev thresholds each caught five of seven malware (71.43%), with zero FPs among 41 benign files. The incumbent's original published cutoff produced the same counts. The candidate remains in research. Zero fits used. [Locked comparison](../../out/experiments/l25-campaign-20261203/jar/sparse_hnm_replay/locked/result.json)

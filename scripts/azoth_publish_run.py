@@ -37,6 +37,8 @@ import sys
 import time
 from pathlib import Path
 
+from collimator import bundle
+
 
 REQUIRED_TOP_LEVEL = (
     "config.json",
@@ -60,12 +62,8 @@ def _validate_bundle(run_dir: Path) -> list[str]:
         return missing
     if not (general / "feature_spec.json").is_file():
         missing.append("general/feature_spec.json")
-    # A bundled general model is either a single model.txt or a
-    # multi-seed models/seed_*.txt layout. Either suffices.
-    if not (general / "model.txt").is_file() and not list(
-        (general / "models").glob("seed_*.txt"),
-    ):
-        missing.append("general/model.txt (or general/models/seed_*.txt)")
+    if not bundle.has_model(general):
+        missing.append("general model or seed ensemble")
     return missing
 
 

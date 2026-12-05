@@ -1338,3 +1338,11 @@ _No specs ran._
 
 </details>
 
+
+## December 3 L25 campaign
+
+The narrow specialist screen admitted 115 dev malware and 555 benign files at snapshot `11558143151`. Including the compressed TAR labels used by nightly increased coverage to 3,252 malware and 20,354 benign files. The corrected TAR pilot uses 650 malware and 1,500 benign files, including 202 drawn from the high-scoring benign tails of the published primary and two recovery models. It reuses the saved 0.5%/weight-12 and 1%/weight-20 hard-negative artifacts with zero new fits. [Pilot scope](../../out/experiments/l25-campaign-20261203/tar/sparse_hnm_pilot/cohort.json) · [Runtime coverage test](../../tests/test_archive_filegroup.py)
+
+On that pilot, the two saved sparse hard-negative artifacts caught 15 and 17 of 650 malware versus 470 for the published model, each at one FP. The deployed hard-negative and benign-weighted recovery models caught 158 and 178 at one FP. The matched evaluation includes compressed TARs and each artifact's saved feature settings. The saved sparse artifacts stay in research. [Paired pilot](../../out/experiments/l25-campaign-20261203/tar/sparse_hnm_pilot/)
+
+Two current fits used the published feature layout, the corrected TAR scope, and the same 2,000 malware and 2,000 benign train rows. The control `1a8125fddbfd8836` used the published hard-negative settings. The treatment `2feb39bbd7f155b6` applied JAR's sparse 1.5% fraction at weight 12. On a tail-enriched dev cohort kept outside fitting-time calibration, the treatment caught 181 of 571 malware. The matched control caught 177 and the published model caught 411. Each made one FP among the same 1,468 benign files. Two fitting slots used. The results stay in Autocollie research. [Train and dev cohort proof](../../out/experiments/l25-campaign-20261203/tar/full_scope_hnm/fit-audit.json) · [Paired scores](../../out/experiments/l25-campaign-20261203/tar/full_scope_hnm/)

@@ -1,0 +1,45 @@
+diff --git a/src/engine/pipeline.rs b/src/engine/pipeline.rs
+index 6a9228c..ce48389 100644
+--- a/src/engine/pipeline.rs
++++ b/src/engine/pipeline.rs
+@@ -705,6 +705,7 @@ fn prepare(mut report: AnalysisReport, req: &ClassifyRequest<'_>) -> Prepared {
+         compact
+     };
+     validate_report_references(req.label, &compact);
++    capture_package_training_report(&compact);
+     // Attach the fetch edge log at report level (`source_sha256 → content_sha256`
+     // per reference). Report-level, not per-file: a fetch is a per-event
+     // observation, so it never falsely dedups when content is exploded by hash.
+@@ -734,6 +735,32 @@ fn prepare(mut report: AnalysisReport, req: &ClassifyRequest<'_>) -> Prepared {
+     }
+ }
+ 
++fn capture_package_training_report(report: &CompactReport) {
++    let Some(directory) = std::env::var_os("COLLIMATOR_PACKAGE_REPORT_CAPTURE") else {
++        return;
++    };
++    let Some(root) = report.files.first() else {
++        return;
++    };
++    if !matches!(root.file_type.as_str(), "npm" | "whl")
++        || root.sha.len() != 64
++        || !root.sha.bytes().all(|byte| byte.is_ascii_hexdigit())
++    {
++        return;
++    }
++    let directory = std::path::Path::new(&directory);
++    let path = directory.join(format!("{}.json", root.sha));
++    let result = (|| -> anyhow::Result<()> {
++        let mut file = tempfile::NamedTempFile::new_in(directory)?;
++        serde_json::to_writer(file.as_file_mut(), report)?;
++        file.persist(path)?;
++        Ok(())
++    })();
++    if let Err(error) = result {
++        tracing::error!(sha256 = %root.sha, %error, "package training report was not captured");
++    }
++}
++
+ /// Per fetch edge, the byte length of the reference it cites — the span a
+ /// dependency backref pins (1 when unknown). Read before compaction, which may
+ /// release the typed graph that knows it.

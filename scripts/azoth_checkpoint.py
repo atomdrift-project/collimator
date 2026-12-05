@@ -81,7 +81,11 @@ def fingerprint(command, inputs):
     # line. Include their file pins too: a resumed nightly must not skip a stage
     # after an operator/autocollie changes the accepted settings or allowlist.
     config_paths = set((root / "model-configs").rglob("*.json"))
+    scoped_routes = os.environ.get("AZOTH_SCOPED_FILEGROUP_ROUTES")
+    scoped_path = Path(scoped_routes).resolve() if scoped_routes else root / "model-configs/scoped-filegroups.json"
     for path in list(config_paths):
+        if path == scoped_path:
+            continue
         document = json.loads(path.read_text())
         if document.get("retired_at"):
             continue
@@ -90,6 +94,8 @@ def fingerprint(command, inputs):
             if pin:
                 pinned_file = Path(pin)
                 config_paths.add(pinned_file if pinned_file.is_absolute() else root / pinned_file)
+    if scoped_routes:
+        config_paths.add(scoped_path)
     configuration = {
         str(path): hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
         for path in sorted(config_paths)
@@ -100,6 +106,7 @@ def fingerprint(command, inputs):
         key: value for key, value in os.environ.items()
         if (key == "DB" or key == "THRESHOLD_MAX_ID"
             or key.startswith(("EXP_", "AZOTH_", "COLLIMATOR_")))
+        and (key != "AZOTH_SCOPED_FILEGROUP_ROUTES" or value)
         # Ignore obsolete corpus-checksum settings inherited from older runs.
         and key not in ("COLLIMATOR_SNAPSHOT_TIMEOUT_SECONDS", "AZOTH_DATA_REVISION",
                         "COLLIMATOR_FIT_RESOURCE_DIR", "COLLIMATOR_MATRIX_DISK_DIR",

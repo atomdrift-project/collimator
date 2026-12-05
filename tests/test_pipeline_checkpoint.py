@@ -32,6 +32,16 @@ def test_model_defaults_and_allowlist_edits_invalidate_stage_receipts(tmp_path, 
     assert before != enabled
     allowlist.write_text('["present:metadata", "contextword:*"]')
     assert checkpoint.fingerprint(["make", "azoth-specialists"], []) != enabled
+    monkeypatch.delenv("AZOTH_SCOPED_FILEGROUP_ROUTES", raising=False)
+    unscoped = checkpoint.fingerprint(["make", "azoth-specialists"], [])
+    monkeypatch.setenv("AZOTH_SCOPED_FILEGROUP_ROUTES", "")
+    assert checkpoint.fingerprint(["make", "azoth-specialists"], []) == unscoped
+    scopes = tmp_path / "scopes.json"
+    scopes.write_text(json.dumps({"tar": ["filegroups/archive_recovery"]}))
+    monkeypatch.setenv("AZOTH_SCOPED_FILEGROUP_ROUTES", str(scopes))
+    before_scope_edit = checkpoint.fingerprint(["make", "azoth-specialists"], [])
+    scopes.write_text(json.dumps({"zip": ["filegroups/archive_recovery"]}))
+    assert checkpoint.fingerprint(["make", "azoth-specialists"], []) != before_scope_edit
 
 
 def test_stage_resumes_but_rejects_replaced_inputs_outputs_and_snapshot(tmp_path):

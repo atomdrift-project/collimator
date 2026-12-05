@@ -58,6 +58,7 @@ from collimator.artifact_features import scoring_feature_env as _scoring_feature
 from collimator.artifact_features import temporary_feature_env as _temporary_feature_env  # noqa: E402
 from collimator.corpus_snapshot import frozen_corpus  # noqa: E402
 from collimator.experiment import recall_at_per_100M  # noqa: E402
+from collimator.filegroups import scoped_filegroup_filetypes  # noqa: E402
 
 LOG = logging.getLogger("azoth_score_deployed")
 
@@ -102,7 +103,9 @@ def _deployed_model_hash(route_dir: Path) -> str:
     return h.hexdigest()
 
 
-def _require_held_out(db: str, model_dir: Path, row_ids: list[int]) -> None:
+def _require_held_out(
+    db: str, model_dir: Path, row_ids: list[int], *, row_keys: dict[int, str] | None = None,
+) -> None:
     """Legacy models may use locked test rows; dev needs training provenance."""
     path = model_dir / "training_provenance.json"
     provenance = json.loads(path.read_text()) if path.exists() else {}
@@ -110,12 +113,12 @@ def _require_held_out(db: str, model_dir: Path, row_ids: list[int]) -> None:
         provenance.get("training_partitions") == ["train"]
         and provenance.get("model_revision") == cache_identity.model_revision(model_dir)
     )
-    keys = collimator_data.split_keys(db, row_ids)
+    keys = collimator_data.split_keys(db, row_ids) if row_keys is None else row_keys
     for split_key in keys.values():
         partition = collimator_data.partition_of(split_key)
         if partition == "train" or (partition == "dev" and not dev_is_held_out):
             raise ValueError("baseline training may include requested evaluation rows; retrain baseline with dev held out")
-    if len(keys) != len(row_ids):
+    if len(keys) != len(row_ids) or keys.keys() != set(row_ids):
         raise ValueError("evaluation rows were deleted, relabeled or skipped; rerun screening")
 
 
@@ -124,7 +127,7 @@ def _subset_cache_path(cache_root: Path, route: str, identity: str, revision: st
     return cache_root / _route_slug(route) / f"subset_{key}.npz"
 
 
-def _tail_pilot(args, row_ids: np.ndarray, revision: str) -> tuple[np.ndarray, dict]:
+def _tail_pilot(args, row_ids: np.ndarray) -> tuple[np.ndarray, dict]:
     ids = row_ids.tolist()
     keys = collimator_data.split_keys(args.db, ids)
     if len(keys) != len(ids) or any(collimator_data.partition_of(key) != "dev" for key in keys.values()):
@@ -158,8 +161,11 @@ def _tail_pilot(args, row_ids: np.ndarray, revision: str) -> tuple[np.ndarray, d
     selected = np.sort(np.concatenate((np.flatnonzero(labels == 1), tail, random)))
     LOG.info("Development pilot: kept %d of %d benign rows, including %d from %d reference tails",
              len(tail) + len(random), len(benign), len(tail), len(references))
+    # Reference evaluations bind the archived scores to the full roster. The
+    # current report fingerprint is needed only for rows the pilot will score.
     return row_ids[selected], {
-        "source_evaluation_revision": revision, "source_benign": len(benign),
+        "source_row_ids_sha256": hashlib.sha256(row_ids.astype("<i8", copy=False).tobytes()).hexdigest(),
+        "source_benign": len(benign),
         "references": references, "reference_benign": len(tail), "seed": 43,
     }
 
@@ -175,39 +181,59 @@ def _score_subset(args, model_dir: Path, comparisons: list[tuple[Path, Path]] | 
     with frozen_corpus(args.db) as snapshot:
         pilot = None
         if args.pilot_reference:
-            source_revision = cache_identity.evaluation_revision(args.db, ids)
-            row_ids, pilot = _tail_pilot(args, row_ids, source_revision)
+            row_ids, pilot = _tail_pilot(args, row_ids)
             ids = row_ids.tolist()
-        for directory, _ in targets:
-            _require_held_out(args.db, directory, ids)
-        revision = cache_identity.evaluation_revision(args.db, ids)
         # PostgreSQL workers and label reads import the same exported snapshot.
         has_pg_snapshot = bool(snapshot) and collimator_data._is_pg(args.db)
+        row_keys = collimator_data.split_keys(args.db, ids) if has_pg_snapshot else None
+        for directory, _ in targets:
+            _require_held_out(args.db, directory, ids, row_keys=row_keys)
+        revision = cache_identity.evaluation_revision(args.db, ids)
+        groups = {}
         for directory, output in targets:
             identity = _deployed_model_hash(directory)
             path = _subset_cache_path(args.cache_root, args.route, identity, revision)
-            cached_predictions = path.exists()
-            if cached_predictions:
-                with np.load(path) as cached:
-                    if not np.array_equal(cached["row_ids"], row_ids):
-                        raise ValueError("cached evaluation row IDs disagree")
-                    probs = cached["probs"]
-            else:
-                probs = _extract_and_predict(
-                    route_dir=directory, db_path=args.db, row_ids=ids, workers=args.workers,
-                )
-            metrics = _metrics(row_ids, probs, db_path=args.db, subset_ids=None)
-            if not has_pg_snapshot and cache_identity.evaluation_revision(args.db, ids) != revision:
-                raise ValueError("evaluation rows changed during baseline scoring; retry")
-            if metrics["n_rows"] != len(ids):
-                raise ValueError("baseline evaluation lost rows")
-            if not cached_predictions:
-                _save_cache(path, row_ids, probs)
-            metrics.update(held_out=True, evaluation_revision=revision, model_hash_used=identity, route=args.route,
-                           feature_environment_contract=FEATURE_ENVIRONMENT_CONTRACT)
-            if pilot is not None:
-                metrics.update(evaluation_scope="tail_augmented_dev_pilot", pilot=pilot)
-            bundle.atomic_write_json(output, _strip_nan(metrics))
+            group = output
+            if has_pg_snapshot and len(targets) > 1 and not path.exists():
+                spec_path = directory / "feature_spec.json"
+                spec = features.FeatureSpec.load(spec_path)
+                env = _scoring_feature_env(directory, spec)
+                group = (hashlib.sha256(spec_path.read_bytes()).digest(), tuple(sorted(env.items())))
+            groups.setdefault(group, []).append((directory, output, identity, path))
+        for group in groups.values():
+            # Hold at most one layout's matrix. Each model still predicts over
+            # the same rows and batch boundaries as it would on its own.
+            matrix = None
+            for directory, output, identity, path in group:
+                cached_predictions = path.exists()
+                if cached_predictions:
+                    with np.load(path, allow_pickle=False) as cached:
+                        if not np.array_equal(cached["row_ids"], row_ids):
+                            raise ValueError("cached evaluation row IDs disagree")
+                        probs = cached["probs"]
+                elif len(group) > 1:
+                    clf = bundle.Ensemble.load_bundle(directory)
+                    if matrix is None:
+                        spec = features.FeatureSpec.load(directory / "feature_spec.json")
+                        matrix = _extract_matrix(directory, args.db, ids, args.workers, spec)
+                    probs = _predict_matrix(clf, matrix)
+                    del clf
+                else:
+                    probs = _extract_and_predict(
+                        route_dir=directory, db_path=args.db, row_ids=ids, workers=args.workers,
+                    )
+                metrics = _metrics(row_ids, probs, db_path=args.db, subset_ids=None)
+                if not has_pg_snapshot and cache_identity.evaluation_revision(args.db, ids) != revision:
+                    raise ValueError("evaluation rows changed during baseline scoring; retry")
+                if metrics["n_rows"] != len(ids):
+                    raise ValueError("baseline evaluation lost rows")
+                if not cached_predictions:
+                    _save_cache(path, row_ids, probs)
+                metrics.update(held_out=True, evaluation_revision=revision, model_hash_used=identity, route=args.route,
+                               feature_environment_contract=FEATURE_ENVIRONMENT_CONTRACT)
+                if pilot is not None:
+                    metrics.update(evaluation_scope="tail_augmented_dev_pilot", pilot=pilot)
+                bundle.atomic_write_json(output, _strip_nan(metrics))
     return 0
 
 
@@ -221,8 +247,10 @@ def _file_types_for_route(route: str, route_dir: Path, deploy_root: Path) -> lis
     ``general`` route covers every filetype — too broad for this script;
     callers should pass an explicit list via ``--file-type``."""
     if route.startswith("filetypes/"):
-        return [route.split("/", 1)[1]]
+        return list(collimator_data.expand_route_filetypes((route.split("/", 1)[1],)))
     if route.startswith("filegroups/"):
+        if filetypes := scoped_filegroup_filetypes().get(route):
+            return list(filetypes)
         group = route.split("/", 1)[1]
         config_path = deploy_root / "config.json"
         if not config_path.is_file():
@@ -416,6 +444,13 @@ def _extract_and_predict(
         raise SystemExit(f"{spec_path} missing; cannot score deployed model")
     spec = features.FeatureSpec.load(spec_path)
     clf = bundle.Ensemble.load_bundle(route_dir)
+    matrix = _extract_matrix(route_dir, db_path, row_ids, workers, spec)
+    return _predict_matrix(clf, matrix)
+
+
+def _extract_matrix(
+    route_dir: Path, db_path: str, row_ids: list[int], workers: int, spec: features.FeatureSpec,
+) -> sp.csr_matrix:
     rows_with_dummy_labels = [(rid, 0) for rid in row_ids]
     t0 = time.perf_counter()
     with _temporary_feature_env(_scoring_feature_env(route_dir, spec)):
@@ -427,8 +462,12 @@ def _extract_and_predict(
     else:
         x_matrix = sp.csr_matrix((0, spec.total_features), dtype=np.float32)
     LOG.info("  feature extract %.1fs (nnz=%d)", time.perf_counter() - t0, x_matrix.nnz)
+    return x_matrix
+
+
+def _predict_matrix(clf: bundle.Ensemble, matrix: sp.csr_matrix) -> np.ndarray:
     t0 = time.perf_counter()
-    probs = clf.predict_proba(x_matrix).astype(np.float32)
+    probs = clf.predict_proba(matrix).astype(np.float32)
     LOG.info("  predict %.1fs", time.perf_counter() - t0)
     return probs
 
@@ -707,6 +746,9 @@ def main() -> int:
             )
             cache_path.unlink(missing_ok=True)
             sidecar_path.unlink(missing_ok=True)
+            needs_full_populate = True
+        elif sidecar.get("file_types") != sorted(file_types):
+            LOG.info("cache at %s used a different filetype scope; repopulating", cache_path)
             needs_full_populate = True
         else:
             # Rollback guard: if the DB's current max(id) is *below*

@@ -1572,3 +1572,7 @@ _No specs ran._
 
 </details>
 
+
+## December 3, 2026 · Unseen standalone threshold check
+
+The published Mach-O specialist caught 35 of 35 malware at zero FPs among 295 benign files absent from the published score table. Its original L25 cutoff and a slightly stricter cut selected at zero FPs on older dev yielded the same counts. The untouched SHA-test set included 35 malware and one benign file above the published training cutoff, plus 294 previously unscored older benign files. Zero new fits used. [Threshold lock and paired counts](../../out/experiments/l25-campaign-20261203/macho/unseen_standalone_calibration/result.json)

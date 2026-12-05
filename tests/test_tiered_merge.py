@@ -156,3 +156,45 @@ def test_backpressure_never_deadlocks(tmp_path):
     expected = sequential(work, paths)
     actual = tiered(work, paths, fan_in=3, threads=1, max_unmerged=4)
     assert logical(actual) == logical(expected)
+
+
+
+@pytest.mark.parametrize("stable_ids", [True, False])
+@pytest.mark.parametrize("ranges", [2, 5, 8])
+def test_ranged_merge_equals_the_sequential_writer(tmp_path, stable_ids, ranges):
+    from collimator.vocabulary import RangedMerge
+
+    rng = random.Random(11)
+    shards_dir = tmp_path / "shards"
+    shards_dir.mkdir()
+    shards = [make_shard(shards_dir, i, rng, stable_ids=stable_ids) for i in range(13)]
+    expected = sequential(tmp_path, shards)
+    work = tmp_path / "work"
+    work.mkdir()
+    destination = VocabularyCounts(str(work / "ranged.sqlite"), durable=True, check_same_thread=False)
+    merge = RangedMerge(destination, ranges=ranges, max_unmerged=3)
+    for shard in shards:
+        copy = work / f"in-{shard.name}"
+        shutil.copy(shard, copy)
+        merge.add(CountView(str(copy), "trigram"))
+    merge.finish()
+    assert logical(destination) == logical(expected)
+    assert receipts(destination) == receipts(expected)
+    assert sorted(path.name for path in work.iterdir() if path.suffix == ".sqlite") == ["ranged.sqlite"]
+
+
+def test_ranged_merge_surfaces_a_writer_failure_and_leaves_no_slices(tmp_path):
+    from collimator.vocabulary import RangedMerge
+
+    rng = random.Random(3)
+    good = make_shard(tmp_path, 0, rng)
+    destination = VocabularyCounts(str(tmp_path / "out.sqlite"), durable=True, check_same_thread=False)
+    merge = RangedMerge(destination, ranges=3)
+    merge.add(CountView(str(good), "trigram"))
+    broken = tmp_path / "broken.sqlite"
+    broken.write_bytes(b"not a database")
+    merge.add(CountView(str(broken), "trigram"))
+    with pytest.raises(Exception):
+        merge.finish()
+    merge.abort()
+    assert not list(tmp_path.glob("range-*"))

@@ -35,6 +35,7 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 from collimator import bundle, cache_identity, data, features  # noqa: E402
+from collimator.artifact_features import scoring_feature_env, temporary_feature_env  # noqa: E402
 
 LOG = logging.getLogger("azoth_oof_score")
 
@@ -87,16 +88,19 @@ def _score_partition(
     pred_batches: list[np.ndarray] = []
     label_batches: list[np.ndarray] = []
     sample_buffer: list[Any] = []
-    for batch_meta, X, y, _stats in features.extract_labeled_metadata_from_db_batches_unordered(
-        db_path,
-        row_metadata,
-        spec,
-        n_workers=workers,
-    ):
-        X_input = features.standardize(X, spec) if spec.standardized else X
-        pred_batches.append(model.predict_proba(X_input))
-        label_batches.append(y)
-        sample_buffer.extend(batch_meta)
+    # Workers start under the settings this model was trained with; under any others the
+    # model is scored on features it never saw (tune-thresholds replays them the same way).
+    with temporary_feature_env(scoring_feature_env(spec_path.parent, spec)):
+        for batch_meta, X, y, _stats in features.extract_labeled_metadata_from_db_batches_unordered(
+            db_path,
+            row_metadata,
+            spec,
+            n_workers=workers,
+        ):
+            X_input = features.standardize(X, spec) if spec.standardized else X
+            pred_batches.append(model.predict_proba(X_input))
+            label_batches.append(y)
+            sample_buffer.extend(batch_meta)
     probs = np.concatenate(pred_batches).astype(np.float32) if pred_batches else np.array([], dtype=np.float32)
     labels = np.concatenate(label_batches).astype(np.int8) if label_batches else np.array([], dtype=np.int8)
     # `label`, not oof_fold: the test partition passes oof_fold=None and "%d"

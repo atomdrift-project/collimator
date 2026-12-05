@@ -11,6 +11,7 @@ separates is kept even if its standalone ROC is weak.
 
 import importlib.util
 import itertools
+import json
 import sys
 from pathlib import Path
 
@@ -268,8 +269,6 @@ def _tail_blend_fixture():
 
 
 def test_tail_blend_is_additive_scoped_and_respects_swept_budget(monkeypatch):
-    import json
-
     probs, labels = _tail_blend_fixture()
     config = {'levels': [{'level': level, 'hostile': {'target_per_million': level / 100}}
                          for level in (0, 1, 25)]}
@@ -297,6 +296,47 @@ def test_tail_blend_is_additive_scoped_and_respects_swept_budget(monkeypatch):
     config['tail_weighted_blends']['x']['fraction'] = float('nan')
     with pytest.raises(ValueError, match='tail_weighted_blends'):
         _mod._process_filetype('x')
+
+
+def test_policy_cli_considers_scoped_filegroups_only_on_declared_filetypes(tmp_path, monkeypatch):
+    routes = ["general", "filegroups/candidate", "filegroups/retired_frozen"]
+    labels = np.tile(np.repeat([0, 1], 80), 2).astype(np.int8)
+    filetypes = np.repeat(["x", "y"], 160)
+    probabilities = np.array([np.full(len(labels), 0.5),
+                              np.where(labels == 1, 0.98, 0.02),
+                              np.where(labels == 1, 0.99, 0.01)], dtype=np.float32)
+    table = tmp_path / "scores.npz"
+    np.savez(table, labels=labels, file_types=filetypes, sha_bucket=np.full(len(labels), 32),
+             route_names=np.array(routes), route_kinds=np.array(["general", "filegroup", "filegroup"]),
+             scores=probabilities)
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({
+        "score_table_hash": _mod._file_sha256(table), "score_space": "raw", "fit_partition": "dev",
+        "levels": [{"level": 25, "hostile": {"target_per_million": 0.25}}],
+    }))
+    output = tmp_path / "policies.json"
+    scopes = tmp_path / "scopes.json"
+    monkeypatch.setattr(_mod, "_SHARED", {})
+    monkeypatch.setattr(sys, "argv", [
+        "policy_search", "--config", str(config), "--score-table", str(table), "--output", str(output),
+        "--csv", str(tmp_path / "report.csv"), "--markdown", str(tmp_path / "report.md"),
+        "--parallelism", "1", "--scoped-filegroup-routes", str(scopes),
+    ])
+    scopes.write_text(json.dumps({"x": ["filegroups/retired_frozen"]}))
+    with pytest.raises(ValueError, match="frozen routes excluded"):
+        _mod.main()
+    scopes.write_text(json.dumps({"x": ["filegroups/candidate"]}))
+    assert _mod.main() == 0
+    policy = json.loads(output.read_text())
+    assert policy["scoped_filegroup_routes"] == {"x": ["filegroups/candidate"]}
+    for filetype in ("x", "y"):
+        mask = filetypes == filetype
+        evaluated = policy["routes"][f"filetypes/{filetype}"]
+        inputs = {name: probabilities[i, mask] for i, name in enumerate(routes)}
+        hits = _mod.policy.swept_margin(inputs, evaluated["levels"], 25, 160) >= 0
+        assert int(np.sum(hits & (labels[mask] == 0))) == 0
+        assert int(np.sum(hits & (labels[mask] == 1))) == (80 if filetype == "x" else 0)
+        assert ("filegroups/candidate" in evaluated["models"]) == (filetype == "x")
 
 
 def test_tail_blend_preserves_runtime_score_contract_and_identity_weight():

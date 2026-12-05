@@ -1,6 +1,8 @@
 {
   "schema": "azoth.model_config.v1",
   "route": "general",
+  "experiment_key": "de3d825ab6389793",
+  "updated_at": "2026-12-04T16:24:44.280441+00:00",
   "train_config": {
     "n_folds": 0,
     "holdout_fraction": 0.12,
@@ -129,16 +131,20 @@
     42
   ],
   "min_malware_training_score": 2,
-  "experiment_key": "40945e0f6e5f9544",
-  "updated_at": "2026-11-02T01:55:53.730079+00:00",
   "provenance": {
-    "kind": "validated_recovery_general",
-    "source_bundle": "/home/t/src/collimator/out/experiments/regression-new-training-recovery-20261101/gate-bundle",
-    "validation_receipt": "/home/t/src/collimator/out/experiments/regression-new-training-recovery-20261101/stage-complete.json",
-    "controlled_ablation": "out/experiments/regression-general-full-hnm-20261101/plan.json",
-    "model_revision": "7b35c21fa1800406c2f7da8d1de93ef8a5882ca278d6d416a01eaf02af31204f",
-    "source_spec_sha256": "c09202a81d059f73ca1d473620553098703525f5bdf16360c55bb5c07c87c3a5",
-    "scope": "Same ordinary training procedure, seed42, pinned input layout and restored HNM. Fresh data can change refitted weights; external dev calibration and usual gates remain required. Reused-test results are exploratory.",
-    "installation": false
+    "source": "autocollie_staged_validation",
+    "validation": "/home/t/src/collimator/out/autocollie/staged-validation/de3d825ab6389793-gp970953",
+    "model_revision": "df37c811830ffa13a460f3495d6f21a201f99be74230275a09b4c625f1296998",
+    "continuation_run": "out/experiments/azoth/runs/de3d825ab6389793.json"
+  },
+  "production_bundle": {
+    "experiment_key": "de3d825ab6389793",
+    "directory": "out/autocollie/accepted-artifacts/general/df37c811830ffa13a460f3495d6f21a201f99be74230275a09b4c625f1296998",
+    "sha256": {
+      "model.txt": "291416b1a3e6f3f011fbfb2316ec2fae87217b28dbf4f82b965ab8bde9850efa",
+      "model.onnx": "91c9ba56a504df96d41623bcf4b9778df5c2d3c7b25f3c6ac408d93ceb523d6b",
+      "feature_spec.json": "c09202a81d059f73ca1d473620553098703525f5bdf16360c55bb5c07c87c3a5",
+      "training_provenance.json": "c5963636ab731d5ca7775abcda61daac214d2c550c076ac0efaafeeb2eccd9bb"
+    }
   }
 }

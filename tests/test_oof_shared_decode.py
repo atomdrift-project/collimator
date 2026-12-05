@@ -166,3 +166,23 @@ def test_partial_tables_round_trip_with_ascii_hashes(scorer, tmp_path):
     part["sha256"] = np.array(["é" * 32, "cd" * 32])
     scorer["_save_part"](tmp_path / "q.npz", part)
     assert np.array_equal(scorer["_load_part"](tmp_path / "q.npz")["sha256"], part["sha256"])
+
+
+def test_a_job_extracts_under_its_own_feature_settings_and_restores_them(monkeypatch):
+    import os
+
+    from collimator import features
+
+    monkeypatch.setenv("COLLIMATOR_TRAIT_PATH_DEPTH", "3")
+    monkeypatch.delenv("COLLIMATOR_ATTACK_FEATURES", raising=False)
+    features.feature_config_from_env.cache_clear()
+    before = features.feature_config_from_env()
+    with features._job_feature_env((("COLLIMATOR_ATTACK_FEATURES", "1"), ("COLLIMATOR_TRAIT_PATH_DEPTH", "5"))):
+        assert os.environ["COLLIMATOR_TRAIT_PATH_DEPTH"] == "5"
+        inside = features.feature_config_from_env()
+    assert inside != before
+    assert os.environ["COLLIMATOR_TRAIT_PATH_DEPTH"] == "3" and "COLLIMATOR_ATTACK_FEATURES" not in os.environ
+    assert features.feature_config_from_env() == before
+    with features._job_feature_env(None):
+        assert features.feature_config_from_env() == before
+    features.feature_config_from_env.cache_clear()

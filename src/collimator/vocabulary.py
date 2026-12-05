@@ -376,7 +376,7 @@ class VocabularyCounts:
         import numpy as np
 
         ids_by_token: dict[str, int] = {}
-        parts, held = [], 0
+        parts, pending_keys = [], 0
         for tokens in token_sets:
             ids = []
             for token in tokens:
@@ -390,10 +390,12 @@ class VocabularyCounts:
             # Big-endian, as struct.pack(">{order}I", ...), one opaque row per key.
             parts.append(np.ascontiguousarray(picked.astype(">u4")).view(
                 np.dtype((np.void, 4 * order))).reshape(-1))
-            held += len(picked)
-            if held >= _BULK_DOCUMENT_KEYS:
+            pending_keys += len(picked)
+            if pending_keys >= _BULK_DOCUMENT_KEYS:
                 parts = [np.unique(np.concatenate(parts))]
-                held = len(parts[0])
+                # The reduced union can exceed the window size by itself.
+                # Wait for another window of new keys before sorting it again.
+                pending_keys = 0
         if not parts:
             return
         keys = np.unique(np.concatenate(parts))
@@ -594,7 +596,9 @@ class VocabularyCounts:
             # Persistent signatures are retained until every partition commits.
             # Each final merge atomically records its unique receipt with counts.
             with tempfile.TemporaryDirectory(prefix="materialize-", dir=Path(self.path).resolve().parent) as scratch:
+                from .worker_guard import exit_with_parent
                 with ProcessPoolExecutor(max_workers=min(self.materialize_workers, len(remaining)),
+                                         initializer=exit_with_parent,
                                          mp_context=multiprocessing.get_context("spawn")) as pool:
                     jobs = {pool.submit(_materialize_partition, self.path, str(Path(scratch)/f"{part}.sqlite"),
                                         part, parts, markers[part]): part for part in remaining}
@@ -677,7 +681,14 @@ class VocabularyCounts:
         return {_name(key, self.tokens): n for _,key,n in self.iter_counts(family)}
 
     @timed("vocabulary.merge")
-    def merge(self, view: CountView, *, consume: bool = True) -> None:
+    def merge(self, view: CountView, *, consume: bool = True, key_range=None, receipts: bool = True) -> None:
+        """Add a closed shard's counts to this file.
+
+        ``key_range`` is ``(low, high)``, each a ``(family, token)`` pair or None:
+        only keys with low <= key < high are taken (RangedMerge gives each of its
+        writers one slice). ``receipts=False`` leaves the shard's signatures and
+        batch receipts for the writer that owns them.
+        """
         self.flush()
         self.db.execute("ATTACH DATABASE ? AS vocab_batch",
                         (Path(view.path).resolve().as_uri() + "?mode=ro",))
@@ -685,7 +696,7 @@ class VocabularyCounts:
             state = self.db.execute("SELECT value FROM vocab_batch.state WHERE key='readonly_sources'").fetchone()
             if state and json.loads(state[0]):
                 raise ValueError("cannot merge a composite count view; attach its original sources")
-            incoming = list(self.db.execute("SELECT id FROM vocab_batch.batches"))
+            incoming = list(self.db.execute("SELECT id FROM vocab_batch.batches")) if receipts else []
             seen = sum(self.db.execute("SELECT 1 FROM batches WHERE id=?", row).fetchone()
                        is not None for row in incoming)
             if seen:
@@ -705,14 +716,23 @@ class VocabularyCounts:
             # Different worker dictionaries need a sort after remapping so
             # destination B-tree pages are visited sequentially. SQLite spills
             # the sort to disk instead of materializing it in Python.
+            predicate, bounds = "true", []
+            low, high = key_range or (None, None)
+            if low is not None:
+                predicate += f" AND (family, {key}) >= (?, ?)"
+                bounds.extend(low)
+            if high is not None:
+                predicate += f" AND (family, {key}) < (?, ?)"
+                bounds.extend(high)
             self.db.execute(
                 "INSERT INTO counts"
                 f" SELECT family, {key} AS mapped, n, NULL, NULL"
-                f" FROM vocab_batch.counts WHERE true ORDER BY {ordering}"
+                f" FROM vocab_batch.counts WHERE {predicate} ORDER BY {ordering}"
                 " ON CONFLICT(family, token) DO UPDATE SET n=n+excluded.n,"
                 " first_document=NULL, document=NULL",
+                bounds,
             )
-            if self.db.execute(
+            if receipts and self.db.execute(
                 "SELECT 1 FROM vocab_batch.sqlite_master WHERE type='table' AND name='signatures'"
             ).fetchone():
                 if self.state("materialization") and self.db.execute(
@@ -728,7 +748,8 @@ class VocabularyCounts:
                 )
             # Counts and their completion markers commit together. A killed
             # merge rolls both back, so a restart can safely repeat its batch.
-            self.db.execute("INSERT INTO batches SELECT * FROM vocab_batch.batches")
+            if receipts:
+                self.db.execute("INSERT INTO batches SELECT * FROM vocab_batch.batches")
             self.db.commit()
             event("vocabulary.merge", "counts", batches=len(incoming),
                   phase=incoming[0][0].split(":")[0] if incoming else "unknown",
@@ -903,7 +924,20 @@ class VocabularyCounts:
             table = f"qualified_frequency_{len(self._qualified_frequencies)}"
             self.db.execute(f"CREATE TEMP TABLE {table}(token BLOB PRIMARY KEY,n INTEGER) WITHOUT ROWID")
             try:
-                self.db.execute(f"INSERT INTO {table} SELECT token,n FROM ({query}) WHERE n>=?", (*args,minimum))
+                ranged = self._qualified_in_ranges(sources, family, minimum)
+                if ranged is None:
+                    self.db.execute(f"INSERT INTO {table} SELECT token,n FROM ({query}) WHERE n>=?", (*args,minimum))
+                else:
+                    # Disjoint slices in token order: each is a sorted append.
+                    for part in ranged:
+                        self.db.commit()
+                        self.db.execute("ATTACH DATABASE ? AS query_range", (str(part),))
+                        try:
+                            self.db.execute(f"INSERT INTO {table} SELECT token,n FROM query_range.q ORDER BY token")
+                            self.db.commit()
+                        finally:
+                            self.db.execute("DETACH DATABASE query_range")
+                            part.unlink(missing_ok=True)
                 self.db.commit()
             except BaseException:
                 self.db.rollback()
@@ -911,6 +945,72 @@ class VocabularyCounts:
                 raise
             self._qualified_frequencies[family,minimum] = table
         return f"SELECT token,n FROM {table}", ()
+
+    def _qualified_in_ranges(self, sources, family, minimum):
+        """Sum a family across the attached folds in parallel token ranges.
+
+        Returns one scratch file per range, in token order, each holding table
+        ``q(token, n)`` of the keys with n >= minimum (the caller appends and removes
+        them; tens of millions of keys qualify, so they never pass through Python), or
+        None when the counts have no file to put scratch beside, a source needs its token ids remapped (ranges would not line up) or
+        COLLIMATOR_VOCAB_QUERY_RANGES is 1. Summing two folds of a large route in one
+        statement sorts every key of both on one thread (134 s for archives at a 10%
+        sample, 2026-12-04; 27 s in 8 ranges, 20 s in 16, same page). Token ids are 32-bit hashes, so equal slices of the first
+        id are equal shares of the work; each thread reads the fold files through its
+        own read-only connection.
+        """
+        try:
+            ranges = int(os.getenv("COLLIMATOR_VOCAB_QUERY_RANGES", "16"))
+        except ValueError:
+            ranges = 8
+        present = [source for source in sources if source["families"].get(family)]
+        if (ranges < 2 or len(present) < 2 or not self.path or self.path.startswith(("file:", ":"))
+                or any(source["key"] != "token" for source in present)):
+            return None
+        files = {name: path for _, name, path in self.db.execute("PRAGMA database_list")}
+        paths = [files.get(source["alias"]) for source in present]
+        if not all(paths):
+            return None
+        edges = [struct.pack(">I", (i << 32) // ranges) for i in range(1, ranges)]
+        directory = Path(self.path).resolve().parent
+        parts = [directory / f"query-range-{i}-{uuid.uuid4().hex}.sqlite" for i in range(ranges)]
+        bounds = list(zip(parts, [None, *edges], [*edges, None]))
+
+        def scan(bound):
+            part, low, high = bound
+            db = sqlite3.connect(part.as_uri(), uri=True)
+            try:
+                db.execute("PRAGMA journal_mode=OFF")
+                db.execute("PRAGMA synchronous=OFF")
+                db.execute("PRAGMA cache_size=-65536")
+                db.execute("CREATE TABLE q(token BLOB PRIMARY KEY,n INTEGER) WITHOUT ROWID")
+                selections, args = [], []
+                for i, path in enumerate(paths):
+                    db.execute(f"ATTACH DATABASE ? AS fold_{i}", (Path(path).resolve().as_uri() + "?mode=ro",))
+                    selection = f"SELECT token,n FROM fold_{i}.counts WHERE family=?"
+                    args.append(family)
+                    if low is not None:
+                        selection += " AND token>=?"
+                        args.append(low)
+                    if high is not None:
+                        selection += " AND token<?"
+                        args.append(high)
+                    selections.append(selection)
+                db.execute(
+                    "INSERT INTO q SELECT token,SUM(n) AS n FROM (" + " UNION ALL ".join(selections) +
+                    ") GROUP BY token HAVING SUM(n)>=? ORDER BY token", (*args, minimum))
+                db.commit()
+                return part
+            finally:
+                db.close()
+
+        try:
+            with ThreadPoolExecutor(max_workers=ranges, thread_name_prefix="vocab-query") as pool:
+                return list(pool.map(scan, bounds))
+        except BaseException:
+            for part in parts:
+                part.unlink(missing_ok=True)
+            raise
 
     def count_at_least(self, family: str, minimum: int) -> int:
         self.materialize()
@@ -1191,6 +1291,152 @@ class TieredMerge:
         _log.info("vocab tiered merge: %d shards accepted, %d merged into runs, %d merges running, "
                   "waiting by level %s, %.0fs elapsed", self._accepted, self._merged, self._running,
                   levels, now - self._started)
+
+
+class RangedMerge:
+    """Merge closed shards through several writers, each owning one slice of the key space.
+
+    One writer upserting every shard into one growing file is the limit on a large count:
+    a shard's keys span the whole file, so each merge costs more as the file grows. On 54
+    real archive shards (10% sample, 224M keys, 14.9 GiB) that writer took 581 s and
+    TieredMerge 579 s, for shards counted in 115 s. Here the key space is cut into ranges
+    at the first shard's quantiles; each range has its own file and thread, and every shard
+    is read by all of them at once, each taking its slice by an index range scan. The
+    slices are disjoint and ordered, so the destination is built at the end by appending
+    them in order, which needs no lookups. Counts are exactly the sums a sequential merge
+    gives. Receipts and signatures travel through the first writer.
+
+    Like TieredMerge, nothing is durable until the final append commits: an interrupted
+    count starts over.
+    """
+
+    def __init__(self, destination: VocabularyCounts, *, ranges: int = 8, max_unmerged: int | None = None) -> None:
+        self.destination = destination
+        self.directory = Path(destination.path).resolve().parent
+        self.ranges = max(1, int(ranges))
+        self.max_unmerged = max_unmerged or 2 * self.ranges
+        self._cond = threading.Condition()
+        self._shards: list[CountView] = []
+        self._done = [0] * self.ranges        # shards each writer has finished
+        self._released = 0
+        self._closing = False
+        self._failure: BaseException | None = None
+        self._bounds: list | None = None
+        self._paths = [self.directory / f"range-{i}-{uuid.uuid4().hex}.sqlite" for i in range(self.ranges)]
+        self._threads: list[threading.Thread] = []
+        self._started = time.monotonic()
+
+    def add(self, view: CountView) -> None:
+        """Accept one sealed shard; blocks while too many shards await the writers."""
+        if self._bounds is None:
+            self._bounds = self._cut(view)
+            self._threads = [threading.Thread(target=self._write, args=(i,), name=f"vocab-range-{i}", daemon=True)
+                             for i in range(self.ranges)]
+            for thread in self._threads:
+                thread.start()
+        with self._cond:
+            waited_since = None
+            while len(self._shards) - min(self._done) >= self.max_unmerged and self._failure is None:
+                waited_since = waited_since or time.monotonic()
+                self._cond.wait(5)
+            self._raise_failure()
+            if waited_since is not None:
+                event("vocabulary.ranged_merge", "backpressure", wall_seconds=time.monotonic() - waited_since)
+            self._shards.append(view)
+            self._cond.notify_all()
+
+    def finish(self) -> None:
+        """Wait for the writers, then append their slices to the destination in key order."""
+        with self._cond:
+            self._closing = True
+            self._cond.notify_all()
+        for thread in self._threads:
+            thread.join()
+        self._raise_failure()
+        written = time.monotonic()
+        db = self.destination.db
+        empty = db.execute("SELECT 1 FROM counts LIMIT 1").fetchone() is None
+        if empty:
+            # Appending sorted, disjoint slices to an empty file needs no write-ahead log.
+            db.commit()
+            mode = db.execute("PRAGMA main.journal_mode").fetchone()[0]
+            synchronous = db.execute("PRAGMA main.synchronous").fetchone()[0]
+            db.execute("PRAGMA main.journal_mode=OFF")
+            db.execute("PRAGMA main.synchronous=OFF")
+        try:
+            with profile("vocab-merge"):
+                for path in self._paths if self._threads else ():
+                    self.destination.merge(CountView(str(path), "trigram"))
+        finally:
+            if empty:
+                db.execute(f"PRAGMA main.journal_mode={mode}")
+                db.execute(f"PRAGMA main.synchronous={synchronous}")
+        _log.info("vocab ranged merge: %d shards through %d writers in %.0fs, appended in %.0fs",
+                  len(self._shards), self.ranges, written - self._started, time.monotonic() - written)
+
+    def abort(self) -> None:
+        """Stop merging; used when counting failed. Never raises."""
+        with self._cond:
+            if self._failure is None:
+                self._failure = RuntimeError("vocabulary merge aborted")
+            self._closing = True
+            self._cond.notify_all()
+        for thread in self._threads:
+            thread.join()
+        for path in self._paths:
+            path.unlink(missing_ok=True)
+
+    def _raise_failure(self) -> None:
+        if self._failure is not None:
+            raise self._failure
+
+    def _cut(self, view: CountView) -> list:
+        """Key-range bounds for each writer, from the first shard's quantiles."""
+        db = sqlite3.connect(Path(view.path).resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            total = db.execute("SELECT count(*) FROM counts").fetchone()[0]
+            cuts = []
+            for i in range(1, self.ranges):
+                row = db.execute("SELECT family, token FROM counts ORDER BY family, token LIMIT 1 OFFSET ?",
+                                 (total * i // self.ranges,)).fetchone()
+                if row is not None and (not cuts or row != cuts[-1]):
+                    cuts.append(row)
+        finally:
+            db.close()
+        edges = [None, *cuts, None]
+        bounds = list(zip(edges, edges[1:]))
+        # A tiny first shard can give fewer cuts; the spare writers then own nothing.
+        return bounds + [(("\U0010ffff", b""), ("\U0010ffff", b""))] * (self.ranges - len(bounds))
+
+    def _write(self, index: int) -> None:
+        try:
+            part = VocabularyCounts(str(self._paths[index]), check_same_thread=False, cache_size_mib=128)
+            try:
+                position = 0
+                while True:
+                    with self._cond:
+                        while position >= len(self._shards) and not self._closing and self._failure is None:
+                            self._cond.wait(5)
+                        if self._failure is not None or position >= len(self._shards):
+                            break
+                        view = self._shards[position]
+                    with profile("vocab-merge"):
+                        part.merge(view, consume=False, key_range=self._bounds[index], receipts=index == 0)
+                    position += 1
+                    with self._cond:
+                        self._done[index] = position
+                        finished = min(self._done)
+                        while self._released < finished:   # every writer has read these shards
+                            Path(self._shards[self._released].path).unlink(missing_ok=True)
+                            self._released += 1
+                        self._cond.notify_all()
+            finally:
+                part.close()
+        except BaseException as exc:  # noqa: BLE001 - surfaced to the producer
+            with self._cond:
+                if self._failure is None:
+                    self._failure = exc
+                self._cond.notify_all()
 
 
 @dataclass(frozen=True)

@@ -14,6 +14,11 @@ SOURCE = HISTORY / "package-l25-history.json"
 EVIDENCE_FIELDS = ("research_notes", "research_recipes", "research_evaluations", "routed_assessments")
 
 
+def _recipe_key(recipe: dict) -> tuple:
+    return (recipe.get("route"), recipe.get("trainer"), recipe.get("calibrator"),
+            recipe.get("feature_spec_version"), recipe.get("variant"))
+
+
 def import_history(runs_dir: Path, source: Path = SOURCE) -> None:
     records = json.loads(source.read_text())["runs"]
     for saved in records:
@@ -25,6 +30,8 @@ def import_history(runs_dir: Path, source: Path = SOURCE) -> None:
             current = json.loads(path.read_text())
             if current.get("experiment_key") != key or current.get("route") != saved["route"]:
                 raise ValueError(f"Conflicting research history at {path}")
+            if current.get("package_replay") != saved.get("package_replay"):
+                raise ValueError(f"Conflicting package replay at {path}")
             combined = dict(current)
             # The existing record owns its scorecard and promotion status.
             for field in EVIDENCE_FIELDS:
@@ -32,6 +39,9 @@ def import_history(runs_dir: Path, source: Path = SOURCE) -> None:
                     continue
                 values = list(current.get(field, []))
                 for entry in saved[field]:
+                    if field == "research_recipes" and entry.get("route") and (entry.get("trainer") or entry.get("calibrator")):
+                        slot = _recipe_key(entry)
+                        values = [recipe for recipe in values if _recipe_key(recipe) != slot]
                     if entry not in values:
                         values.append(entry)
                 combined[field] = values

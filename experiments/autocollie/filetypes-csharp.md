@@ -1456,3 +1456,7 @@ The corrected scorer re-evaluated the same archival SHA-test comparison with all
 
 At snapshot `11546540490`, the ordinary corpus filters found five eligible C# SHA-test benign samples outside the published score population, including one standalone scan, and zero malware. There were no eligible SHA-test rows after the earlier archival assessment's cutoff. This census used label and report eligibility only. [Refreshed validation census](../../out/experiments/l25-campaign-20261203/csharp/validation-support-refresh.json)
 
+### Recalibration transfer across report snapshots
+
+The archived and current reports shared 11,116 eligible dev rows with unchanged labels. The same three published models scored both views. On the chronological dev holdout, the published policy caught 187 of 218 malware with zero FPs. Recalibration on older current dev caught 207 with eight FPs. A rule fitted at zero FPs in both older report views caught 192 with two FPs on newer current dev, exceeding the allowance of one. Across the two SHA dev folds that conservative rule caught 117 with three FPs and 132 with one FP. The published policy caught 130 with one FP and 137 with zero FPs. This comparison used zero model fits. At snapshot `11550701835` no eligible C# SHA-test rows followed the previous archival cutoff. The 81.72% archival result remains a policy lead awaiting independent validation. [Matched dev and holdout availability](../../out/experiments/l25-campaign-20261203/csharp/stable_incumbent_dev/comparison.json)
+

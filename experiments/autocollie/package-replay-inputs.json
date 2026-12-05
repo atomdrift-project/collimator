@@ -1,0 +1,114 @@
+{
+  "npm-source-linked": {
+    "files": {
+      "source": {
+        "path": "package-l25-90-20261203/npm/deployed-base-member-pooling/native-trainer-runtime/config.json",
+        "sha256": "20810676296024c65403da3a3b75fd645769c50a80002322fe2835ce1581954b"
+      },
+      "provenance": {
+        "path": "package-l25-90-20261203/npm/source-linked-runtime/native-trainer/calibration.json",
+        "sha256": "b2e8fe094b297f4a27128123e300b441cdf5d3157acc0930ddb6bd7091e70d9f"
+      },
+      "scanner": {
+        "path": "package-l25-90-20261203/npm/source-linked-runtime/package_member_scores-trainer",
+        "sha256": "63a4579dcaf53d378b00f4d46f37504b0d23626f0fd1f79a710dbbbc1a11585b"
+      },
+      "train": {
+        "path": "package-replay-captures/npm-train.json",
+        "sha256": "7eabc015c008cb37ea679d9f7b10eabe015d5bdbb9b5531f04648ae8f427d56a"
+      },
+      "calibration": {
+        "path": "package-replay-captures/npm-calibration.json",
+        "sha256": "6595a5f764232b8fa0e412b09cb951e0de5caa2fdec154e4b525eab92841bbd6"
+      },
+      "holdout": {
+        "path": "package-replay-captures/npm-holdout.json",
+        "sha256": "6cd66543c48fc53448985b0d87c392b65eb0a91dff7800ebddf089e3f50a7a22"
+      }
+    }
+  },
+  "wheel-shape-continuation": {
+    "files": {
+      "train": {
+        "path": "package-replay-captures/wheel-train.json",
+        "sha256": "b570e8d18742e8e328e5dc38731e34bbb19e36b0ad63de3d4ac0ded910f66268"
+      },
+      "vocabulary": {
+        "path": "package-l25-90-20261203/whl/v26-profile-shape-control/shape-vocabulary.json",
+        "sha256": "0bc1c633792e3de86da0ab1464a656191ef4ba4c268f39a902572ae3144b93ce"
+      },
+      "seed": {
+        "path": "package-l25-90-20261203/whl/v26-profile-shape-control/artifact/model.txt",
+        "sha256": "94d98e10c3e00f7fe16168a8b310befe1e3a62b5035b0b4f98e3d6e4729d1c88"
+      },
+      "seed_onnx": {
+        "path": "package-l25-90-20261203/whl/v26-profile-shape-control/artifact/model.onnx",
+        "sha256": "4867e74fb1d7a6aa2df8d85746fb3553ad4bf2efe2346ae3e87ab4a799950d30"
+      },
+      "seed_feature_spec": {
+        "path": "package-l25-90-20261203/whl/v26-profile-shape-control/artifact/feature_spec.json",
+        "sha256": "3498bd00e8b24252a0c2592948baa3f4cc47c92b22896a92de04969da41e62aa"
+      },
+      "seed_provenance": {
+        "path": "package-l25-90-20261203/whl/v26-profile-shape-control/artifact/training_provenance.json",
+        "sha256": "69c6e2891a1f8ce1371b8d446cd50f3a6aae3593506b8ba102594108b6d8b1fa"
+      },
+      "calibration": {
+        "path": "package-replay-captures/wheel-calibration.npz",
+        "sha256": "35397a751a9b402e5d842d725fbab6c7af2b28ef2de3d56fe934481698b416e1"
+      },
+      "calibration_matrix": {
+        "path": "package-replay-captures/wheel-calibration.matrix.npz",
+        "sha256": "6f020943aac2ac9f020387c0e9dbd99d4f56a3967c01810dfb4bbf0d1fdd1efb"
+      },
+      "holdout": {
+        "path": "package-replay-captures/wheel-holdout.npz",
+        "sha256": "e72f46d733e924a8ab7eb749f4ce50b754873c2d06c52a17bc5b6f19599204c1"
+      },
+      "holdout_matrix": {
+        "path": "package-replay-captures/wheel-holdout.matrix.npz",
+        "sha256": "60ac0b443c50e0e36f4fe4f7fc295e5c7c269a8e9c7fb2b3daf496f7ec5ecbdb"
+      },
+      "stored": {
+        "path": "package-replay-captures/wheel-stored.npz",
+        "sha256": "e52195385a2edddb6d7523bba0155e0e666fec4933cba0e507281b1641ca0c90"
+      },
+      "stored_matrix": {
+        "path": "package-replay-captures/wheel-stored.matrix.npz",
+        "sha256": "791bce3da76422c550e43c3031d9e40ef74c7e6cd80320b2e9933ef1025f4082"
+      }
+    }
+  },
+  "sdist-member-transfer": {
+    "files": {
+      "train": {
+        "path": "package-l25-20261203/python_sdist.jsonl.gz",
+        "sha256": "1fa04c37e7c237527a86c13a1f06d4a6d5da6aa31b53d574524f808c563b97b9"
+      },
+      "train_members": {
+        "path": "package-l25-20261203/python_sdist-members.jsonl.gz",
+        "sha256": "7aaaf870b38f4d80d71958a2be9d4b0c4973d1f16f9f12e7f0ad5514be9a1c7c"
+      },
+      "donor": {
+        "path": "package-l25-20261203/whl.jsonl.gz",
+        "sha256": "84a6e4a32b1d71aca7364290b4f15eeb61f160a8f9fee95119a0250fe4ecc510"
+      },
+      "donor_members": {
+        "path": "package-l25-20261203/whl-members.jsonl.gz",
+        "sha256": "3a07b86f2193ebc11f020b49dd5960fbaf36a678d8e8fb7d7a159d7d970ce85c"
+      },
+      "dev": {
+        "path": "package-l25-20261203/python_sdist-dev.jsonl.gz",
+        "sha256": "56b613097b4dc9125725f5aef6468664704c7c5ef7d99625353409168c722280"
+      },
+      "dev_members": {
+        "path": "package-l25-20261203/python_sdist-dev-members.jsonl.gz",
+        "sha256": "7611b890158f442416b335ceb031e4df886db80e3bab46b8efb050eeb87a70f3"
+      },
+      "incumbent": {
+        "path": "package-l25-20261203/python_sdist-incumbent-dev.npz",
+        "sha256": "6499c3d1f82e510cb18cf140fb8bb031f361a8e6b5501909c63a4357a227ce16"
+      }
+    }
+  }
+}

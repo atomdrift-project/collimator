@@ -104,3 +104,17 @@ def test_the_extraction_budget_uses_the_pool_it_is_asked_about(monkeypatch, head
     budget = features._extraction_budget(24)
     assert budget(running=18, pool=pool) == 24
     assert features._admission(budget, 18, pool) == 24
+
+
+def test_a_quantile_plans_on_the_bulk_of_workers_not_the_single_largest(monkeypatch):
+    sizes = {pid: 1.0 for pid in range(19)} | {19: 5.0}
+    monkeypatch.setattr(features, "_worker_anon_gb", sizes.get)
+    pool = type("Pool", (), {"_processes": dict.fromkeys(sizes)})()
+    monkeypatch.delenv("COLLIMATOR_MEM_WORKER_QUANTILE", raising=False)
+    assert features._ObservedWorkerMemory().estimate(pool)[0] == 1.25 * 5.0
+    monkeypatch.setenv("COLLIMATOR_MEM_WORKER_QUANTILE", "0.9")
+    planning, _ = features._ObservedWorkerMemory().estimate(pool)
+    assert planning == 1.25 * (0.9 * 1.0 + 0.1 * 5.0)
+    # When most workers are large the plan follows them.
+    monkeypatch.setattr(features, "_worker_anon_gb", lambda pid: 5.0)
+    assert features._ObservedWorkerMemory().estimate(pool)[0] == 1.25 * 5.0

@@ -94,11 +94,14 @@ def _feature_spec_errors(root: Path, route: str) -> list[str]:
     package_findings = spec.get("package_findings_v1", False)
     if not isinstance(package_findings, bool):
         return [f"{route}: package_findings_v1 must be a boolean"]
-    if package_findings:
+    has_package_shapes = any(isinstance(name, str) and name.startswith("package_shape:")
+                             for name in (spec.get("feature_names") or ()))
+    if package_findings or has_package_shapes:
         try:
             FeatureSpec.load(path)
         except (KeyError, TypeError, ValueError) as error:
-            return [f"{route}: invalid package findings feature spec: {error}"]
+            layout = "package findings" if package_findings else "package shapes"
+            return [f"{route}: invalid {layout} feature spec: {error}"]
     return []
 
 
@@ -260,6 +263,11 @@ def validate(root: Path) -> list[str]:
         errors.append(f"{config_path}: unsupported schema {config.get('schema')!r}")
     if policy.get("schema") != "azoth.route_policy_search.v1":
         errors.append(f"{policy_path}: unsupported schema {policy.get('schema')!r}")
+    for check in (bundle.npm_member_pool_files, bundle.npm_source_linked_files):
+        try:
+            check(root, config)
+        except ValueError as error:
+            errors.append(str(error))
 
     if not _route_exists(root, "general"):
         errors.append("general route is missing model file or feature_spec.json")

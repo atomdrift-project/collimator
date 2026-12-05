@@ -53,3 +53,11 @@ Rejected before run:
 
 </details>
 
+
+## December 3, 2026 · JSON specialist transfer
+
+Two fits used 1,422 malware and 8,000 benign training samples with a verified shared corpus. Both the primary-layout control `2a2c2b4d3b1ac772` and the context and depth-four change `a03351b075efd987` caught 110 of 178 malware at one FP. They gave the same counts on the 6,000-benign pilot and on broader dev with 40,769 benign files. The published recovery model caught 20 and the deployed primary JSON specialist caught 168, at one FP each. [Paired broad dev](../../out/experiments/l25-campaign-20261203/json/recovery_context/full_dev/)
+
+The full-training confirmation `a1ece5ec872d4d28` used the primary layout and three seeds on 248,252 training rows. It caught 164 of 178 broader dev malware (92.13%) at one FP. On the current reports for 140 archived SHA-test malware, the dev-locked cut caught 123 (87.86%) with zero FPs among 41,173 benign files. The published recovery model caught zero with one FP and the primary caught 128 with three. The 169 previously unscored standalone benign JSON files yielded zero FPs in each arm. The new cohort had no malware. Three of 15 fits used. [Archived and fresh cohorts](../../out/experiments/l25-campaign-20261203/json/recovery_context/locked_confirmation/result.json) · [Nightly candidate recipe](../../out/experiments/l25-campaign-20261203/json/recovery_context/nightly-preflight/model-configs/filegroups/json_general_layout_recovery.json)
+
+The scoped archival replay retained all unrelated artifacts and policies. With the published test labels, the candidate JSON policy caught 134 of 141 malware with four FPs, versus 133 with three for the published policy. Both exceeded the allowance of one FP across 41,174 benign files. The staged runtime passed its internal-reference validator. The routed change stays in research. [Matched routed test](../../out/experiments/l25-campaign-20261203/json/recovery_context/scoped-refresh/locked-archived-json.json)

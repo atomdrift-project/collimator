@@ -24,6 +24,7 @@ to the pre-item-A predict path on every input.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -34,6 +35,72 @@ import numpy as np
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+
+
+NPM_MEMBER_POOL_ROUTE = "package_rules/npm_member_pooling"
+NPM_MEMBER_POOL_FILES = ("npm_member_pooling.json", "npm_member_pooling.onnx")
+NPM_SOURCE_LINKED_ROUTE = "package_rules/npm_source_linked"
+NPM_SOURCE_LINKED_FILES = ("npm_source_linked.json", "npm_source_linked.onnx")
+
+
+def npm_member_pool_files(root: Path, config: dict[str, Any]) -> tuple[Path, ...]:
+    """Check the optional npm model pair and its required runtime capability."""
+    return _npm_model_files(root, config, NPM_MEMBER_POOL_ROUTE, NPM_MEMBER_POOL_FILES)
+
+
+def npm_source_linked_files(root: Path, config: dict[str, Any]) -> tuple[Path, ...]:
+    """Check the optional linked score and its dependency on the pooled score."""
+    return _npm_model_files(root, config, NPM_SOURCE_LINKED_ROUTE, NPM_SOURCE_LINKED_FILES)
+
+
+def _npm_model_files(
+    root: Path, config: dict[str, Any], route: str, names: tuple[str, str],
+) -> tuple[Path, ...]:
+    descriptor, model = (root / name for name in names)
+    if route not in (config.get("required_routes") or ()):
+        if any(path.exists() or path.is_symlink() for path in (descriptor, model)):
+            raise ValueError(f"{descriptor.stem} artifacts require {route} in required_routes")
+        return ()
+    if not descriptor.is_file() or not model.is_file():
+        raise ValueError(f"{route} requires both {descriptor.name} and {model.name}")
+    with descriptor.open() as handle:
+        metadata = json.load(handle)
+    expected = {"schema", "cutoff", "model_sha256"}
+    linked = route == NPM_SOURCE_LINKED_ROUTE
+    if linked:
+        expected.add("pool_descriptor_sha256")
+    if not isinstance(metadata, dict) or metadata.keys() != expected:
+        raise ValueError(f"invalid {descriptor.stem} configuration: {descriptor}")
+    cutoff = metadata["cutoff"]
+    if (metadata["schema"] != f"azoth.{descriptor.stem}.v1" or type(cutoff) not in (int, float)
+            or not 0 <= cutoff <= 1):
+        raise ValueError(f"invalid {descriptor.stem} schema or cutoff: {descriptor}")
+    with model.open("rb") as handle:
+        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    if metadata["model_sha256"] != digest:
+        raise ValueError(f"{descriptor.stem} model digest differs from its configuration: {model}")
+    if linked:
+        pool_files = npm_member_pool_files(root, config)
+        if not pool_files:
+            raise ValueError(f"{route} requires {NPM_MEMBER_POOL_ROUTE}")
+        if metadata["pool_descriptor_sha256"] != hashlib.sha256(pool_files[0].read_bytes()).hexdigest():
+            raise ValueError(f"{route} was calibrated against a different npm member pooling model")
+    return descriptor, model
+
+
+def npm_member_pool_source_digest(root: Path) -> str:
+    """Identify the source routes and policy used to fit a pooling add-on."""
+    config = json.loads((root / "config.json").read_text())
+    files = {root / "config.json", root / "route_policies.json"}
+    for route in {"general", *(item["route"] for item in config.get("models", []))}:
+        folder = root / route
+        files.add(folder / "feature_spec.json")
+        files.update(model_files(folder))
+    content = []
+    for path in sorted(files):
+        with path.open("rb") as handle:
+            content.append((path.relative_to(root).as_posix(), hashlib.file_digest(handle, "sha256").hexdigest()))
+    return hashlib.sha256(json.dumps(content, separators=(",", ":")).encode()).hexdigest()
 
 
 # Recognized model-file extensions. .onnx = portable cross-language

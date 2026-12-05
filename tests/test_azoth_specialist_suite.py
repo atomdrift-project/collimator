@@ -695,6 +695,9 @@ def test_tree_rss_counts_the_fit_and_its_workers() -> None:
             __import__("time").sleep(0.1)
         total = suite._tree_rss_kb(os.getpid())
         assert total >= rss_kb(os.getpid()) + (60 << 10)
+        # Only the fixed slice of workers counts toward a route's slot.
+        assert suite._tree_rss_kb(os.getpid(), largest_descendants=1) >= rss_kb(os.getpid()) + (60 << 10)
+        assert suite._tree_rss_kb(os.getpid(), largest_descendants=0) < total - (50 << 10)
     finally:
         worker.kill()
         worker.wait()

@@ -620,3 +620,6 @@ Rejected before run:
 
 </details>
 
+## December 3 retained-component replay
+
+On the frozen published dev scores with current Hopper labels, the primary npm specialist caught 2,063 of the 4,108 scored malware files at one FP across 87,002 scored benign files. The HNM recovery caught 2,429, benign-weight recovery 2,368, newer-training recovery 2,300, and six-seed complement 2,192 on the same denominators and allowance. The published routed policy caught 2,533 of all 4,126 currently labeled malware with zero FPs. Removing HNM alone lost 106 detections across 87 recorded projects and saved zero FPs. This audit used zero fits and left test scores unopened. [Matched dev evidence](../../out/experiments/l25-campaign-20261203/npm-recovery-complements.json)

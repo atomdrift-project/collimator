@@ -149,6 +149,86 @@ def reserved_headroom_gb():
         return _unspent(entries)
 
 
+# Extraction pools of concurrent chains used to split free memory by a fixed
+# share count, even when the sibling was fitting (its need is already a fit
+# reservation) or idle. Each pool instead records what it may still grow by,
+# and every pool plans on real free memory less the others' recorded growth.
+# A pool rewrites its entry at each budget recheck, so one that has not for
+# this long has finished or died.
+_EXTRACTION_STALE_SECONDS = 30.0
+
+
+class _ExtractionLedger:
+    def __init__(self, others_gb):
+        self.others_gb = others_gb
+        self.commitment = None
+
+    def commit(self, gb):
+        self.commitment = max(0.0, float(gb))
+
+
+def release_extraction():
+    """Drop this process's bookings; called when its worker pool closes."""
+    directory = os.getenv('COLLIMATOR_FIT_RESOURCE_DIR')
+    if not directory:
+        return
+    try:
+        path = Path(directory)
+        with (path / 'fit.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            state = path / 'extraction.json'
+            entries = json.loads(state.read_text())
+            kept = {name: entry for name, entry in entries.items() if entry.get('pid') != os.getpid()}
+            if len(kept) != len(entries):
+                temporary = path / f'extraction.json.tmp.{os.getpid()}'
+                temporary.write_text(json.dumps(kept))
+                os.replace(temporary, state)
+    except (OSError, ValueError):
+        pass
+
+
+@contextmanager
+def extraction_ledger(key):
+    """Other pools' outstanding growth, and a place to record this pool's.
+
+    Yields None when no resource directory coordinates the run. The run's lock
+    is held for the whole block, so two pools cannot both plan on the same free
+    memory. Measure headroom before entering: reserved_headroom_gb takes the
+    same lock.
+    """
+    directory = os.getenv('COLLIMATOR_FIT_RESOURCE_DIR')
+    me = _process(os.getpid())
+    if not directory or not key or me is None:
+        yield None
+        return
+    path = Path(directory)
+    path.mkdir(parents=True, exist_ok=True)
+    with (path / 'fit.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = path / 'extraction.json'
+        try:
+            entries = json.loads(state.read_text())
+        except (FileNotFoundError, ValueError):
+            entries = {}
+        now = time.time()
+        live = {}
+        for name, entry in entries.items():
+            process = _process(entry.get('pid', -1))
+            if (process is not None and process[0] == entry.get('start')
+                    and now - entry.get('at', 0) < _EXTRACTION_STALE_SECONDS):
+                live[name] = entry
+        mine = f'{os.getpid()}:{key}'
+        ledger = _ExtractionLedger(sum(e['gb'] for name, e in live.items() if name != mine))
+        try:
+            yield ledger
+        finally:
+            if ledger.commitment is not None:
+                live[mine] = dict(pid=os.getpid(), start=me[0], gb=ledger.commitment, at=now)
+            temporary = path / f'extraction.json.tmp.{os.getpid()}'
+            temporary.write_text(json.dumps(live))
+            os.replace(temporary, state)
+
+
 def host_reserve_gb():
     """Reserve for other host work plus bounded competitors' remaining growth.
 

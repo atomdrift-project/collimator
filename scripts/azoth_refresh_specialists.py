@@ -17,12 +17,14 @@ import logging
 from pathlib import Path
 import shutil
 import time
+from zipfile import ZipFile
 import numpy as np
 import azoth_calibrate_ensemble as calibration
 import azoth_route_policy_search as search
 from azoth_specialist_suite import _temporary_feature_env
 from stage_azoth_runtime_bundle import _copy_route
-from collimator import bundle, cache_identity, data, features, policy
+from collimator import bundle, cache_identity, data, features
+from collimator.artifact_features import scoring_feature_env
 
 LOG = logging.getLogger('refresh_specialists')
 ROW_KEYS = {'row_ids', 'labels', 'file_types', 'file_groups', 'sha_bucket'}
@@ -45,14 +47,37 @@ def subset(table, mask):
             for k, v in table.items()}
 
 
-def assert_frozen(baseline, updated, changed):
+def captured_evaluation(path):
+    """Read dev/test rows without materializing training scores for every model."""
+    with np.load(path, allow_pickle=False) as saved:
+        keep = saved['sha_bucket'] < data.DEV_BUCKET_MAX
+        result = {k: saved[k][keep] if k in ROW_KEYS else saved[k] for k in saved.files if k != 'scores'}
+    with ZipFile(path) as table, table.open('scores.npy') as reader:
+        version = np.lib.format.read_magic(reader)
+        read_header = {(1, 0): np.lib.format.read_array_header_1_0,
+                       (2, 0): np.lib.format.read_array_header_2_0}.get(version)
+        if read_header is None:
+            raise ValueError(f'Unsupported score array format: {version}')
+        shape, fortran_order, dtype = read_header(reader)
+        if fortran_order or dtype.kind != 'f' or shape != (len(result['route_names']), len(keep)):
+            raise ValueError('Expected a row-major floating-point score row for each route')
+        width = shape[1] * dtype.itemsize
+        scores = np.empty((shape[0], int(keep.sum())), dtype=dtype)
+        for row in scores:
+            row[:] = np.frombuffer(reader.read(width), dtype=dtype)[keep]
+    result['scores'] = scores
+    return result
+
+
+def assert_frozen(baseline, updated, changed, affected_policies=None):
     """Refuse any change to unrelated policies, models, or fallback thresholds."""
+    affected_policies = changed if affected_policies is None else affected_policies
     for name in ('config.json', 'route_policies.json'):
         old = json.loads((baseline/name).read_text())
         new = json.loads((updated/name).read_text())
         if name == 'route_policies.json':
             for route, block in old['routes'].items():
-                if route not in changed:
+                if route not in affected_policies:
                     assert new['routes'][route] == block, f'unrelated policy changed: {route}'
         else:
             for level, after in zip(old['levels'], new['levels'], strict=True):
@@ -73,9 +98,31 @@ def assert_frozen(baseline, updated, changed):
                 assert digest(path) == digest(updated/path.relative_to(baseline)), path
 
 
+def candidate_scope(record, config):
+    """Resolve existing retained routes using their published filetype assignments."""
+    route = record['route']
+    if '/' not in route:
+        route = f'filetypes/{route}'
+    family, name = route.split('/', 1)
+    if not name or '/' in name or name in {'.', '..'} or '\\' in name:
+        raise ValueError(f'Invalid specialist route: {route}')
+    if family == 'filetypes':
+        return route, 'filetype', (name,)
+    if family != 'filegroups' or route.endswith('_frozen'):
+        raise ValueError(f'Invalid retained specialist route: {route}')
+    kinds = tuple(sorted(ft for ft, routes in config.get('filetype_auxiliary_routes', {}).items() if route in routes))
+    if not kinds or not any(item['route'] == route for item in config['models']):
+        raise ValueError(f'{route}: expected an existing retained model with a published scope')
+    return route, 'filegroup', kinds
+
+
 def score_route(source, ids, labels, output, db, workers):
-    metadata = json.loads((source/'benchmark.json').read_text())
-    env = metadata.get('feature_env', {})
+    spec = features.FeatureSpec.load(source/'feature_spec.json')
+    if (source/'benchmark.json').exists():
+        metadata = json.loads((source/'benchmark.json').read_text())
+        env = metadata.get('feature_env', {})
+    else:
+        env = scoring_feature_env(source, spec)
     with _temporary_feature_env(env):
         identity = {'model': cache_identity.model_revision(source),
                     'spec': digest(source/'feature_spec.json'),
@@ -89,7 +136,6 @@ def score_route(source, ids, labels, output, db, workers):
             with np.load(output) as saved:
                 np.testing.assert_array_equal(saved['ids'], ids)
                 return saved['probs']
-        spec = features.FeatureSpec.load(source/'feature_spec.json')
         model = bundle.Ensemble.load_bundle(source)
         result = np.full(len(ids), np.nan, dtype=np.float32)
         positions = {int(rid): i for i, rid in enumerate(ids)}
@@ -124,7 +170,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--baseline', type=Path, required=True)
     parser.add_argument('--score-table', type=Path, required=True)
-    parser.add_argument('--candidates', type=Path, required=True)
+    parser.add_argument('--candidates', type=Path, required=True,
+                        help='Candidate JSON with filetype names or existing scoped filegroups')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--db', default='postgres://hopper@localhost:5432/hopper')
     parser.add_argument('--workers', type=int, default=8)
@@ -139,7 +186,15 @@ def main():
     candidates = json.loads(args.candidates.read_text())['candidates']
     correction = (json.loads(args.approved_label_correction.read_text())
                   if args.approved_label_correction else None)
-    changed = {'filetypes/'+r['route'] for r in candidates}
+    scopes = [candidate_scope(record, config) for record in candidates]
+    changed = {name for name, _, _ in scopes}
+    if len(changed) != len(candidates):
+        raise ValueError('A specialist can only be refreshed once per plan')
+    affected_types = {kind for _, _, types in scopes for kind in types}
+    affected_policies = {f'filetypes/{kind}' for kind in affected_types}
+    scoped_types = {kind for _, family, types in scopes if family == 'filegroup' for kind in types}
+    scoped = {ft: [route for route in config['filetype_auxiliary_routes'][ft] if not route.endswith('_frozen')]
+              for ft in scoped_types}
     plan = {'baseline_config': digest(args.baseline/'config.json'), 'baseline_policies': digest(args.baseline/'route_policies.json'),
             'source_score_table': source_hash, 'candidates': candidates, 'approved_label_correction': correction,
             'scope': 'Only selected specialists; captured dev/test cohort; general and other routes frozen.'}
@@ -157,9 +212,7 @@ def main():
         with np.load(baseline_path) as saved:
             baseline = dict(saved)
     else:
-        with np.load(args.score_table) as saved:
-            mask = saved['sha_bucket'] < data.DEV_BUCKET_MAX
-            baseline = {k: (saved[k][:, mask] if k == 'scores' else saved[k][mask] if k in ROW_KEYS else saved[k]) for k in saved.files}
+        baseline = captured_evaluation(args.score_table)
         write_npz(baseline_path, baseline)
     if correction:
         assert correction['status'] == 'verified' and correction['label'] in {'good', 'bad'}
@@ -167,7 +220,7 @@ def main():
         assert len(indices) == 1, 'approved correction missing from captured cohort'
         index = int(indices[0])
         assert data.TEST_BUCKET_MAX <= baseline['sha_bucket'][index] < data.DEV_BUCKET_MAX
-        assert 'filetypes/'+str(baseline['file_types'][index]) in changed
+        assert str(baseline['file_types'][index]) in affected_types
         baseline['labels'][index] = int(correction['label'] == 'bad')
         LOG.info('Applied previously approved dev-label correction for ID %s on both sides', correction['id'])
     names = baseline['route_names'].tolist()
@@ -178,28 +231,36 @@ def main():
     updated['scores'] = np.full((len(names)+len(additions), len(baseline['labels'])), np.nan, dtype=np.float32)
     updated['scores'][:len(names)] = baseline['scores']
     keep = np.ones(len(baseline['labels']), dtype=bool)
-    for record in candidates:
-        route = record['route']; name = 'filetypes/'+route
+    rescored_rows = 0
+    for record, (name, _, kinds) in zip(candidates, scopes, strict=True):
         source = Path(record['source'])
         cache_identity.require_reserved_dev(source)
-        assert cache_identity.model_revision(source) == record['model_revision'], route
-        indices = np.flatnonzero(baseline['file_types'] == route)
-        LOG.info('%s: refreshing %d captured dev/test rows', route, len(indices))
+        assert cache_identity.model_revision(source) == record['model_revision'], name
+        indices = np.flatnonzero(np.isin(baseline['file_types'], kinds))
+        if not len(indices):
+            raise ValueError(f'{name}: no captured scoring rows for {kinds}')
+        LOG.info('%s: refreshing %d captured dev/test rows', name, len(indices))
+        score_name = name.split('/', 1)[1] if name.startswith('filetypes/') else name.replace('/', '_')
         probs = score_route(source, baseline['row_ids'][indices], baseline['labels'][indices],
-                            args.output/'scores'/f'{route}.npz', args.db, args.workers)
+                            args.output/'scores'/f'{score_name}.npz', args.db, args.workers)
         keep[indices[np.isnan(probs)]] = False
         updated['scores'][updated['route_names'].tolist().index(name)] = np.nan
         updated['scores'][updated['route_names'].tolist().index(name), indices] = probs
         destination = runtime/name
         if destination.exists(): shutil.rmtree(destination)
-        assert _copy_route(source, destination), route
+        assert _copy_route(source, destination), name
+        rescored_rows += len(indices)
         gc.collect()
     # Missing documents are removed from BOTH sides of the comparison.
-    baseline = subset(baseline, keep); updated = subset(updated, keep)
+    if not keep.all():
+        baseline = subset(baseline, keep)
+        updated = subset(updated, keep)
     write_npz(args.output/'baseline-matched-scores.npz', baseline)
     write_npz(args.output/'scores.npz', updated)
     new_hash = digest(args.output/'scores.npz')
-    dev = policy.partition_table(updated, 'dev')
+    dev_mask = (updated['sha_bucket'] >= data.TEST_BUCKET_MAX) & (updated['sha_bucket'] < data.DEV_BUCKET_MAX)
+    total_dev_benign = int(np.sum(dev_mask & (updated['labels'] == 0)))
+    dev = subset(updated, dev_mask & np.isin(updated['file_types'], sorted(affected_types)))
     dev_labels = dev['labels']
     route_arrays = search._route_arrays(dev)
     config['root'] = str(runtime.resolve())
@@ -211,17 +272,22 @@ def main():
         'general_model_and_calibration': 'preserved', 'training_rows': 'not rescored or used for calibration',
         'corpus': 'captured baseline labels and canonical partitions; updated specialists use available current reports'}
     old_records = {r['route']: r for r in config['models']}
-    for record in candidates:
-        name = 'filetypes/'+record['route']; directory = runtime/name
-        old_records[name] = {'route': name, 'kind': 'filetype',
+    retained = {node['route']: node for node in config.get('retained_components', [])}
+    for name, family, kinds in scopes:
+        directory = runtime/name
+        old_records[name] = {'route': name, 'kind': family,
             'model_revision': cache_identity.model_revision(directory),
             'spec_revision': digest(directory/'feature_spec.json'),
-            'rows': int(np.sum(updated['file_types'] == record['route']))}
-        scoped = np.flatnonzero(dev['file_types'] == record['route'])
-        probability = route_arrays[name]['dense_probs'][scoped]
+            'rows': int(np.sum(np.isin(updated['file_types'], kinds)))}
+        if name in retained:
+            node = retained[name]
+            node.update({field: old_records[name][field] for field in ('model_revision', 'spec_revision')})
+            node.pop('benchmark_sha256', None)
+        indices = np.flatnonzero(np.isin(dev['file_types'], kinds))
+        probability = route_arrays[name]['dense_probs'][indices]
         for level in config['levels']:
-            fit = calibration._calibrate_one(dev_labels[scoped], [{'name': name, 'kind': 'filetype',
-                'indices': np.arange(len(scoped)), 'probs': probability}],
+            fit = calibration._calibrate_one(dev_labels[indices], [{'name': name, 'kind': family,
+                'indices': np.arange(len(indices)), 'probs': probability}],
                 target_per_million=float(level['hostile']['target_per_million']))
             level['hostile']['thresholds'].pop(name, None)
             level['hostile']['thresholds'].update(fit['thresholds'])
@@ -231,14 +297,14 @@ def main():
     policies['score_table_hash'] = new_hash
     search._SHARED.update(routes=route_arrays, labels=dev_labels, file_types=dev['file_types'],
         filetype_to_group=config['filetype_to_group'], config=config, azoth_root=runtime,
-        total_benign=int(np.sum(dev_labels == 0)))
-    for record in candidates:
-        LOG.info('%s: fitting filetype policies on dev only', record['route'])
-        key, payload = search._process_filetype(record['route'])
+        total_benign=total_dev_benign, scoped_filegroup_routes=scoped)
+    for filetype in sorted(affected_types):
+        LOG.info('%s: fitting filetype policies on dev only', filetype)
+        key, payload = search._process_filetype(filetype)
         block = {'routes': {key: payload}}
         assert not search._level_monotonicity_errors(block), key
         errors = search._swept_budget_errors(
-            block, config, subset(dev, dev['file_types'] == record['route']))
+            block, config, subset(dev, dev['file_types'] == filetype))
         if errors:
             raise ValueError('Refusing specialist policies that overspend: ' + '; '.join(errors[:5]))
         block['routes'][key]['budget_semantics'] = 'resolution_adjusted_per_filetype_v1'
@@ -246,14 +312,14 @@ def main():
     bundle.atomic_write_json(runtime/'config.json', search._json_clean(config))
     bundle.atomic_write_json(runtime/'route_policies.json', search._json_clean(policies))
     search._write_markdown(runtime/'route_policies.md', policies)
-    assert_frozen(args.baseline, runtime, changed)
+    assert_frozen(args.baseline, runtime, changed, affected_policies)
     for i, name in enumerate(baseline['route_names']):
         if name not in changed:
             j = updated['route_names'].tolist().index(name)
             np.testing.assert_array_equal(baseline['scores'][i], updated['scores'][j])
     bundle.atomic_write_json(args.output/'prepared.json', {'status': 'specialists scored and policies frozen; deployment gates pending',
-        'changed_routes': sorted(changed), 'evaluated_rows': len(updated['labels']),
-        'rescored_rows': sum(int(np.sum(updated['file_types'] == r['route'])) for r in candidates),
+        'changed_routes': sorted(changed), 'changed_policies': sorted(affected_policies),
+        'evaluated_rows': len(updated['labels']), 'rescored_rows': rescored_rows,
         'missing_reports': int((~keep).sum()), 'frozen_invariants': 'passed'})
     LOG.info('Scoped update ready for gates: %d specialists; general and unrelated decisions unchanged', len(changed))
 

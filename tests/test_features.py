@@ -2,6 +2,7 @@
 
 import math
 import os
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -1122,6 +1123,25 @@ def test_feature_spec_save_load(tmp_path) -> None:
     assert loaded.filetype_vocab == spec.filetype_vocab
     assert loaded.feature_names == spec.feature_names
     assert loaded.version == MODEL_ABI_VERSION
+
+
+def test_additive_package_shapes_preserve_the_base_layout(tmp_path) -> None:
+    report = _make_report_v7()
+    report["files"].append({"id": 1, "type": "javascript", "depth": 1, "size": 4096})
+    base = build_vocab([report])
+    shapes = ["container:file_count", "script:byte_size:median"]
+    spec = base.with_package_member_shapes(shapes)
+    path = tmp_path / "spec.json"
+    spec.save(path)
+    loaded = FeatureSpec.load(path)
+
+    assert loaded.abi_version == base.abi_version
+    assert loaded.feature_names[:base.total_features] == base.feature_names
+    result = extract(report, loaded)
+    np.testing.assert_array_equal(result[:base.total_features], extract(report, base))
+    np.testing.assert_allclose(result[base.total_features:], [math.log1p(1), math.log1p(4096)])
+    with pytest.raises(ValueError, match="v27 spec"):
+        replace(spec, version=26).save(path)
 
 
 def test_feature_spec_save_load_with_standardization(tmp_path) -> None:

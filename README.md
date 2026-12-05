@@ -274,9 +274,27 @@ runs confirmation once and the normal promotion gates on that fresh key.
 The whole ladder shares one database snapshot. `REPLAY_SCREEN_ONLY=1` stops
 after screening and paired baseline scoring. `make autocollie-replay-favorites`
 uses this ladder for each selected historical favorite and keeps logs under
-`out/autocollie/replays/`; errors stop later stages for that candidate.
+`out/autocollie/replays/`. `ROUTE_CONCURRENCY` defaults to two model routes in
+parallel. Each route runs its candidates in order, and bundle promotion is
+serialized.
 Use `COOLDOWN=0` to retry entries previously blocked by infrastructure errors.
 Normal `confirm` still requires recorded evaluation provenance.
+
+An exported continuation or custom-trained candidate can enter the Azoth gates
+through `make autocollie-validate-staged KEY=<key> STAGED_AZOTH_ROOT=<bundle>
+STAGED_MODEL_REVISION=<sha256> STAGED_CHECK_ONLY=1`. The source bundle must include
+its `specialists.json`, train-only provenance, and ONNX weights. For custom
+filegroups, include `scoped-filegroups.json` at the bundle root or pass
+`STAGED_SCOPE_REGISTRY=<path>`. Replace `STAGED_CHECK_ONLY=1` with
+`THRESHOLD_MAX_ID=<id>` for a full run against `AZOTH_DEPLOY_DIR`. The validator
+copies the inputs into an isolated bundle and records the normal Azoth gate
+result and baseline checksum under `out/autocollie/staged-validation/`.
+Add `STAGED_PROMOTE=1` to publish a winner to the local trained baseline
+automatically after the same Azoth bundle gates used by `autocollie-loop`.
+Use `STAGED_BASELINE_CONFIG_SHA256=<deployed-config-sha256>` to pin the deployed
+baseline. Promotion writes to Autocollie's event log and saves the accepted
+configuration for `make nightly`.
+
 An exported PostgreSQL snapshot also supplies the pass's current maximum row
 ID; a legacy cached `snapshot_max_id.txt` cannot hide newly ingested rows.
 An explicitly requested maximum ID remains an intentional historical cutoff.
