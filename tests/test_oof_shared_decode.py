@@ -40,7 +40,7 @@ class FakeEnsemble:
     def __init__(self, scale):
         self.scale = scale
 
-    def predict_proba(self, matrix):
+    def predict_logit(self, matrix):
         return (matrix.toarray().sum(axis=1) + 0.25) * self.scale / 100.0
 
 
@@ -155,7 +155,7 @@ def test_partial_tables_round_trip_with_ascii_hashes(scorer, tmp_path):
     part = {
         "row_ids": np.array([3, 1], dtype=np.int64), "sha256": np.array(["ab" * 32, "cd" * 32]),
         "scores": np.array([4, 5], dtype=np.int32), "labels": np.array([1, 0], dtype=np.int8),
-        "probs": np.array([0.5, 0.25], dtype=np.float32), "canonical_shas": np.array(["ef" * 32, "01" * 32]),
+        "logits": np.array([0.5, 0.25], dtype=np.float32), "canonical_shas": np.array(["ef" * 32, "01" * 32]),
     }
     scorer["_save_part"](tmp_path / "p.npz", part)
     with np.load(tmp_path / "p.npz") as raw:

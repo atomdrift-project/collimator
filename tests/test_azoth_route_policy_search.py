@@ -273,7 +273,7 @@ def test_tail_blend_is_additive_scoped_and_respects_swept_budget(monkeypatch):
     config = {'levels': [{'level': level, 'hostile': {'target_per_million': level / 100}}
                          for level in (0, 1, 25)]}
     monkeypatch.setattr(_mod, '_SHARED', {
-        'routes': {name: {'indices': np.arange(len(labels)), 'probs': p,
+        'routes': {name: {'indices': np.arange(len(labels)), 'logits': p,
                           'kind': 'general' if name == 'general' else 'filetype'}
                    for name, p in probs.items()},
         'labels': labels, 'file_types': np.array(['x'] * len(labels)),
@@ -308,7 +308,7 @@ def test_policy_cli_considers_scoped_filegroups_only_on_declared_filetypes(tmp_p
     table = tmp_path / "scores.npz"
     np.savez(table, labels=labels, file_types=filetypes, sha_bucket=np.full(len(labels), 32),
              route_names=np.array(routes), route_kinds=np.array(["general", "filegroup", "filegroup"]),
-             scores=probabilities)
+             logits=probabilities)
     config = tmp_path / "config.json"
     config.write_text(json.dumps({
         "score_table_hash": _mod._file_sha256(table), "score_space": "raw", "fit_partition": "dev",
@@ -349,9 +349,9 @@ def test_tail_blend_preserves_runtime_score_contract_and_identity_weight():
     np.testing.assert_array_equal(control['blend_score'], identity['blend_score'])
     assert not np.array_equal(control['blend_score'], weighted['blend_score'])
     assert np.all(weighted['weights'] >= -_mod._BLEND_MIN_WEIGHT)
-    decision = {'blend': {'routes': weighted['present_routes'], 'weights': weighted['weights'],
-                         'intercept': weighted['intercept'], 'threshold': 0., 'transform': 'logit'}}
-    np.testing.assert_array_equal(weighted['blend_score'], _mod.policy.margin(probs, decision, len(labels)))
+    blend = {'routes': weighted['present_routes'], 'weights': weighted['weights'],
+             'intercept': weighted['intercept'], 'transform': 'logit'}
+    np.testing.assert_array_equal(weighted['blend_score'], _mod.policy.blend_logit(probs, blend, len(labels)))
     with pytest.raises(ValueError, match='sample weights'):
         _mod._fit_learned_blend(probs, labels, routes, sample_weight=np.ones(2))
     for weight, fraction in [(0, .02), (float('inf'), .02), (50, 0), (50, 1.1)]:

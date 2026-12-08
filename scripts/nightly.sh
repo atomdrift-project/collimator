@@ -40,7 +40,9 @@
 # loop until preempted), NIGHTLY_ALLOW_REGRESSION=1 (bypass the deploy
 # regression gate), NIGHTLY_WORKERS (default 48 train / 24 sweep; caps DB-fetch
 # parallelism — see the WORKERS export below), NIGHTLY_MEM_CEILING_GB (default
-# 144; admission ceiling), NIGHTLY_OOM_SCORE_ADJ (default 0).
+# 152; admission ceiling), NIGHTLY_OOM_SCORE_ADJ (default 0), NIGHTLY_FRESH=1
+# (new snapshot, and drop caches that could repeat earlier labels),
+# NIGHTLY_ELASTIC_WORKERS=1 (let extraction pools grow; off by default).
 # AZOTH_SINGLE_MIN_AVAILABLE_GB=96 / AZOTH_PARALLEL_MIN_AVAILABLE_GB=144
 # reserve host RAM before starting; AZOTH_MEMORY_WAIT_SECONDS=21600 bounds
 # deferral. Installed units additionally enforce RAM/swap limits.
@@ -80,8 +82,8 @@ azoth="$(dirname "$PWD")/azoth"
 # for other supervisors that already impose a memory limit.
 if [[ ${NIGHTLY_MEMORY_SCOPE:-1} != 0 && ${NIGHTLY_IN_SCOPE:-0} != 1 ]] &&
    ! rg -q '/azoth-(nightly|autocollie)\.service$' /proc/self/cgroup; then
-  hard_limit=$([ "$mode" = train ] && echo 172G || echo 64G)
-  soft_limit=$([ "$mode" = train ] && echo 168G || echo 48G)
+  hard_limit=$([ "$mode" = train ] && echo 160G || echo 64G)
+  soft_limit=$([ "$mode" = train ] && echo 156G || echo 48G)
   echo "nightly($mode): entering memory scope (high=$soft_limit, max=$hard_limit)"
   exec systemd-run --user --scope --collect --quiet \
     --unit="azoth-${mode}-manual-$$" \
@@ -211,21 +213,32 @@ fi
 # Keep a small allowance for further host growth; callers can override it.
 export COLLIMATOR_MEM_RESERVE_GB="${COLLIMATOR_MEM_RESERVE_GB:-2}"
 echo "nightly($mode): host memory reserve $COLLIMATOR_MEM_RESERVE_GB GiB"
-# The train ceiling sits 4 GiB under the unit's MemoryHigh (168G): above it the
-# kernel reclaims from the run instead of the run declining to start work.
-default_ceiling=$([ "$mode" = train ] && echo 164 || echo 48)
+# The train ceiling sits 4 GiB under the unit's MemoryHigh (156G): above it the
+# kernel reclaims from the run instead of the run declining to start work. The
+# box ran out of memory on 2026-12-05 with higher limits beside other heavy work.
+default_ceiling=$([ "$mode" = train ] && echo 152 || echo 48)
 export COLLIMATOR_MEM_CEILING_GB="${NIGHTLY_MEM_CEILING_GB-$default_ceiling}"
 echo "nightly($mode): memory ceiling ${COLLIMATOR_MEM_CEILING_GB:-none} GB"
 # Admission stops while the kernel has less than this immediately available
-# (not counting the ZFS cache, which shrinks slowly). Budgets are rechecked
-# every 10 s, so 4 GiB is a stop line the pools reach before the host is short.
-export COLLIMATOR_MEM_MIN_AVAILABLE_GB="${COLLIMATOR_MEM_MIN_AVAILABLE_GB:-4}"
-if [ "$mode" = train ] && [ "${NIGHTLY_ELASTIC_WORKERS:-1}" != 0 ]; then
-  # Extraction pools start at their configured size and grow while memory, idle
-  # cores and database connections allow (collimator.elastic_workers).
-  export COLLIMATOR_ELASTIC_WORKERS=1
-  export COLLIMATOR_ELASTIC_WORKERS_DSN="${DB:-postgres://hopper@localhost:5432/hopper}"
-  echo "nightly($mode): elastic extraction workers on"
+# (not counting the ZFS cache, which shrinks slowly). Workers already running keep
+# growing after admission stops: at 4 GiB the train's stop line did not prevent the
+# 2026-12-05 out-of-memory kill, so it stops with 12 GiB still free.
+default_min_available=$([ "$mode" = train ] && echo 12 || echo 4)
+export COLLIMATOR_MEM_MIN_AVAILABLE_GB="${COLLIMATOR_MEM_MIN_AVAILABLE_GB:-$default_min_available}"
+# One switch for elastic extraction pools (collimator.elastic_workers), off unless
+# NIGHTLY_ELASTIC_WORKERS=1: at full size grown pools kept their memory after being
+# cut and stalled both chains (2026-12-05). The specialist suite turns them on by
+# itself, so off has to be said to it too.
+if [ "$mode" = train ]; then
+  if [ "${NIGHTLY_ELASTIC_WORKERS:-0}" = 1 ]; then
+    export AZOTH_ELASTIC_WORKERS=1 COLLIMATOR_ELASTIC_WORKERS=1
+    export COLLIMATOR_ELASTIC_WORKERS_DSN="${DB:-postgres://hopper@localhost:5432/hopper}"
+    echo "nightly($mode): elastic extraction workers on"
+  else
+    export AZOTH_ELASTIC_WORKERS=0
+    unset COLLIMATOR_ELASTIC_WORKERS
+    echo "nightly($mode): elastic extraction workers off"
+  fi
 fi
 
 rc=0
@@ -321,8 +334,19 @@ if [ -n "$snapshot" ]; then
   # again, and left alone they filled the disk (922 GB on 2026-11-27). The
   # sweep is stopped, so nothing but this run writes caches. Never fatal.
   echo "== prune caches of earlier snapshots =="
-  .venv/bin/python scripts/prune_caches.py "$state_dir/snapshot" "$AZOTH_CHECKPOINT_DIR" \
-    || echo "nightly($mode): cache prune failed — continuing."
+  prune_args=()
+  if [[ ${NIGHTLY_FRESH:-0} == 1 ]]; then
+    echo "nightly($mode): fresh run: dropping caches that could repeat earlier labels"
+    prune_args=(--fresh)
+  fi
+  if ! .venv/bin/python scripts/prune_caches.py ${prune_args[@]+"${prune_args[@]}"} \
+       "$state_dir/snapshot" "$AZOTH_CHECKPOINT_DIR"; then
+    if [[ ${NIGHTLY_FRESH:-0} == 1 ]]; then
+      echo "ERROR: could not clear earlier caches; a fresh run would reuse old labels"
+      exit 1
+    fi
+    echo "nightly($mode): cache prune failed — continuing."
+  fi
   # Every stage that asks the same pinned corpus question (the three specialist
   # suites repeat ~44 passes over ~64M rows each) reads the first answer. Passes are
   # keyed by pin and filters, saved only when complete, and pruned after 3 days.

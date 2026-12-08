@@ -43,7 +43,7 @@ def write_npz(path, table):
 
 
 def subset(table, mask):
-    return {k: (v[:, mask] if k == 'scores' else v[mask] if k in ROW_KEYS else v)
+    return {k: (v[:, mask] if k == 'logits' else v[mask] if k in ROW_KEYS else v)
             for k, v in table.items()}
 
 
@@ -51,8 +51,8 @@ def captured_evaluation(path):
     """Read dev/test rows without materializing training scores for every model."""
     with np.load(path, allow_pickle=False) as saved:
         keep = saved['sha_bucket'] < data.DEV_BUCKET_MAX
-        result = {k: saved[k][keep] if k in ROW_KEYS else saved[k] for k in saved.files if k != 'scores'}
-    with ZipFile(path) as table, table.open('scores.npy') as reader:
+        result = {k: saved[k][keep] if k in ROW_KEYS else saved[k] for k in saved.files if k != 'logits'}
+    with ZipFile(path) as table, table.open('logits.npy') as reader:
         version = np.lib.format.read_magic(reader)
         read_header = {(1, 0): np.lib.format.read_array_header_1_0,
                        (2, 0): np.lib.format.read_array_header_2_0}.get(version)
@@ -65,7 +65,7 @@ def captured_evaluation(path):
         scores = np.empty((shape[0], int(keep.sum())), dtype=dtype)
         for row in scores:
             row[:] = np.frombuffer(reader.read(width), dtype=dtype)[keep]
-    result['scores'] = scores
+    result['logits'] = scores
     return result
 
 
@@ -135,7 +135,7 @@ def score_route(source, ids, labels, output, db, workers):
             assert json.loads(marker.read_text())['identity'] == identity, f'changed scoring inputs: {source}'
             with np.load(output) as saved:
                 np.testing.assert_array_equal(saved['ids'], ids)
-                return saved['probs']
+                return saved['logits']
         model = bundle.Ensemble.load_bundle(source)
         result = np.full(len(ids), np.nan, dtype=np.float32)
         positions = {int(rid): i for i, rid in enumerate(ids)}
@@ -150,7 +150,7 @@ def score_route(source, ids, labels, output, db, workers):
             assert np.all(np.isnan(result[indices])), 'duplicate scoring rows'
             if spec.standardized:
                 matrix = features.standardize(matrix, spec)
-            result[indices] = model.predict_proba(matrix)
+            result[indices] = model.predict_logit(matrix)
             processed += len(indices)
             if time.monotonic() - last >= 30:
                 LOG.info('%s: %d/%d rows scored (%.0f rows/sec)', source.parent.name,
@@ -159,7 +159,7 @@ def score_route(source, ids, labels, output, db, workers):
         missing = int(np.isnan(result).sum())
         if missing > max(2, int(len(ids)*.01)):
             raise ValueError(f'{source}: lost {missing}/{len(ids)} reports; refusing incomplete evaluation')
-        write_npz(output, {'ids': ids, 'probs': result})
+        write_npz(output, {'ids': ids, 'logits': result})
         bundle.atomic_write_json(marker, {'identity': identity, 'rows': len(ids),
             'missing_reports': missing, 'elapsed_seconds': time.monotonic()-started,
             'note': 'Captured scores; completed checkpoints are retained on resume.'})
@@ -225,11 +225,11 @@ def main():
         LOG.info('Applied previously approved dev-label correction for ID %s on both sides', correction['id'])
     names = baseline['route_names'].tolist()
     additions = sorted(changed - set(names))
-    updated = {k: v.copy() for k, v in baseline.items() if k != 'scores'}
+    updated = {k: v.copy() for k, v in baseline.items() if k != 'logits'}
     updated['route_names'] = np.array(names+additions)
     updated['route_kinds'] = np.array(baseline['route_kinds'].tolist()+['filetype']*len(additions))
-    updated['scores'] = np.full((len(names)+len(additions), len(baseline['labels'])), np.nan, dtype=np.float32)
-    updated['scores'][:len(names)] = baseline['scores']
+    updated['logits'] = np.full((len(names)+len(additions), len(baseline['labels'])), np.nan, dtype=np.float32)
+    updated['logits'][:len(names)] = baseline['logits']
     keep = np.ones(len(baseline['labels']), dtype=bool)
     rescored_rows = 0
     for record, (name, _, kinds) in zip(candidates, scopes, strict=True):
@@ -244,8 +244,8 @@ def main():
         probs = score_route(source, baseline['row_ids'][indices], baseline['labels'][indices],
                             args.output/'scores'/f'{score_name}.npz', args.db, args.workers)
         keep[indices[np.isnan(probs)]] = False
-        updated['scores'][updated['route_names'].tolist().index(name)] = np.nan
-        updated['scores'][updated['route_names'].tolist().index(name), indices] = probs
+        updated['logits'][updated['route_names'].tolist().index(name)] = np.nan
+        updated['logits'][updated['route_names'].tolist().index(name), indices] = probs
         destination = runtime/name
         if destination.exists(): shutil.rmtree(destination)
         assert _copy_route(source, destination), name
@@ -287,7 +287,7 @@ def main():
         probability = route_arrays[name]['dense_probs'][indices]
         for level in config['levels']:
             fit = calibration._calibrate_one(dev_labels[indices], [{'name': name, 'kind': family,
-                'indices': np.arange(len(indices)), 'probs': probability}],
+                'indices': np.arange(len(indices)), 'logits': probability}],
                 target_per_million=float(level['hostile']['target_per_million']))
             level['hostile']['thresholds'].pop(name, None)
             level['hostile']['thresholds'].update(fit['thresholds'])
@@ -316,7 +316,7 @@ def main():
     for i, name in enumerate(baseline['route_names']):
         if name not in changed:
             j = updated['route_names'].tolist().index(name)
-            np.testing.assert_array_equal(baseline['scores'][i], updated['scores'][j])
+            np.testing.assert_array_equal(baseline['logits'][i], updated['logits'][j])
     bundle.atomic_write_json(args.output/'prepared.json', {'status': 'specialists scored and policies frozen; deployment gates pending',
         'changed_routes': sorted(changed), 'changed_policies': sorted(affected_policies),
         'evaluated_rows': len(updated['labels']), 'rescored_rows': rescored_rows,

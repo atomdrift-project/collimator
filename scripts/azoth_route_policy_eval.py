@@ -38,7 +38,7 @@ _SRC = Path(__file__).resolve().parent.parent / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-from collimator import data, thresholds  # noqa: E402
+from collimator import data, policy, thresholds  # noqa: E402
 
 
 def _route_probs_dense(scores: np.ndarray, route_idx: int) -> np.ndarray:
@@ -79,16 +79,13 @@ def _pr_auc(probs: np.ndarray, labels: np.ndarray) -> float:
     return float(average_precision_score(y, p))
 
 
-_BLEND_LOGIT_EPS = 1e-6
-
-
 def _deployed_blend_metrics(
     probs_by_route: dict[str, np.ndarray],
     labels: np.ndarray,
     blend: dict[str, Any],
 ) -> dict[str, Any]:
-    """Learned-blend semantics:
-    ``sigmoid(intercept + sum(w_i * logit(clip(p_i)))) >= threshold``.
+    """Learned-blend semantics over route log-odds:
+    ``intercept + sum(w_i * clip(z_i)) >= threshold`` (policy.margin).
 
     Mirrors what azoth_route_policy_search._make_learned_blend_candidate_at_fp
     fit on calibration, so the test-side eval here exactly matches the
@@ -124,8 +121,7 @@ def _deployed_or_metrics(
     the candidate carries fit metadata (weights/intercept/threshold) and
     the OR-rule thresholds map is empty. Keeps the call site uniform.
 
-    Raw probabilities can equal one. Only thresholds outside [0, 1]
-    are inactive, matching the scanner's float32 comparison.
+    Scores and cuts are log-odds, compared in float64 as the scanner does; a null cut is inactive.
     """
     if blend:
         return _deployed_blend_metrics(probs_by_route, labels, blend)
@@ -133,13 +129,12 @@ def _deployed_or_metrics(
     hit = np.zeros(n_rows, dtype=bool)
     active_routes: list[str] = []
     for route_name, threshold in thresholds.items():
-        if threshold is None or not 0 <= np.float32(threshold) <= 1:
+        if threshold is None:
             continue
         probs = probs_by_route.get(route_name)
         if probs is None:
             continue
-        valid = ~np.isnan(probs)
-        hit |= valid & (probs.astype(np.float32, copy=False) >= np.float32(threshold))
+        hit |= policy.margin({route_name: probs}, {"thresholds": {route_name: threshold}}, n_rows) >= 0
         active_routes.append(route_name)
     malware = labels == 1
     benign = labels == 0
@@ -480,7 +475,7 @@ def main() -> int:
     route_names = [str(v) for v in score_table["route_names"]]
     route_name_to_idx = {name: idx for idx, name in enumerate(route_names)}
 
-    scores = score_table["scores"]
+    scores = policy.table_logits(score_table)
 
     with open(args.route_policies) as f:
         route_policies = json.load(f)

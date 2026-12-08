@@ -157,7 +157,9 @@ def test_receipts_written_before_versions_existed_still_resume(tmp_path):
     state.mkdir()
     (state / "general.json").write_text(json.dumps(
         {"identity": legacy, "outputs": checkpoint.manifest([output])}))
-    assert "skipping" in run().stdout
+    # An unversioned receipt counts as version 1: it resumes exactly while PIPELINE_VERSION is 1.
+    expected = "skipping" if identity["version"] == "1" else "rerunning; changed: version"
+    assert expected in run().stdout
     # A different version is reported as the reason for the rerun, then fails here by design.
     legacy["version"] = "0"
     (state / "general.json").write_text(json.dumps(

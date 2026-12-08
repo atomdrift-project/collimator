@@ -1,144 +1,90 @@
 # Severity levels: the shared Collimator, Azoth, and Scan contract
 
-Updated 2026-11-01. This is the authoritative level definition for Collimator’s
-training and evaluation, Azoth’s model bundles, and Scan’s `-l` option and API.
-It retains the existing `L−1` convention. No model thresholds change merely
-because the documentation changes.
+Updated 2026-12-07. This is the authoritative level definition for Collimator's training and evaluation,
+Azoth's model bundles, and Scan's `-l` option and API. It replaces the per-pool allowance of 2026-11-01
+(kept in git history); the evidence and the decision are in [LEVEL_PLAN.md](LEVEL_PLAN.md).
 
 ## Definition
 
-A level controls the false-positive allowance for a pool of **benign files**.
-For a pool containing `N > 0` benign files:
+A level is a **false-positive rate per 10 million benign files, across the file population**: all file
+types together, weighted by how common each type is.
 
-```text
-L0:     continuous allowance = 0
-L > 0:  continuous allowance = 1 + (L - 1) * N / 100_000_000
-```
+- **L > 0:** the model flags about **L** of every 10,000,000 benign files. L100 is about 1 in 100,000.
+- **L0:** the most malware detectable with zero known false positives; always stricter than L1.
 
-The integer FP-count budget is the floor of that allowance, capped at `N`.
-A pool with no benign observations has no measurable allowance.
+**L100 is the deployment default.** Lower levels are stricter; higher levels catch more malware for more
+false positives. Rough scale on the 2026-12 models: L25 ≈ 37% recall, L100 ≈ 70%, L250 ≈ 80%, L1000 ≈ 88%,
+L2500 ≈ 92%.
 
-- **L0:** zero observed false positives in calibration.
-- **L1:** one false positive in the pool, with no additional rate allowance.
-- **L25:** one false positive plus an estimated additional **24 per 100 million
-  benign files**. “One FP plus approximately 25 per 100 million” is shorthand;
-  the exact increment is 24 because the first FP is anchored at L1.
-- **L1000:** one false positive plus an estimated additional 999 per 100 million.
+A level describes **the model's decision for one file**. It does not include Scan's rule-based trait floor,
+and it is not a per-scan or per-archive rate: an archive is flagged when any member is, so a package with
+many files is flagged more often than a single file.
 
-L25 is the deployment default. Lower levels are stricter; higher levels allow
-more false positives in exchange for potentially more detections. L0 is a
-separate zero-observed-FP case, not a substitution into the positive-level formula.
+## How levels are set
 
-The initial FP belongs to the calibration/evaluation decision pool. It is not
-an extra FP per component model, scan invocation, archive, or future block of
-100 million files. `N` refers to the benign sample population used to calibrate
-or evaluate that decision, not the number of files in a user's scan command.
+`scripts/azoth_level_ladder.py` (pure logic in `src/collimator/ladder.py`) runs after every policy search:
 
-| Benign files in the pool | L1 allowance | L25 continuous allowance | L25 integer budget |
-|---:|---:|---:|---:|
-| 2,540 | 1 | 1.0006096 | 1 |
-| 1,000,000 | 1 | 1.24 | 1 |
-| 4,000,000 | 1 | 1.96 | 1 |
-| 100,000,000 | 1 | 25 | 25 |
+1. Policy search fits two policy families per filetype on dev: the L0 entry and the L25 entry.
+2. **One shared shift per level.** Every cut of a family moves by the same amount in logit space,
+   `t → expit(logit(t) + δ)`. The ladder walks one path: the L0 family from strict down to unshifted, then
+   that decision OR the L25 family loosening further. Per-filetype shifts overfit and are not used.
+3. **Rates come from held-out data.** Dev is split into 8 folds by sha bucket; calibration and policy search
+   are rerun on 7 folds and counted on the 8th, rotating through all. Counts are scaled by 7/8 for the
+   smaller fit folds. This estimate ran about 25% above test on the 2026-12 models: conservative.
+4. **Population weighting.** Each filetype's held-out rate is weighted by its share of a sample of hopper's
+   unlabelled files (`population_mix.json`). Filetypes with fewer than 1,000 dev benign files are not
+   measurable and are reported as uncovered.
+5. Each level takes the loosest point on the path whose estimated rate is within its target. Where fewer
+   than 20 held-out events remain, the strict end is extrapolated log-linearly and flagged `extrapolated`.
+   Levels nest (Scan sweeps every level up to the active one) and neighbouring levels differ.
 
-Fractional allowances describe the target curve; an observed count is always
-an integer. Several levels can therefore share the same count budget. Tied
-model scores can also prevent spending exactly that budget: it is an allowance,
-not a requirement to produce a particular number of errors.
+`level_ladder.json` records each level's shift, estimate, held-out events, recall and basis. Inputs are kept
+as `route_policies.base.json` and `config.base.json`.
 
-## Rates, estimates, and observations
+## Honesty rules
 
-For positive levels, the equivalent nominal rate per 100 million is:
+- **Test is never used to choose.** The locked test partition (sha bucket < 32) measures the frozen
+  decisions once per bundle. Tuning against test outcomes would need fresh confirmation data.
+- **The label is a target; the measurement is the claim.** Each bundle's README publishes, per level, the
+  target, the dev estimate, its basis, and the test false positives with a 95% Poisson interval and recall.
+- **Small counts are uncertain.** At L100 the test partition (~2.1M benign files) sees about 20 false
+  positives, so a release's measured rate moves ±40% from noise alone. Below about L10 test cannot confirm a
+  rate at all.
+- **Labelled benign files stand in for the population.** Mislabelled or unusual files, and file types with
+  no dev data, are outside the estimate.
 
-```text
-first_FP_rate = 100_000_000 / N
-nominal_rate_per_100M = first_FP_rate + L - 1
-```
+## Numerical limits
 
-The level label alone is not a literal population FP rate. At L25, one FP in a
-2,540-benign pool corresponds to about 39,370 observed FP/100M, while one FP in
-a million-benign pool corresponds to 100 observed FP/100M. Neither observation
-establishes the future rate. At exactly 100 million benigns the allowance and
-level number coincide.
+Scan compares float32 probabilities; near 1 their spacing is 6e-8. Cuts at the strictest levels (L0 to
+about L10) sit within a few float32 steps of 1, and a few benign files score exactly 1.0, so no probability
+cut excludes them. Those levels need decisions in logit space before they mean what they say.
 
-We aim to estimate the additional rate as accurately as possible, using
-interpolation or extrapolation when sample resolution requires it. An
-extrapolated estimate is not a measurement or a guarantee. Heavy extrapolation
-must remain identifiable, with its sample size and uncertainty; it does not
-remove the initial one-FP allowance or turn L25 into a literal 25-FP/100M target.
+## What models optimize: the tail band
 
-Reports must distinguish the requested level, benign count, allowed/observed FP
-counts, observed FP rate, and uncertainty. A one-sided 95% exact binomial upper
-bound is a separate statistical quantity, not the budget used for selection.
-Those bounds assume independent, representative benign observations. Zero
-observed FPs does not establish zero future risk, and there is no universal
-“within 5–6×” accuracy guarantee for small filetypes.
+Training, autocollie and the publish gate share one objective (`src/collimator/tail.py`): **recall averaged
+over L10, L25, L50 and L100**. A single strict level is decided by a handful of files (L0 by the single worst
+benign file), so the band averages four nested operating points instead. On one filetype's holdout a level
+allows `floor(L × benign / 10M)` benign files above the cut. Malware tied with the cut does not count.
 
-## One allowance for the final decision
+- **Guards:** recall at L250 and L1000, and PR-AUC, must not drop.
+- **Reported, not optimized:** L0, L1 and L5. They are too noisy to choose on.
+- **Seed search** picks the seed with the best band, with PR-AUC breaking ties.
+- **Autocollie** promotes only when a paired bootstrap on the same rows puts the band gain above zero with 95%
+  confidence and both guards hold. Each run saves `holdout_scores.npz`, and `azoth_score_deployed.py
+  --candidate-scores` adds `paired_tail_band` to `deployed_on_same_data`. Where the band is saturated (both
+  at least 0.999), PR-AUC decides under the same guards.
 
-The deployed budget belongs to **one final filetype decision pool**. General,
-group, and specialist models share it. Standalone calibration uses each model’s
-own benign pool, but its thresholds do not create additive FP credits when
-models are combined.
+## Gates
 
-Policy search maximizes recall within the shared allowance on dev. Selection
-counts the union of decisions from every level up to the requested level,
-matching Scan’s runtime sweep. Two policies hitting different benign files
-spend two FPs, even when each individually hits only one. Shared false positives
-are counted once. This is a sequential search, not a global-optimality claim.
-
-Test evaluates the frozen decisions using each test pool’s benign count; it
-must not choose new thresholds. Repeatedly using test outcomes to select
-configurations requires fresh confirmation data. An under-budget filetype does
-not subsidize an over-budget filetype. All-empty policy grids are evaluated with
-the runtime’s general fallback, not assumed to be inert.
-
-Nightly reports FP overruns across the grid. They do not block installation by
-default; detection regression and runtime validation gates remain mandatory.
-For deployment and regression-recovery acceptance, only detection losses at
-L0 through L25 can block. The deployment gate retains its configured recall
-tolerances and net-improvement policy within that range. Check every saved
-operating point in that inclusive range using the runtime's cumulative sweep. Detection changes above L25 remain reportable
-but do not block acceptance. This does not relax calibration FP allowances.
-`AZOTH_BUDGET_GATE_ARGS=--fail-on-budget` opts into the empirical FP-count gate.
-`--budget-gate-level` selects a checkpoint, while `--budget-gate-max-level`
-explicitly checks levels up to a ceiling. An L25 check does not silently impose
-an L0 requirement of zero test FPs.
-
-## Implementation and numerical limits
-
-`collimator.thresholds.resolution_adjusted_fp_budget` implements the integer
-allowance. `quantile_severity_threshold` maps requested levels to score cuts;
-its legacy `target_per_million` argument carries `L / 100`, not the full
-pool-adjusted FP rate. Serialized fields such as `target_per_100M` likewise
-encode the nominal level; observed `fp_per_100M` is a different quantity.
-
-The current standalone curve uses observed benign order-statistic anchors and
-linear interpolation in log-rate/logit-score space. For positive levels it
-applies the `first_FP_rate + L - 1` shift. Its strict-end continuation estimates
-an extrapolation slope from the deepest decade of anchors. L0 is constrained
-above the largest observed benign score using a float32 step so the exclusion
-survives serialization. Final policy search can choose different score cuts
-under the shared integer count allowance; the resulting frozen policy is what
-Scan evaluates.
-
-For untied scores, the k-th FP anchor maps to
-`L = 1 + (k - 1) * first_FP_rate`. Ties, finite precision, and score saturation
-can merge operating points, so neither distinct thresholds nor exactly k FPs
-at every anchor are universal guarantees. A threshold above 1 can represent
-an inactive probability rule; calibration and runtime fallback must agree on
-that behavior. Saturated scores may require model changes rather than a better
-curve fit.
-
-Scan reads saved thresholds and policy grids; it does not extrapolate anew for
-each scan. It reports the lowest level at which a file fires. Its suspicious
-band is derived from the level table and does not change the level definition.
+- **Publish gate** (`scripts/check_azoth_regression.py`): judges pooled test recall across the band
+  (L10/L25/L50/L100) and checks the guards: recall at L250 and L1000 must not fall by more than 0.2pp. FPs must
+  stay within noise of the deployed bundle's, and the ladder's dev estimate at L100 must sit within 80–125 per
+  10M. A stricter bundle may pass at matched FP counts. Test only confirms. The first bundle under this
+  definition changes level meaning and ships only with a reviewed `AZOTH_ALLOW_REGRESSION=1`.
+- **FP-count gate** (`AZOTH_BUDGET_GATE_ARGS=--fail-on-budget`, opt-in): reads each level's
+  `target_per_million` (L / 10).
 
 ## Historical research
 
-[FP_CURVE_PROPOSAL.md](FP_CURVE_PROPOSAL.md) and
-[FP_CURVE_RESULTS.md](FP_CURVE_RESULTS.md) preserve dated estimator experiments,
-including literal-rate alternatives. Their numeric results and corpus sizes
-are historical evidence, not the current level definition or a guarantee for
-an installed bundle. [METHODOLOGY.md](METHODOLOGY.md) defers to this contract
-for severity-level semantics.
+[FP_CURVE_PROPOSAL.md](FP_CURVE_PROPOSAL.md) and [FP_CURVE_RESULTS.md](FP_CURVE_RESULTS.md) preserve earlier
+estimator experiments. [METHODOLOGY.md](METHODOLOGY.md) defers to this contract for severity-level semantics.

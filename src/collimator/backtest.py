@@ -42,12 +42,13 @@ from typing import Any
 import numpy as np
 
 from collimator import data as collimator_data
+from collimator import logodds, policy
 from collimator.thresholds import _fp_anchor_curve, quantile_severity_threshold
 
 LOG = logging.getLogger("collimator.backtest")
 
 # Cache schema for the joined score+metadata slice. Bump on layout changes.
-SLICE_CACHE_VERSION = 2
+SLICE_CACHE_VERSION = 3  # 3: log-odds scores
 
 # Key used for the single threshold of a non-joint_or policy.
 COMBINED = "__combined__"
@@ -112,8 +113,9 @@ def combine(
     stack = np.vstack([slice_.scores[n] for n in names])
     if strategy == "max":
         return np.nanmax(stack, axis=0)
-    if strategy == "mean":
-        return np.nanmean(stack, axis=0)
+    if strategy == "mean":  # mean probability, as log-odds
+        with np.errstate(invalid="ignore"):
+            return logodds.logit(np.nanmean(logodds.expit(stack), axis=0))
     if strategy == "specialist":
         if len(names) != 1:
             raise ValueError("strategy='specialist' takes exactly one route")
@@ -237,16 +239,14 @@ def estimator_true_rate(
     arr = np.sort(np.asarray(benign_probs, dtype=np.float64))
     if target_per_million >= 1_000_000.0:
         return float(arr[0]), "measured"
-    clipped = np.clip(arr, 1e-7, 1 - 1e-7)
-    logit = np.log(clipped) - np.log1p(-clipped)
-    levels, thresholds, slope = _fp_anchor_curve(logit)
+    levels, thresholds, slope = _fp_anchor_curve(arr)  # scores are log-odds
     floor_level = float(levels[0])
     level = max(target_per_million * 100.0, 1e-9)
     if level >= floor_level:
         value = float(np.interp(np.log10(level), np.log10(levels), thresholds))
-        return float(min(1.0 / (1.0 + np.exp(-value)), float(arr[-1]))), "measured"
+        return float(min(value, float(arr[-1]))), "measured"
     value = float(thresholds[0] + slope * (np.log10(floor_level) - np.log10(level)))
-    return float(1.0 / (1.0 + np.exp(-value))), "extrapolated"
+    return value, "extrapolated"
 
 
 ESTIMATORS: dict[str, Estimator] = {
@@ -680,7 +680,7 @@ def load_route_slice(
     sel = table["file_types"] == file_type
     row_ids = table["row_ids"][sel].astype(np.int64)
     labels = table["labels"][sel].astype(np.int8)
-    all_scores = table["scores"]
+    all_scores = policy.table_logits(table)
     scores = {}
     for i, name in enumerate(table["route_names"]):
         col = all_scores[i][sel].astype(np.float64)

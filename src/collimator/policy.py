@@ -8,8 +8,22 @@ from scipy.special import expit
 from . import data
 
 
+SCORE_KEY = "logits"  # score_table.npz: (routes, rows) float32 log-odds, NaN where a route did not score
+
+
+def table_logits(table) -> np.ndarray:
+    """A score table's (routes, rows) log-odds; refuses a probability table from before Stage 2."""
+    if SCORE_KEY in table:
+        return table[SCORE_KEY]
+    if "scores" in table:
+        raise ValueError("score table holds probabilities (key 'scores'), from before log-odds scores; "
+                         "regenerate it with the current pipeline")
+    raise ValueError(f"score table has no {SCORE_KEY!r} array")
+
+
 def partition_table(table, partition: str) -> dict:
     """Subset a score table without changing route order or row alignment."""
+    table_logits(table)
     if "sha_bucket" not in table:
         raise ValueError("score table lacks canonical partitions; regenerate scores")
     buckets = np.asarray(table["sha_bucket"])
@@ -20,7 +34,7 @@ def partition_table(table, partition: str) -> dict:
     else:
         raise ValueError("selection must use dev; reporting must use test")
     return {
-        key: (np.asarray(table[key])[:, mask] if key == "scores" else
+        key: (np.asarray(table[key])[:, mask] if key == SCORE_KEY else
               np.asarray(table[key])[mask] if key in {
                   "row_ids", "labels", "file_types", "file_groups", "sha_bucket",
               } else table[key])
@@ -28,53 +42,113 @@ def partition_table(table, partition: str) -> dict:
     }
 
 
+# Route scores and cuts are log-odds (LEVEL_PLAN.md, Stage 2): score tables store float32 logits, and policy
+# JSON stores cuts in log-odds under CUT_SPACE. A cut of None never fires.
+CUT_SPACE = "logit"
+BLEND_CLIP = 1e-6  # blend inputs are clipped to probabilities [1e-6, 1 - 1e-6], as trained
+BLEND_LOGIT_CLIP = float(np.log1p(-BLEND_CLIP) - np.log(BLEND_CLIP))  # the same clip in log-odds; Scan's too
+
+
+def require_cut_space(document: dict, where: str) -> None:
+    """Refuse policy JSON whose cuts are not log-odds: a probability cut read as log-odds fires on nearly
+    everything, silently."""
+    if document.get("cut_space") != CUT_SPACE:
+        raise ValueError(f"{where}: cut_space is {document.get('cut_space')!r}, not {CUT_SPACE!r}; "
+                         "rebuild it with the current pipeline")
+
+
+def _cut_logit(threshold) -> float | None:
+    """A cut as float64 log-odds, or None for a cut that never fires."""
+    if threshold is None:
+        return None
+    t = float(threshold)
+    return None if np.isnan(t) else t
+
+
+def _logits(values) -> np.ndarray:
+    """A route's log-odds as float64 (tables store float32 logits)."""
+    return np.asarray(values, dtype=np.float64)
+
+
+def _distance(z: np.ndarray, cut: float) -> np.ndarray:
+    """``z - cut``, with a score equal to its cut (also at 0 or 1, where both are infinite) at exactly 0
+    and a missing score at -inf."""
+    with np.errstate(invalid="ignore"):
+        out = z - cut
+    out[z == cut] = 0.0
+    out[np.isnan(z)] = -np.inf
+    return out
+
+
+def blend_logit(scores: dict[str, np.ndarray], blend: dict, size: int) -> np.ndarray:
+    """A learned blend's log-odds ``intercept + sum(w_i * clip(z_i))`` over route log-odds; NaN where an input
+    is missing."""
+    routes, weights = blend["routes"], blend["weights"]
+    if not routes or len(routes) != len(weights):
+        raise ValueError("invalid blend routes/weights")
+    if any(route not in scores for route in routes):
+        return np.full(size, np.nan)
+    z = np.full(size, float(blend["intercept"]), dtype=np.float64)
+    valid = np.ones(size, dtype=bool)
+    for route, weight in zip(routes, weights, strict=True):
+        x = _logits(scores[route])
+        valid &= ~np.isnan(x)
+        z += float(weight) * np.clip(x, -BLEND_LOGIT_CLIP, BLEND_LOGIT_CLIP)
+    z[~valid] = np.nan
+    return z
+
+
+def blend_probability(scores: dict[str, np.ndarray], blend: dict, size: int) -> np.ndarray:
+    """A learned blend's probability, for threshold selection and display; NaN where an input is missing."""
+    return expit(blend_logit(scores, blend, size))
+
+
 def margin(scores: dict[str, np.ndarray], decision: dict, size: int) -> np.ndarray:
-    """Signed distance from a frozen policy's decision, matching scan's f32 compare."""
-    result = np.full(size, -np.inf, dtype=np.float32)
+    """Signed log-odds distance from a frozen policy's decision, in float64 (LEVEL_PLAN.md, logit space).
+
+    ``scores`` are route log-odds. A rule's margin is ``z - logit(cut)``; an OR takes the max over its routes, a conjunction the min
+    over its routes, a blend ``z - logit(threshold)``. The policy fires where the margin is >= 0, and the
+    decision shifted by ``delta`` in log-odds fires where it is >= delta. Scan implements the same arithmetic
+    (``scan/src/model/policy.rs``). Missing or NaN scores never fire.
+    """
+    result = np.full(size, -np.inf, dtype=np.float64)
     blend = decision.get("blend")
     conjunctions = decision.get("conjunctions") or []
     if blend:
         if conjunctions:
             raise ValueError("a policy cannot combine a learned blend with conjunctions")
-        routes, weights = blend["routes"], blend["weights"]
-        if not routes or len(routes) != len(weights):
-            raise ValueError("invalid blend routes/weights")
-        valid = np.ones(size, dtype=bool)
-        z = np.full(size, float(np.float32(blend["intercept"])), dtype=np.float64)
-        for route, weight in zip(routes, weights, strict=True):
-            if route not in scores:
-                return result
-            p = np.asarray(scores[route], dtype=np.float64)
-            valid &= np.isfinite(p)
-            p = np.clip(p, 1e-6, 1 - 1e-6)
-            z += float(np.float32(weight)) * np.log(p / (1 - p))
-        result[valid] = expit(z[valid]).astype(np.float32) - np.float32(blend["threshold"])
+        z = blend_logit(scores, blend, size)
+        cut = _cut_logit(blend["threshold"])
+        if cut is not None:
+            result = _distance(z, cut)
         return result
     for route, threshold in (decision.get("thresholds") or {}).items():
-        if route not in scores or threshold is None or not 0 <= np.float32(threshold) <= 1:
+        cut = _cut_logit(threshold)
+        if route not in scores or cut is None:
             continue
-        p = np.asarray(scores[route], dtype=np.float32)
-        np.maximum(result, np.where(np.isfinite(p), p - np.float32(threshold), -np.inf), out=result)
+        z = _logits(scores[route])
+        np.maximum(result, _distance(z, cut), out=result)
     for group in conjunctions:
-        if not group or any(t is None or not 0 <= np.float32(t) <= 1 for t in group.values()):
-            raise ValueError("conjunction thresholds must be nonempty and within [0, 1]")
+        cuts = {route: _cut_logit(t) for route, t in (group or {}).items()}
+        if not cuts or any(c is None for c in cuts.values()):
+            raise ValueError("conjunction thresholds must be nonempty and not null")
         if not group.keys() <= scores.keys():
             continue
-        intersection = np.full(size, np.inf, dtype=np.float32)
-        for route, threshold in group.items():
-            p = np.asarray(scores[route], dtype=np.float32)
-            np.minimum(intersection, np.where(np.isfinite(p), p - np.float32(threshold), -np.inf), out=intersection)
+        intersection = np.full(size, np.inf, dtype=np.float64)
+        for route, cut in cuts.items():
+            z = _logits(scores[route])
+            np.minimum(intersection, _distance(z, cut), out=intersection)
         np.maximum(result, intersection, out=result)
-    return result
+    return np.where(np.isnan(result), -np.inf, result)  # keep +-inf: Scan's margins are infinite too
 
 
 def union_threshold_rules(*decisions: dict) -> dict:
     """Combine pure OR rules without fitting or changing their decisions.
 
     For a route present in multiple rules, the lowest active threshold gives
-    their union. Check active cuts in serving float32 precision, as ``margin``
-    does, and retain the original numeric cut for anchor provenance. Blends
-    and conjunctions require their original policy structure.
+    their union. A cut is active unless it is None (never fires), as in ``margin``, and the union
+    retains the original numeric cut for anchor provenance. Blends and conjunctions require
+    their original policy structure.
     Callers must separately check budgets and any wider-pool anchor safeguards.
     """
     cuts: dict[str, float] = {}
@@ -86,9 +160,6 @@ def union_threshold_rules(*decisions: dict) -> dict:
         for route, threshold in (decision.get('thresholds') or {}).items():
             if threshold is None:
                 continue
-            value = np.float32(threshold)
-            if not 0 <= value <= 1:
-                continue
             cuts[route] = min(cuts.get(route, float('inf')), float(threshold))
     return {'thresholds': dict(sorted(cuts.items()))}
 
@@ -96,7 +167,7 @@ def union_threshold_rules(*decisions: dict) -> dict:
 def swept_margin(scores: dict[str, np.ndarray], levels: list[dict], level: int,
                  size: int, *, severity: str = "hostile") -> np.ndarray:
     """Scan flags a file if any policy at or below the requested level fires."""
-    result = np.full(size, -np.inf, dtype=np.float32)
+    result = np.full(size, -np.inf, dtype=np.float64)
     for item in levels:
         if int(item["level"]) <= level:
             entry = item.get(severity) or {}
@@ -119,13 +190,12 @@ def routing_levels(scores: dict, config: dict, policies: dict, filetype: str,
     for item in levels:
         best = item.get(severity, {}).get("best") or {}
         if best.get("blend") or best.get("conjunctions") or any(
-                value is not None and 0 <= np.float32(value) <= 1
-                for value in (best.get("thresholds") or {}).values()):
+                value is not None for value in (best.get("thresholds") or {}).values()):
             return levels
     # scan omits grids with no usable policy and uses its general fallback.
     fallback = []
     for item in config["levels"]:
-        threshold = item.get(severity, {}).get("thresholds", {}).get("general", 1.0)
+        threshold = item.get(severity, {}).get("thresholds", {}).get("general")  # absent: never fires
         fallback.append({"level": item["level"], severity: {
             "thresholds": {name: threshold for name in scores},
         }})
@@ -136,7 +206,7 @@ def first_firing_level(scores: dict, levels: list[dict], size: int, level: int,
                        *, severity: str = "hostile") -> tuple[np.ndarray, np.ndarray]:
     """Evaluate each saved policy once, retaining O(rows) state."""
     first = np.full(size, np.iinfo(np.int64).max, dtype=np.int64)
-    rank = np.full(size, -np.inf, dtype=np.float32)
+    rank = np.full(size, -np.inf, dtype=np.float64)
     for item in sorted(levels, key=lambda x: int(x["level"])):
         current = int(item["level"])
         entry = item.get(severity) or {}
@@ -182,12 +252,12 @@ def report(table, config: dict, policies: dict, *, level: int, severity: str = "
     """Report locked-test performance of saved production decisions."""
     table = partition_table(table, "test")
     labels, filetypes = table["labels"], table["file_types"]
-    scores = dict(zip(map(str, table["route_names"]), table["scores"], strict=True))
+    scores = dict(zip(map(str, table["route_names"]), table_logits(table), strict=True))
     grid = sorted({level} | {int(item["level"]) for item in config["levels"]})
     # Retain only the two ensemble arrays needed for reporting: margin at the
     # requested operating point and first firing level. Avoid rows × levels RAM.
     first = np.full(len(labels), np.iinfo(np.int64).max, dtype=np.int64)
-    rank = np.full(len(labels), -np.inf, dtype=np.float32)
+    rank = np.full(len(labels), -np.inf, dtype=np.float64)
     allowed_routes = {}
     for ft in np.unique(filetypes):
         mask = filetypes == ft
@@ -220,7 +290,8 @@ def report(table, config: dict, policies: dict, *, level: int, severity: str = "
             p = scores[route][valid]
             alone = {route: p}
             fired, _ = first_firing_level(alone, config["levels"], len(p), level, severity=severity)
-            result[key] = fixed_metrics(labels[valid], p, fired, grid, level, with_ci=with_ci, probabilities=True)
+            result[key] = fixed_metrics(labels[valid], expit(p), fired, grid, level, with_ci=with_ci,
+                                        probabilities=True)  # Brier needs probabilities
         return result
 
     return {

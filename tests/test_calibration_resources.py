@@ -44,7 +44,7 @@ def test_disk_matrix_prediction_is_bit_exact(tmp_path, monkeypatch, standardized
     x = sp.csr_matrix(np.random.default_rng(19).normal(size=(117, 32)).astype(np.float32))
     spec = SimpleNamespace(standardized=standardized, feature_means=[.1] * 32,
                            feature_stds=[1.1] * 32)
-    expected = ensemble.predict_proba(features.standardize(x, spec) if standardized else x)
+    expected = ensemble.predict_logit(features.standardize(x, spec) if standardized else x).astype(np.float32)
     writer = MatrixWriter(tmp_path, 32)
     try:
         for start in range(0, len(expected), 17):
@@ -87,7 +87,7 @@ def test_spawn_workers_share_index_and_reuse_verified_scores(tmp_path, monkeypat
         with monkeypatch.context() as patch:
             patch.setattr(calibrate, '_fetch_rows', lambda *a, **kw: [(90, 1), (2, 0)])
             patch.setattr(features.FeatureSpec, 'load', lambda p: SimpleNamespace(total_features=1, standardized=False))
-            patch.setattr(bundle.Ensemble, 'load_bundle', lambda p: SimpleNamespace(predict_proba=lambda x: np.array([.9, .1], dtype=np.float32)))
+            patch.setattr(bundle.Ensemble, 'load_bundle', lambda p: SimpleNamespace(predict_logit=lambda x: np.array([.9, .1], dtype=np.float32)))
             patch.setattr(features, 'extract_labeled_from_db_batches', lambda *a, **kw: iter([(sp.csr_matrix([[1.], [0.]]), np.array([1, 0]))]))
             calibrate._score_route('unused', route, row_index={90: 0, 2: 1}, max_id=90,
                 workers=1, refresh=False, refresh_routes=set(), feature_cache_dir=None, cache_context='frozen')
@@ -96,4 +96,4 @@ def test_spawn_workers_share_index_and_reuse_verified_scores(tmp_path, monkeypat
     results = calibrate._run_score_jobs(jobs, np.array([90, 2]), 2, 'INFO')
     for result in results:
         np.testing.assert_array_equal(result['indices'], [0, 1])
-        np.testing.assert_array_equal(result['probs'], np.array([.9, .1], dtype=np.float32))
+        np.testing.assert_array_equal(result['logits'], np.array([.9, .1], dtype=np.float32))

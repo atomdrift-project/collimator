@@ -58,10 +58,10 @@ def assemble(oof_dir: Path, summary_path: Path, db_path: str, output: Path) -> d
     general = np.load(oof_dir / "general" / "threshold_scores.npz")
     row_ids = general["row_ids"].astype(np.int64)
     labels = general["labels"].astype(np.int8)
-    probs = general["probs"].astype(np.float32)
+    probs = general["logits"].astype(np.float32)
     shas = general["canonical_shas"]
     route_scores = [{"name": "general", "kind": "general",
-                     "indices": np.arange(len(row_ids), dtype=np.int64), "probs": probs}]
+                     "indices": np.arange(len(row_ids), dtype=np.int64), "logits": probs}]
     included, missing = [], []
     for route, kind in summary_routes(summary_path):
         path = oof_dir / route / "threshold_scores.npz"
@@ -71,7 +71,7 @@ def assemble(oof_dir: Path, summary_path: Path, db_path: str, output: Path) -> d
         with np.load(path) as scores:
             indices, present = _positions(row_ids, scores["row_ids"].astype(np.int64))
             route_scores.append({"name": route, "kind": kind, "indices": indices[present],
-                                 "probs": scores["probs"].astype(np.float32)[present]})
+                                 "logits": scores["logits"].astype(np.float32)[present]})
         included.append(route)
     LOG.info("%d routes with OOF scores; %d without: %s", len(included), len(missing), missing)
 

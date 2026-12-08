@@ -57,6 +57,7 @@ from collimator import bundle, cache_identity, data as collimator_data, features
 from collimator.artifact_features import scoring_feature_env as _scoring_feature_env  # noqa: E402
 from collimator.artifact_features import temporary_feature_env as _temporary_feature_env  # noqa: E402
 from collimator.corpus_snapshot import frozen_corpus  # noqa: E402
+from collimator import tail as _tail  # noqa: E402
 from collimator.experiment import recall_at_per_100M  # noqa: E402
 from collimator.filegroups import scoped_filegroup_filetypes  # noqa: E402
 
@@ -233,8 +234,27 @@ def _score_subset(args, model_dir: Path, comparisons: list[tuple[Path, Path]] | 
                                feature_environment_contract=FEATURE_ENVIRONMENT_CONTRACT)
                 if pilot is not None:
                     metrics.update(evaluation_scope="tail_augmented_dev_pilot", pilot=pilot)
+                if output == args.output and getattr(args, "candidate_scores", None):
+                    metrics["paired_tail_band"] = _paired_tail_band(args, row_ids, probs)
                 bundle.atomic_write_json(output, _strip_nan(metrics))
     return 0
+
+
+def _paired_tail_band(args, row_ids: np.ndarray, deployed: np.ndarray) -> dict[str, Any]:
+    """Candidate minus deployed on the rows both scored, labelled with current labels."""
+    with np.load(args.candidate_scores, allow_pickle=False) as data:
+        cand_ids, cand_probs = data["row_ids"].astype(np.int64), data["probs"]
+    order = np.argsort(cand_ids)
+    cand_ids, cand_probs = cand_ids[order], cand_probs[order]
+    pos = np.searchsorted(cand_ids, row_ids)
+    found = (pos < cand_ids.size) & (cand_ids[np.minimum(pos, cand_ids.size - 1)] == row_ids)
+    labels = _fetch_labels(args.db, row_ids)
+    keep = found & (labels >= 0)
+    if not keep.any():
+        return {"error": "no rows in common with the candidate's holdout"}
+    out = _tail.paired_bootstrap(labels[keep], cand_probs[pos[keep]], deployed[keep])
+    out.update(rows=int(keep.sum()), rows_missing_from_candidate=int((~found).sum()))
+    return out
 
 
 def _route_slug(route: str) -> str:
@@ -677,6 +697,11 @@ def main() -> int:
     )
     p.add_argument("--pilot-benign-cap", type=int, default=6000,
                    help="Benign row cap for a pilot using --pilot-reference")
+    p.add_argument(
+        "--candidate-scores", type=Path, default=None,
+        help="A candidate run's holdout_scores.npz (row_ids, probs). Adds paired_tail_band: candidate "
+             "minus deployed tail-band and guard recall on the same rows, with bootstrap intervals.",
+    )
     p.add_argument("--log-level", default="INFO")
     args = p.parse_args()
     logging.basicConfig(level=args.log_level, format="%(asctime)s %(levelname)s %(message)s")

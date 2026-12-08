@@ -1,5 +1,6 @@
 """Triage reports must identify the decisions the serving policy actually makes."""
 import json
+import math
 import sys
 
 import numpy as np
@@ -12,20 +13,45 @@ def level(value, decision, candidates=()):
     return {"level": value, "hostile": {"best": decision, "candidates": list(candidates)}}
 
 
+def _cut(p):
+    """A probability cut as policy JSON stores it: log-odds; at or above 1 it never fires (null)."""
+    return None if p is None or p >= 1 else _logit(p)
+
+
+def _log_odds_policy(value):
+    """Fixtures are written in probabilities; policy JSON holds log-odds cuts."""
+    if isinstance(value, list):
+        return [_log_odds_policy(v) for v in value]
+    if not isinstance(value, dict):
+        return value
+    out = {}
+    for key, child in value.items():
+        if key == "thresholds":
+            out[key] = {route: _cut(cut) for route, cut in child.items()}
+        elif key == "threshold" and isinstance(child, (int, float)):
+            out[key] = _cut(child)
+        else:
+            out[key] = _log_odds_policy(child)
+    return out
+
+
 def run_report(tmp_path, monkeypatch, *, levels, scores, labels, kind="false-positives",
                scope="ensemble", requested=25, no_cutoff=False, fallback=.99, dtype=np.float32,
                filetypes=None, selected_filetypes=None):
+    """Scores and cuts are given as probabilities and stored as log-odds, as the pipeline writes them."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     names = list(scores)
+    probabilities = np.array([scores[n] for n in names], dtype=np.float64)
+    with np.errstate(divide="ignore"):
+        logits = np.log(probabilities) - np.log1p(-probabilities)
     np.savez(tmp_path / "score_table.npz", row_ids=np.arange(1, len(labels) + 1),
              labels=np.asarray(labels), file_types=np.array(filetypes or ["example"] * len(labels)),
-             route_names=np.array(names),
-             scores=np.array([scores[n] for n in names], dtype=dtype))
-    (tmp_path / "route_policies.json").write_text(json.dumps({"routes": {
-        "filetypes/example": {"levels": levels},
+             route_names=np.array(names), logits=logits.astype(dtype))
+    (tmp_path / "route_policies.json").write_text(json.dumps({"cut_space": "logit", "routes": {
+        "filetypes/example": {"levels": _log_odds_policy(levels)},
     }}))
-    (tmp_path / "config.json").write_text(json.dumps({"levels": [
-        {"level": 0, "hostile": {"thresholds": {"general": fallback}}},
+    (tmp_path / "config.json").write_text(json.dumps({"cut_space": "logit", "levels": [
+        {"level": 0, "hostile": {"thresholds": {"general": _cut(fallback)}}},
     ]}))
     argv = ["mislabeled_by_scope.py", "--score-table", str(tmp_path / "score_table.npz"),
             "--route-policies", str(tmp_path / "route_policies.json"), "--scope", scope,
@@ -78,7 +104,8 @@ def test_ensemble_blend_does_not_use_or_surrogate(tmp_path, monkeypatch):
     assert [r["row_id"] for r in rows] == [2]
     assert rows[0]["headline_route"] == "ensemble:blend"
     assert rows[0]["probability"] == pytest.approx(.9)
-    assert rows[0]["scope_margins"]["ensemble"] == pytest.approx(.1)
+    # Margins are log-odds, as Scan decides: logit(.9) - logit(.8).
+    assert rows[0]["scope_margins"]["ensemble"] == pytest.approx(_logit(.9) - _logit(.8))
     components = run_report(tmp_path / "components", monkeypatch, levels=[blend_level()],
                             scores=scores, labels=[0, 0, 0], scope="specialists")
     assert {r["row_id"] for r in components["false_positives"]} == {1, 2, 3}
@@ -114,10 +141,12 @@ def test_ensemble_retains_lower_blend_at_higher_or_level(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("scope", ["ensemble", "specialists"])
-def test_float32_cut_and_inactive_probability_one_sentinel(tmp_path, monkeypatch, scope):
+def test_cut_equality_and_inactive_probability_one_sentinel(tmp_path, monkeypatch, scope):
+    # Cuts are compared in f64 log-odds, as Scan does: a score at its cut fires with margin 0, one just
+    # below does not, and a cut above 1 never fires, even on a score of 1.
     result = run_report(tmp_path, monkeypatch, levels=[level(25, {"thresholds": {
-        "filetypes/a": .50000001, "filetypes/b": 1.0000002,
-    }})], scores={"filetypes/a": [.5, .1], "filetypes/b": [1., 1.]}, labels=[0, 0], scope=scope)
+        "filetypes/a": .5, "filetypes/b": 1.0000002,
+    }})], scores={"filetypes/a": [.5, .4999], "filetypes/b": [1., 1.]}, labels=[0, 0], scope=scope)
     assert [r["row_id"] for r in result["false_positives"]] == [1]
     assert result["false_positives"][0]["margin"] == 0
 
@@ -128,12 +157,15 @@ def test_missing_usable_grid_uses_bundle_fallback(tmp_path, monkeypatch):
     assert [r["row_id"] for r in result["false_positives"]] == [1]
 
 
-def test_component_headline_uses_same_float32_boundary_as_decision(tmp_path, monkeypatch):
+def test_component_headline_uses_the_same_boundary_as_decision(tmp_path, monkeypatch):
+    # The decision and the headline share the f64 log-odds boundary: at the cut both fire, a hair below
+    # neither does (float32 no longer rounds the score up to the cut).
     result = run_report(tmp_path, monkeypatch, levels=[level(25, {"thresholds": {
         "filetypes/a": .5,
-    }})], scores={"filetypes/a": [.499999999]}, labels=[0], scope="specialists",
+    }})], scores={"filetypes/a": [.5, .499999999]}, labels=[0, 0], scope="specialists",
         dtype=np.float64)
-    row = result["false_positives"][0]
+    [row] = result["false_positives"]
+    assert row["row_id"] == 1
     assert row["margin"] == 0
     assert row["headline_route"] == "filetypes/a"
     assert row["probability"] == .5
@@ -151,5 +183,10 @@ def test_combined_scopes_keep_their_distinct_margins(tmp_path, monkeypatch):
                         scores={"filetypes/a": [.9], "filegroups/b": [.1]}, labels=[0],
                         scope="ensemble,specialists", no_cutoff=True)
     row = result["false_positives"][0]
-    assert row["scope_margins"] == pytest.approx({"ensemble": -.3, "specialists": .1})
+    # Blend: z = .5 logit(.9) + .5 logit(.1) = 0 against logit(.8); components: .9 against the .8 surrogate.
+    assert row["scope_margins"] == pytest.approx({"ensemble": -_logit(.8), "specialists": _logit(.9) - _logit(.8)})
     assert row["scopes_flagged"] == ["ensemble", "specialists"]
+
+
+def _logit(p: float) -> float:
+    return math.log(p) - math.log1p(-p)

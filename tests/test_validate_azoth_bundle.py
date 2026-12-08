@@ -137,3 +137,74 @@ def test_package_findings_requires_fixed_layout(tmp_path):
     errors = _mod._feature_spec_errors(tmp_path, "filegroups/npm_package_findings")
     assert len(errors) == 1
     assert "ordered v25 bucket layout" in errors[0]
+
+
+def _curve(**overrides):
+    curve = {"schema": "azoth.level_curve.v1", "a_last": 0.0, "a_max": 8.0, "l0_t": 9.0,
+             "knots": [[1.0, 8.0], [10.0, 5.0], [100.0, 2.0]], "fallback": {"l0": 0.9999, "sweep": 0.999}}
+    return {**curve, **overrides}
+
+
+def _curve_policy(base=True):
+    route = {"filetype": "pe", "levels": [{"level": 0, "hostile": {"best": {"thresholds": {"general": 0.99}}}}]}
+    if base:
+        route["ladder_base"] = {"l0": {"thresholds": {"general": 0.99}}, "sweep": {"thresholds": {"general": 0.9}}}
+    return {"routes": {"filetypes/pe": route}}
+
+
+def _spec(tmp_path, version):
+    path = tmp_path / "general" / "feature_spec.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"version": version}))
+
+
+def test_a_valid_level_curve_passes(tmp_path):
+    _spec(tmp_path, 28)
+    assert _mod._level_curve_errors(tmp_path, {"level_curve": _curve()}, _curve_policy(), {"general"}) == []
+    assert _mod._level_curve_errors(tmp_path, {}, _curve_policy(base=False), {"general"}) == []
+
+
+def test_level_curve_defects_are_reported(tmp_path):
+    _spec(tmp_path, 28)
+    def errors(curve, policy=None):
+        return _mod._level_curve_errors(tmp_path, {"level_curve": curve}, policy or _curve_policy(), {"general"})
+    assert "schema" in errors(_curve(schema="azoth.level_curve.v0"))[0]
+    assert any("descending" in e for e in errors(_curve(knots=[[1.0, 8.0], [10.0, 8.0]])))
+    assert any("ascending" in e for e in errors(_curve(knots=[[10.0, 8.0], [1.0, 5.0]])))
+    assert any("largest level" in e for e in errors(_curve(knots=[[1.0, 8.0], [70000.0, 5.0]])))
+    assert any("l0_t" in e for e in errors(_curve(l0_t=7.0)))
+    assert any("fallback" in e for e in errors(_curve(fallback={"l0": float("inf"), "sweep": None})))
+    assert any("ladder_base" in e for e in errors(_curve(), _curve_policy(base=False)))
+
+
+def test_a_level_curve_bundle_needs_stamped_specs(tmp_path):
+    _spec(tmp_path, 27)
+    assert any("spec version >= 28" in e
+               for e in _mod._level_curve_errors(tmp_path, {"level_curve": _curve()}, _curve_policy(), {"general"}))
+
+
+def test_a_stamped_spec_recovers_its_calibrated_revision(tmp_path):
+    import hashlib
+
+    from collimator import ladder
+    raw = b'{\n  "version": 20,\n  "abi_version": 20,\n  "feature_names": ["a"]\n}\n'
+    route = tmp_path / "general"
+    route.mkdir()
+    (route / "feature_spec.json").write_bytes(ladder.stamp_spec_version(raw, 28))
+    stamp = {"from": 20, "to": 28, "calibrated_spec_revision": hashlib.sha256(raw).hexdigest()}
+    (route / ladder.SPEC_STAMP_FILE).write_text(json.dumps(stamp))
+    assert ladder.calibrated_spec_revision(route) == hashlib.sha256(raw).hexdigest()
+    # Anything beyond the version digits breaks the calibrated identity.
+    (route / "feature_spec.json").write_bytes(ladder.stamp_spec_version(raw, 28).replace(b'"a"', b'"b"'))
+    import pytest
+    with pytest.raises(ValueError, match="beyond"):
+        ladder.calibrated_spec_revision(route)
+
+
+def test_a_leveled_bundle_names_its_default_level():
+    path = Path("config.json")
+    assert _mod._default_level_errors({}, path) == []  # no levels: nothing to name
+    assert _mod._default_level_errors({"level_curve": {}, "default_severity_level": 4000}, path) == []
+    for bad in (None, 25.0, True, -1, 70000):
+        config = {"levels": [{"level": 0}], "default_severity_level": bad}
+        assert "default_severity_level" in _mod._default_level_errors(config, path)[0]

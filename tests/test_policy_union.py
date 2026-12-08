@@ -50,5 +50,5 @@ def test_union_does_not_mutate_frozen_inputs():
     a={'thresholds':{'a':.5,'b':None}}
     b={'thresholds':{'a':.8,'b':1.0001}}
     saved=copy.deepcopy((a,b))
-    assert policy.union_threshold_rules(a,b)=={'thresholds':{'a':.5}}
+    assert policy.union_threshold_rules(a,b)=={'thresholds':{'a':.5,'b':1.0001}}  # log-odds: only null is inactive
     assert (a,b)==saved

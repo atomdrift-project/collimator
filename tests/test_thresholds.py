@@ -206,14 +206,14 @@ def test_severity_levels_report_empty_threshold_when_budget_is_too_tight() -> No
     assert level_zero["hostile"]["threshold"] > 0.99
 
 
-def test_near_severity_level_doubles_distance_from_full_confidence() -> None:
+def test_near_severity_level_lowers_the_log_odds_cut_by_log_two() -> None:
     near = _near_severity_level({
         "level": 9,
-        "hostile": {"threshold": 0.95},
+        "hostile": {"threshold": 3.0},
     })
 
-    assert np.isclose(near["hostile"]["threshold"], 0.90)
-    assert np.isclose(near["hostile"]["basis_threshold"], 0.95)
+    assert np.isclose(near["hostile"]["threshold"], 3.0 - np.log(2.0))
+    assert np.isclose(near["hostile"]["basis_threshold"], 3.0)
     # Suspicious is a consumer derivation now; not present in collimator output.
     assert "suspicious" not in near
 
@@ -227,12 +227,12 @@ def test_near_false_reports_only_newly_crossing_rows(monkeypatch) -> None:
         ScoredSample(5, "e" * 64, "/repo/bad-false.py", 9, 1),
         ScoredSample(6, "f" * 64, "/repo/bad-low.py", 9, 1),
     ]
-    probs = np.array([0.85, 0.95, 0.75, 0.88, 0.95, 0.70], dtype=np.float32)
+    probs = np.array([3.5, 4.5, 2.0, 3.6, 4.5, 1.0], dtype=np.float32)  # log-odds
     y = np.array([0, 0, 0, 1, 1, 1], dtype=np.float32)
     severity_levels = [
         {
             "level": 9,
-            "hostile": {"threshold": 0.90},
+            "hostile": {"threshold": 4.0},  # near: 4 - log 2 = 3.31
         },
     ]
 
@@ -275,7 +275,7 @@ def test_threshold_scoring_replays_artifact_features_and_keys_cache(tmp_path, mo
     monkeypatch.setenv("COLLIMATOR_ATTACK_FEATURES", "0")
     monkeypatch.setattr(_inspect.cache_identity, "pinned_corpus_identity", lambda db: "example")
     monkeypatch.setattr(_inspect.bundle.Ensemble, "load_bundle", lambda path: _inspect.bundle.Ensemble([object()]))
-    monkeypatch.setattr(_inspect.bundle.Ensemble, "predict_proba", lambda self, matrix: matrix[:, 0])
+    monkeypatch.setattr(_inspect.bundle.Ensemble, "predict_logit", lambda self, matrix: matrix[:, 0])
     metadata = [(1, "a" * 64, "/example", 0, 0, "a" * 64)]
     monkeypatch.setattr(_inspect.data, "stream_labeled_metadata_full", lambda *a, **kw: iter(metadata))
     extractions = []
@@ -314,9 +314,9 @@ def test_error_rows_for_threshold_returns_full_paths_and_confidence() -> None:
     fp_rows, fn_rows = _error_rows_for_threshold(samples, probs, y, 0.90, top_n=10)
 
     assert fp_rows[0]["path"] == "/repo/harvest/fp.py"
-    assert np.isclose(fp_rows[0]["probability"], 0.95)
+    assert np.isclose(fp_rows[0]["logit"], 0.95)
     assert fn_rows[0]["path"] == "/repo/harvest/fn.py"
-    assert np.isclose(fn_rows[0]["probability"], 0.10)
+    assert np.isclose(fn_rows[0]["logit"], 0.10)
 
 
 def test_error_rows_for_threshold_sorts_both_error_types_by_descending_confidence() -> None:
@@ -359,14 +359,14 @@ def test_error_rows_for_threshold_collapses_archive_members_to_outer_paths() -> 
         "/repo/pkg.zip",
         "/repo/other.zip",
     ]
-    assert np.isclose(fp_rows[0]["probability"], 0.99)
-    assert np.isclose(fp_rows[1]["probability"], 0.97)
+    assert np.isclose(fp_rows[0]["logit"], 0.99)
+    assert np.isclose(fp_rows[1]["logit"], 0.97)
     assert [row["path"] for row in fn_rows] == [
         "/repo/bad.zip",
         "/repo/missed.zip",
     ]
-    assert np.isclose(fn_rows[0]["probability"], 0.80)
-    assert np.isclose(fn_rows[1]["probability"], 0.70)
+    assert np.isclose(fn_rows[0]["logit"], 0.80)
+    assert np.isclose(fn_rows[1]["logit"], 0.70)
 
 
 def test_credible_bound_fp_rate_zero_fps_small_n() -> None:

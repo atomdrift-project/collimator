@@ -34,7 +34,7 @@ for p in (str(_SRC), str(_SCRIPTS)):
         sys.path.insert(0, p)
 
 from collimator import data, features  # noqa: E402
-from collimator.model import load_model, predict_proba  # noqa: E402
+from collimator.model import load_model, predict_logit  # noqa: E402
 
 LOG = logging.getLogger("azoth_oof_score_test_partition")
 
@@ -113,7 +113,7 @@ def main() -> int:
     for batch_meta, X, y, _stats in features.extract_labeled_metadata_from_db_batches_unordered(
         args.db, kept, spec, n_workers=args.workers,
     ):
-        pred_batches.append(predict_proba(model, X))
+        pred_batches.append(predict_logit(model, X))
         label_batches.append(y)
         sample_buffer.extend(batch_meta)
     if not pred_batches:
@@ -132,13 +132,13 @@ def main() -> int:
         "paths": np.array([s[2] for s in sample_buffer]),
         "scores": np.array([s[3] for s in sample_buffer], dtype=np.int32),
         "labels": test_labels,
-        "probs": test_probs,
+        "logits": test_probs,
         "canonical_shas": np.array([s[canonical_idx] or s[1] for s in sample_buffer]),
     }
-    LOG.info("scored %d test rows", len(test_part["probs"]))
+    LOG.info("scored %d test rows", len(test_part["logits"]))
 
     # Concatenate (existing OOF + test rows), keep sorted by row_id.
-    keys = ("row_ids", "sha256", "paths", "scores", "labels", "probs", "canonical_shas")
+    keys = ("row_ids", "sha256", "paths", "scores", "labels", "logits", "canonical_shas")
     combined = {k: np.concatenate([existing[k], test_part[k]]) for k in keys}
     order = np.argsort(combined["row_ids"], kind="mergesort")
     combined = {k: combined[k][order] for k in keys}
@@ -153,7 +153,7 @@ def main() -> int:
     LOG.info(
         "wrote %s: %d total rows (%d OOF + %d test)",
         args.threshold_scores, len(combined["row_ids"]),
-        len(existing_row_ids), len(test_part["probs"]),
+        len(existing_row_ids), len(test_part["logits"]),
     )
     return 0
 

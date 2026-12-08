@@ -167,17 +167,9 @@ _MIN_SLOPE_LOGITS = 1e-3
 def _strictly_above_in_float32(value: float) -> float:
     """Smallest score strictly greater than ``value`` *after* a float32 trip.
 
-    Thresholds ship as float32 (config.json -> litmus/ONNX), so a float64
-    threshold that sits above the maximum benign but rounds to the same
-    float32 stops excluding it the moment it is deployed. Stepping in float32
-    makes the exclusion survive the round trip.
-
-    On a saturated route — one that scores benign files at the p=1.0 ceiling —
-    this returns a value ABOVE 1.0, which no score can reach. That is
-    deliberate and it is the only honest reading of "zero false positives" for
-    such a route: it cannot produce a small nonzero FP count, so the only
-    thresholds available to it are "everything in the ceiling mass fires" and
-    "nothing fires". L0 is the second one.
+    Score tables store float32 log-odds, so a float64 cut that sits above the maximum benign but rounds to
+    the same float32 stops excluding it. Stepping in float32 makes the exclusion survive the round trip, and
+    also excludes the benign's unrounded float64 log-odds, which lies within half a step of its float32.
     """
     return float(np.nextafter(np.float32(value), np.float32(np.inf)))
 
@@ -207,25 +199,24 @@ def _fp_anchor_curve(sorted_benign_logit: "np.ndarray") -> tuple["np.ndarray", "
 
 
 def quantile_severity_threshold(
-    benign_probs: "np.ndarray",
+    benign_logits: "np.ndarray",
     target_per_million: float,
 ) -> tuple[float | None, str]:
-    """Operating-point score threshold for a per-100M severity level.
+    """Operating-point log-odds cut for a per-100M severity level.
 
-    This supplies standalone calibration anchors. Final policy search can
-    choose different score cuts within the shared L-1 count allowance; the
-    frozen routed policy determines the deployed decision (see LEVELS.md).
+    Scores and the returned cut are log-odds (LEVEL_PLAN.md, Stage 2). This supplies standalone
+    calibration anchors. Final policy search can choose different score cuts within the shared L-1 count
+    allowance; the frozen routed policy determines the deployed decision (see LEVELS.md).
 
     For untied scores, the k-th benign anchor maps to displayed level
     ``1 + (k - 1) * 1e8 / n``. Its observed rate is ``k * 1e8 / n``, a
     separate quantity. Between anchors the curve interpolates in log-rate /
-    logit-score space; below the first anchor it continues using the slope
+    log-odds space; below the first anchor it continues using the slope
     measured over the deepest decade of anchors. Ties can merge anchors.
 
     L0 is the sole level below the 1-FP anchor and it admits zero false
-    positives: its threshold is floored at the first float32 step past the
-    largest observed benign, so on a saturated route it lands above 1.0 and
-    nothing fires. The standalone curve from L1 up admits at least one
+    positives: its cut is floored at the first float32 step past the
+    largest observed benign. The standalone curve from L1 up admits at least one
     observed benign; tied scores can admit more. Final shared-budget policy
     selection may choose a stricter cut, including no decision.
 
@@ -235,14 +226,12 @@ def quantile_severity_threshold(
     observed benign, see the invariant note above), or ``"none"`` (< 50
     benigns).
     """
-    if len(benign_probs) < 50:
+    if len(benign_logits) < 50:
         return None, "none"
-    n = len(benign_probs)
-    arr = np.sort(np.asarray(benign_probs, dtype=np.float64))
+    arr = np.sort(np.asarray(benign_logits, dtype=np.float64))
     if target_per_million >= 1_000_000.0:  # everything fires
         return float(arr[0]), "measured"
-    logit = np.log(np.clip(arr, 1e-7, 1 - 1e-7)) - np.log1p(-np.clip(arr, 1e-7, 1 - 1e-7))
-    levels, thresholds, slope = _fp_anchor_curve(logit)
+    levels, thresholds, slope = _fp_anchor_curve(arr)
     floor_level = float(levels[0])
     # RESOLUTION-ADJUSTED LEVEL SCALE (LEVELS.md). The requested level is
     # shifted so that L1 lands on this route's first false positive:
@@ -257,39 +246,20 @@ def quantile_severity_threshold(
     # The consequence, stated plainly: the same displayed level is a different
     # nominal adjusted rate on different routes (L25 is 31.7/100M on general, 39,394/100M
     # on gem). Comparability moves from the label to the false-positive count.
-    # That is deliberate — the alternative is claiming a rate a route cannot
-    # deliver, which is what the pre-2026-08-03 rule did by a median factor of
-    # ~945x.
     requested = target_per_million * 100.0 if target_per_million > 0 else 0.0
     level = max(requested + floor_level - 1.0, 1e-9)
     if level >= floor_level:
         value = float(np.interp(np.log10(level), np.log10(levels), thresholds))
-        # The measured branch interpolates BETWEEN observed order statistics, so
-        # by construction it cannot exceed the largest one. Clamping in
-        # probability space makes that exact rather than exact-to-one-ulp: the
-        # logit round trip alone leaves L1 a single ulp above the max benign,
-        # which would break the ">= 1 FP at every level above L0" guarantee.
-        return float(min(1.0 / (1.0 + np.exp(-value)), float(arr[-1]))), "measured"
+        # Interpolation between observed order statistics cannot exceed the largest; the clamp makes that
+        # exact, keeping ">= 1 FP at every level above L0".
+        return float(min(value, float(arr[-1]))), "measured"
     # Below the 1-FP anchor: L0 only, one step along the FP1->FP2 line. This is
     # the one level allowed above the observed data.
     value = float(thresholds[0] + slope * (np.log10(floor_level) - np.log10(level)))
-    threshold = 1.0 / (1.0 + np.exp(-value))
-    # L0 ADMITS ZERO FALSE POSITIVES — enforced, not merely intended.
-    #
-    # The line above cannot deliver that on its own. Benign scores are clipped
-    # to 1-1e-7 before the logit (logit 16.118), so a route that scores benigns
-    # at exactly p=1.0 gets an L0 threshold of ~0.9999999 — BELOW the very
-    # files it has to exclude. Shipped 2026-08-03, that cost L0 its zero-FP
-    # guarantee: 2,016 benigns fired at L0 across nine saturated routes (rust
-    # 464, java_class 422, text 333, makefile 294, json 293, png 171, c 26,
-    # swift 10, svg 3) where the previous rule had exactly 0. See LEVELS.md
-    # "Implementation and numerical limits".
-    #
-    # Floor it at the first float32 step past the largest observed benign. On a
-    # normal route the line is already above that and nothing changes; on a
-    # saturated route this lands above 1.0 and nothing fires, which is what L0
-    # means. Float32 because that is the width the threshold ships at.
-    return float(max(threshold, _strictly_above_in_float32(float(arr[-1])))), "extrapolated"
+    # L0 ADMITS ZERO FALSE POSITIVES — enforced, not merely intended: floor the cut at the first float32
+    # step past the largest observed benign, the width score tables store. (In probabilities saturated
+    # routes broke this, 2026-08-03: 2,016 benigns fired at L0; log-odds do not saturate.)
+    return float(max(value, _strictly_above_in_float32(float(arr[-1])))), "extrapolated"
 
 # (label, FP-rate) pair used by ``fp_budget_tables`` and downstream callers
 # to derive the default budget at the configured severity level. Only one
@@ -715,7 +685,7 @@ def _empty_threshold_stats(
     n_benign: int,
     n_malware: int,
 ) -> dict[str, float | int]:
-    threshold = 1.0
+    threshold = None  # no scores: a cut that never fires
     if len(thresholds) > 0:
         threshold = float(np.nextafter(float(thresholds[0]), np.inf))
     return {
@@ -927,7 +897,8 @@ def _matches_severity_level(probability: float, level: dict[str, Any], name: str
 
 
 def _near_severity_level(level: dict[str, Any]) -> dict[str, Any]:
-    """Return a copy of a severity level with thresholds twice as far from 1.0."""
+    """Return a copy of a severity level with its log-odds cut lowered by log(2) (about twice the odds of
+    a false positive; it replaced "twice as far from probability 1")."""
     near: dict[str, Any] = {
         "level": level.get("level"),
         "basis_level": level.get("level"),
@@ -938,7 +909,7 @@ def _near_severity_level(level: dict[str, Any]) -> dict[str, Any]:
     if isinstance(metric, dict):
         near_metric = dict(metric)
         threshold = float(metric["threshold"])
-        near_metric["threshold"] = max(0.0, 1.0 - (2.0 * (1.0 - threshold)))
+        near_metric["threshold"] = threshold - float(np.log(2.0))
         near_metric["basis_threshold"] = threshold
         near["hostile"] = near_metric
     else:
@@ -960,7 +931,7 @@ def _row_for_sample(sample: ScoredSample, probability: float, label: int, levels
         "sha256": sample.sha256,
         "path": _outermost_sample_path(sample.path),
         "score": sample.score,
-        "probability": float(probability),
+        "logit": float(probability),
         "label": "bad" if int(label) == 1 else "good",
         "hostile_level": _first_matching_level(float(probability), levels, "hostile"),
     }

@@ -91,18 +91,19 @@ def _row_positions(row_index, ids):
 
 
 def _predict_matrix(clf, matrix, spec):
+    # Route scores are log-odds (LEVEL_PLAN.md, Stage 2): the raw margin, combined across seeds in log space.
     if not spec.standardized:
-        return clf.predict_proba(matrix)
+        return clf.predict_logit(matrix).astype(np.float32)
     # standardize() densifies: bound it using exactly the ONNX prediction
     # chunk size so neither allocations nor floating reduction boundaries grow.
     from collimator.model import OnnxModel
 
     size = OnnxModel.dense_chunk_rows(matrix.shape[1])
-    probs = np.empty(matrix.shape[0], dtype=np.float32)
-    for start in range(0, len(probs), size):
-        stop = min(start + size, len(probs))
-        probs[start:stop] = clf.predict_proba(features.standardize(matrix[start:stop], spec))
-    return probs
+    logits = np.empty(matrix.shape[0], dtype=np.float32)
+    for start in range(0, len(logits), size):
+        stop = min(start + size, len(logits))
+        logits[start:stop] = clf.predict_logit(features.standardize(matrix[start:stop], spec))
+    return logits
 
 
 def _file_sha256(path: Path) -> str:
@@ -377,25 +378,25 @@ def _load_oof_route_scores(
     """Load a per-route OOF threshold_scores.npz produced by
     ``azoth_oof_score_routes.py`` and project it into score-table layout.
 
-    Returns ``(indices, probs)``: ``indices`` are positions in the
-    score-table row order; ``probs`` are the matching OOF-predicted
+    Returns ``(indices, logits)``: ``indices`` are positions in the
+    score-table row order; ``logits`` are the matching OOF-predicted
     probabilities. Rows present in the OOF file but missing from the
     score-table row index are dropped with a warning (they fell out of
     the corpus snapshot since OOF was computed).
     """
     cache = np.load(oof_path)
     row_ids = cache["row_ids"].astype(np.int64)
-    probs = cache["probs"].astype(np.float32)
+    logits = cache["logits"].astype(np.float32)
     indices: list[int] = []
-    kept_probs: list[float] = []
+    kept_logits: list[float] = []
     dropped = 0
-    for row_id, prob in zip(row_ids.tolist(), probs.tolist(), strict=True):
+    for row_id, prob in zip(row_ids.tolist(), logits.tolist(), strict=True):
         idx = row_index.get(int(row_id))
         if idx is None:
             dropped += 1
             continue
         indices.append(idx)
-        kept_probs.append(prob)
+        kept_logits.append(prob)
     if dropped:
         LOG.warning(
             "%s: dropped %d OOF rows missing from current row index "
@@ -405,7 +406,7 @@ def _load_oof_route_scores(
         )
     return (
         np.asarray(indices, dtype=np.int64),
-        np.asarray(kept_probs, dtype=np.float32),
+        np.asarray(kept_logits, dtype=np.float32),
     )
 
 
@@ -570,7 +571,7 @@ def _score_route_impl(
                     continue
                 result = {"name": route["route"], "kind": route["kind"],
                           "file_types": route["file_types"], "output_dir": str(output_dir),
-                          "indices": cache["indices"].astype(np.int64), "probs": cache["probs"].astype(np.float32)}
+                          "indices": cache["indices"].astype(np.int64), "logits": cache["logits"].astype(np.float32)}
             if source == shared_path and source != cache_path:
                 _materialize_score_cache(source, cache_path)
             LOG.info("%s: using verified cached scores from %s", route["route"], source)
@@ -666,7 +667,7 @@ def _score_route_impl(
         extract_s = 0.0
         matrix_s = 0.0
     t0 = time.perf_counter()
-    probs = _predict_matrix(clf, x_matrix, spec)
+    logits = _predict_matrix(clf, x_matrix, spec)
     predict_s = time.perf_counter() - t0
     audit_fields = _score_audit_fields(db_path, rows, before_fingerprints, output_dir)
     if _hash_route_artifacts(output_dir) != artifact_hash:
@@ -676,7 +677,7 @@ def _score_route_impl(
     np.savez_compressed(
         temporary,
         indices=indices,
-        probs=probs.astype(np.float32),
+        logits=logits.astype(np.float32),
         route_hash=np.asarray(route_hash),
         max_id=np.asarray(max_id, dtype=np.int64),
         **audit_fields,
@@ -710,7 +711,7 @@ def _score_route_impl(
         "file_types": route["file_types"],
         "output_dir": str(output_dir),
         "indices": indices,
-        "probs": probs.astype(np.float32),
+        "logits": logits.astype(np.float32),
     }
 
 
@@ -721,7 +722,7 @@ def _budget(n_benign: int, target_per_million: float) -> int:
 def _candidate_thresholds(
     labels: np.ndarray,
     indices: np.ndarray,
-    probs: np.ndarray,
+    logits: np.ndarray,
     *,
     max_fp: int,
     n_rows: int | None = None,
@@ -737,8 +738,8 @@ def _candidate_thresholds(
     if len(indices) == 0:
         return candidates
     y = labels[indices]
-    order = np.argsort(-probs, kind="mergesort")
-    sorted_p = probs[order]
+    order = np.argsort(-logits, kind="mergesort")
+    sorted_p = logits[order]
     sorted_y = y[order]
     tp_cum = np.cumsum(sorted_y == 1)
     fp_cum = np.cumsum(sorted_y == 0)
@@ -887,13 +888,13 @@ def _count_masked_bits(bits: np.ndarray, mask_bits: np.ndarray) -> int:
 def _hit_mask(
     n_rows: int,
     indices: np.ndarray,
-    probs: np.ndarray,
+    logits: np.ndarray,
     threshold: float | None,
 ) -> np.ndarray:
     hit = np.zeros(n_rows, dtype=bool)
     if threshold is None:
         return hit
-    hit[indices[probs >= threshold]] = True
+    hit[indices[logits >= threshold]] = True
     return hit
 
 
@@ -930,7 +931,7 @@ def _prepare_calibration(
         route["name"]: _candidate_thresholds(
             labels,
             route["indices"],
-            route["probs"],
+            route["logits"],
             max_fp=max_fp,
             n_rows=n_rows,
             empty_bits=empty_bits,
@@ -996,7 +997,7 @@ def _calibrate_one(
     for route in route_scores:
         name = route["name"]
         indices = np.asarray(route["indices"], dtype=np.int64)
-        probs = np.asarray(route["probs"], dtype=np.float64)
+        logits = np.asarray(route["logits"], dtype=np.float64)
         n_route = int(len(indices))
         if n_route == 0:
             diagnostics[name] = {
@@ -1008,12 +1009,12 @@ def _calibrate_one(
                 "standalone": {"threshold": None, "tp": 0, "fp": 0},
             }
             continue
-        valid = ~np.isnan(probs)
+        valid = ~np.isnan(logits)
         route_labels = labels[indices]
         benign_mask = valid & (route_labels == 0)
         malware_mask = valid & (route_labels == 1)
-        benign_probs = probs[benign_mask]
-        if len(benign_probs) < 50:
+        benign_logits = logits[benign_mask]
+        if len(benign_logits) < 50:
             diagnostics[name] = {
                 "kind": route.get("kind"),
                 "rows": n_route,
@@ -1023,7 +1024,7 @@ def _calibrate_one(
                 "standalone": {"threshold": None, "tp": 0, "fp": 0},
             }
             continue
-        threshold, method = _quantile_severity_threshold(benign_probs, target_per_million)
+        threshold, method = _quantile_severity_threshold(benign_logits, target_per_million)
         if threshold is None:
             diagnostics[name] = {
                 "kind": route.get("kind"),
@@ -1034,7 +1035,7 @@ def _calibrate_one(
                 "standalone": {"threshold": None, "tp": 0, "fp": 0},
             }
             continue
-        hit_local = (probs >= threshold) & valid
+        hit_local = (logits >= threshold) & valid
         candidates.append({
             "name": name,
             "kind": route.get("kind"),
@@ -1117,7 +1118,7 @@ def _apply_mask_to_routes(
     route_scores: list[dict[str, Any]],
     mask: np.ndarray,
 ) -> list[dict[str, Any]]:
-    """Rebuild route_scores so each route's indices/probs cover only mask=True
+    """Rebuild route_scores so each route's indices/logits cover only mask=True
     rows, with indices remapped to positions in the masked label array.
 
     Used to restrict calibration internals (isotonic fit, threshold search,
@@ -1134,8 +1135,8 @@ def _apply_mask_to_routes(
         idx = np.asarray(r["indices"], dtype=np.int64)
         keep = mask[idx]
         new_indices = cumsum[idx[keep]].astype(np.int64)
-        new_probs = np.asarray(r["probs"])[keep]
-        out.append({**r, "indices": new_indices, "probs": new_probs})
+        new_logits = np.asarray(r["logits"])[keep]
+        out.append({**r, "indices": new_indices, "logits": new_logits})
     return out
 
 
@@ -1150,7 +1151,7 @@ def _evaluate_thresholds_at_level(
 
     Mirrors _calibrate_one's return shape but does no fitting or search.
     Use for "fit on dev, evaluate on test" scoring: thresholds come from a
-    prior dev run; labels and probs come from the test partition.
+    prior dev run; labels and logits come from the test partition.
 
     Routes named in thresholds_for_level but missing from route_scores are
     skipped (they were deployed but their model isn't present in this
@@ -1170,7 +1171,7 @@ def _evaluate_thresholds_at_level(
         if route is None or threshold is None:
             continue
         selected[name] = float(threshold)
-        hit = _hit_mask(n_rows, route["indices"], route["probs"], float(threshold))
+        hit = _hit_mask(n_rows, route["indices"], route["logits"], float(threshold))
         union = np.bitwise_or(union, np.packbits(hit))
         # Per-route standalone counts (no union across routes).
         standalone_tp = _count_masked_bits(np.packbits(hit), malware_bits)
@@ -1284,7 +1285,7 @@ def _write_score_table(
     kinds = np.asarray([route["kind"] for route in route_scores])
     scores = np.full((len(route_scores), len(row_ids)), np.nan, dtype=np.float32)
     for idx, route in enumerate(route_scores):
-        scores[idx, route["indices"]] = route["probs"]
+        scores[idx, route["indices"]] = route["logits"]
     path.parent.mkdir(parents=True, exist_ok=True)
     # Atomic write via a process-unique temp + os.replace. np.savez_compressed
     # streams a zip straight to the target, so a killed/overlapping writer (the
@@ -1300,7 +1301,7 @@ def _write_score_table(
         file_groups=file_groups,
         route_names=names,
         route_kinds=kinds,
-        scores=scores,
+        **{policy.SCORE_KEY: scores},
         score_space=np.asarray("raw"),
         # Last byte of each row's canonical sha: its test/dev/train bucket
         # (collimator.data.partition_of). Lets readers partition without a
@@ -1349,9 +1350,9 @@ def _evaluate_captured_scores(args, routes) -> int:
     if not len(eval_labels):
         raise ValueError(f"no rows in partition '{args.partition}'")
     eval_route_scores = []
-    for name, scores in zip(names, selected["scores"], strict=True):
+    for name, scores in zip(names, policy.table_logits(selected), strict=True):
         indices = np.flatnonzero(np.isfinite(scores))
-        eval_route_scores.append({"name": name, "indices": indices, "probs": scores[indices]})
+        eval_route_scores.append({"name": name, "indices": indices, "logits": scores[indices]})
     LOG.info("evaluating %d captured %s rows; score-table and model identities verified",
              len(eval_labels), args.partition)
     prior_levels = prior.get("levels", [])
@@ -1555,7 +1556,7 @@ def _rescore_captured_route(args, routes, workers):
     row_ids, labels = table["row_ids"], table["labels"]
     buckets = table["sha_bucket"]
     route_position = names.index(target)
-    target_scores = table["scores"][route_position]
+    target_scores = policy.table_logits(table)[route_position]
     indices = np.flatnonzero(np.isfinite(target_scores))
     indices = indices[np.argsort(row_ids[indices], kind="stable")]
     ids = row_ids[indices]
@@ -1588,11 +1589,11 @@ def _rescore_captured_route(args, routes, workers):
     keep[np.asarray(retained, dtype=np.int64)] = True
     for key in ("row_ids", "labels", "file_types", "file_groups", "sha_bucket"):
         table[key] = table[key][keep]
-    table["scores"] = table["scores"][:, keep]
+    table[policy.SCORE_KEY] = policy.table_logits(table)[:, keep]
     row_ids, labels = table["row_ids"], table["labels"]
     buckets, file_types = table["sha_bucket"], table["file_types"]
     indices = np.arange(len(row_ids), dtype=np.int64)
-    target_scores = table["scores"][route_position]
+    target_scores = policy.table_logits(table)[route_position]
     ids = row_ids
 
     directory = args.azoth_root / target
@@ -1613,10 +1614,10 @@ def _rescore_captured_route(args, routes, workers):
             if (not np.array_equal(batch_ids, ids[offset:end])
                     or not np.array_equal(batch_labels, labels[indices[offset:end]])):
                 raise ValueError(f"{target}: scoring rows changed during extraction; retry validation")
-            probs = _predict_matrix(classifier, matrix, spec)
-            if not np.isfinite(probs).all():
+            logits = _predict_matrix(classifier, matrix, spec)
+            if not np.isfinite(logits).all():
                 raise ValueError(f"{target}: model returned nonfinite scores")
-            target_scores[indices[offset:end]] = probs
+            target_scores[indices[offset:end]] = logits
             offset = end
             if offset == len(ids) or offset // 100_000 > (offset - len(batch_ids)) // 100_000:
                 LOG.info("%s: scored %d/%d captured rows", target, offset, len(ids))
@@ -1632,10 +1633,10 @@ def _rescore_captured_route(args, routes, workers):
                 raise ValueError("baseline General cache does not align with the score table")
             # The fixed cohort is deliberately distinct from a fresh corpus cache.
             metadata = {key: cache[key] for key in cache.files
-                        if key not in {"score_identity", "probs", "model_revision", "spec_revision"}}
+                        if key not in {"score_identity", "logits", "model_revision", "spec_revision"}}
         temporary = args.general_scores.with_name(f".threshold_scores.{os.getpid()}.npz")
         try:
-            np.savez(temporary, **metadata, probs=target_scores,
+            np.savez(temporary, **metadata, logits=target_scores,
                      model_revision=cache_identity.model_revision(directory),
                      spec_revision=_file_sha256(directory / "feature_spec.json"))
             os.replace(temporary, args.general_scores)
@@ -1648,16 +1649,16 @@ def _rescore_captured_route(args, routes, workers):
             _validate_general_scores(cache, args.azoth_root / "general")
             if (not np.array_equal(cache["row_ids"], row_ids)
                     or not np.array_equal(cache["labels"], labels)
-                    or not np.array_equal(cache["probs"], table["scores"][names.index("general")])):
+                    or not np.array_equal(cache["logits"], policy.table_logits(table)[names.index("general")])):
                 raise ValueError("candidate General cache does not match the captured baseline")
         (directory / "calibration_scores.npz").unlink(missing_ok=True)
 
     route_scores = []
-    for name, probs in zip(names, table.pop("scores"), strict=True):
-        positions = np.flatnonzero(np.isfinite(probs))
+    for name, logits in zip(names, table.pop(policy.SCORE_KEY), strict=True):
+        positions = np.flatnonzero(np.isfinite(logits))
         route_scores.append({"name": name, "kind": models[name]["kind"],
                              "output_dir": str(args.azoth_root / name),
-                             "indices": positions, "probs": probs[positions]})
+                             "indices": positions, "logits": logits[positions]})
     return row_ids, labels, table["file_types"], table["file_groups"], buckets, max_id, route_scores
 
 
@@ -1667,7 +1668,7 @@ def _capture_full_bundle_scores(args, routes):
     feature_cache_dir = None if str(args.feature_cache_dir).lower() == "none" else args.feature_cache_dir
     row_ids = general_cache["row_ids"].astype(np.int64)
     labels = general_cache["labels"].astype(np.int8)
-    general_probs = general_cache["probs"].astype(np.float32)
+    general_logits = general_cache["logits"].astype(np.float32)
     max_id = int(general_cache["corpus_requested_max_id"])
     if max_id <= 0:
         max_id = int(general_cache["corpus_max_row_id"])
@@ -1731,7 +1732,7 @@ def _capture_full_bundle_scores(args, routes):
             "file_types": [],
             "output_dir": str(args.azoth_root / "general"),
             "indices": np.arange(len(row_ids), dtype=np.int64),
-            "probs": general_probs,
+            "logits": general_logits,
         },
     ]
     refresh_routes = set(args.refresh_route)
@@ -1977,6 +1978,7 @@ def main() -> int:
     payload = {
         "timestamp": datetime.now(UTC).isoformat(),
         "schema": "azoth.routed_ensemble.v1",
+        "cut_space": policy.CUT_SPACE,
         "max_id": max_id,
         "calibration_snapshot_id": max_id,
         "corpus_identity": cache_identity.pinned_corpus_identity(args.db),

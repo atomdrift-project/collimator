@@ -278,7 +278,7 @@ def ensemble_median(probabilities: Iterable[np.ndarray]) -> np.ndarray:
 
 
 class Ensemble:
-    """A route's trained models and their probability aggregation."""
+    """A route's trained models and their probability aggregation (``predict_logit`` for log-odds)."""
 
     def __init__(self, members: Iterable[Any], *, aggregation: str = "mean") -> None:
         members_list = list(members)
@@ -311,6 +311,33 @@ class Ensemble:
         for backend introspection (feature names, importances) and don't care
         about averaging."""
         return self._members[0]
+
+    def predict_logit(self, X: np.ndarray) -> np.ndarray:
+        """The ensemble's malware log-odds in float64 (collimator.logodds: same aggregation, no saturation)."""
+        from collimator import logodds  # noqa: PLC0415
+        from collimator.model import OnnxModel  # noqa: PLC0415
+        from collimator.model import predict_logit as _predict_logit  # noqa: PLC0415
+
+        if len(self._members) == 1:
+            return _predict_logit(self._members[0], X)
+        first = self._members[0]
+        if (all(isinstance(m, OnnxModel) for m in self._members)
+                and all(first.shares_input_layout(m) for m in self._members)):
+            import scipy.sparse as sp  # noqa: PLC0415
+
+            out = np.empty(X.shape[0], dtype=np.float64)
+            first.validate_input(X)
+            chunk_rows = OnnxModel.dense_chunk_rows(X.shape[1])
+            for start in range(0, X.shape[0], chunk_rows):
+                end = min(start + chunk_rows, X.shape[0])
+                chunk = first.project_input(X[start:end])
+                if sp.issparse(chunk):
+                    chunk = chunk.toarray()
+                chunk = np.ascontiguousarray(chunk, dtype=np.float32)
+                out[start:end] = logodds.combine((m._logit_dense(chunk) for m in self._members),  # noqa: SLF001
+                                                 self._aggregation)
+            return out
+        return logodds.combine((_predict_logit(m, X) for m in self._members), self._aggregation)
 
     def predict_proba(self, X: np.ndarray) -> np.ndarray:
         """Combine member probabilities, returning serving-precision f32."""

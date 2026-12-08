@@ -36,6 +36,7 @@ if str(_SRC) not in sys.path:
 
 from collimator import bundle, cache_identity, data, features  # noqa: E402
 from collimator.artifact_features import scoring_feature_env, temporary_feature_env  # noqa: E402
+from collimator.model import predict_logit  # noqa: E402
 
 LOG = logging.getLogger("azoth_oof_score")
 
@@ -98,7 +99,7 @@ def _score_partition(
             n_workers=workers,
         ):
             X_input = features.standardize(X, spec) if spec.standardized else X
-            pred_batches.append(model.predict_proba(X_input))
+            pred_batches.append(predict_logit(model, X_input))
             label_batches.append(y)
             sample_buffer.extend(batch_meta)
     probs = np.concatenate(pred_batches).astype(np.float32) if pred_batches else np.array([], dtype=np.float32)
@@ -125,7 +126,7 @@ def _score_partition(
         # identify rows; resolve a path on demand from the DB if ever needed.
         "scores": np.array([s[3] for s in sample_buffer], dtype=np.int32),
         "labels": labels,
-        "probs": probs,
+        "logits": probs,
         "canonical_shas": np.array(
             [s[canonical_idx] or s[1] for s in sample_buffer]
         ),
@@ -134,7 +135,7 @@ def _score_partition(
 
 def _combine(*parts: dict[str, Any]) -> dict[str, Any]:
     """Concatenate fold partitions in row_id order. Accepts 2+ parts."""
-    keys = ("row_ids", "sha256", "scores", "labels", "probs", "canonical_shas")
+    keys = ("row_ids", "sha256", "scores", "labels", "logits", "canonical_shas")
     nonempty = [p for p in parts if len(p["row_ids"]) > 0]
     if not nonempty:
         return {k: np.array([]) for k in keys}
@@ -261,7 +262,7 @@ def main() -> int:
         sha256=combined["sha256"],
         scores=combined["scores"],
         labels=combined["labels"],
-        probs=combined["probs"],
+        logits=combined["logits"],
         canonical_shas=combined["canonical_shas"],
         corpus_samples=np.array(n_total, dtype=np.int64),
         corpus_malware=np.array(n_mal, dtype=np.int64),

@@ -4,13 +4,12 @@ from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
-from scipy.special import expit
 
 from . import bundle
 
 
-def probability_bounds(root: Path) -> tuple[float, float] | None:
-    """Bound every possible input by summing independent per-tree leaf extrema.
+def logit_bounds(root: Path) -> tuple[float, float] | None:
+    """Bound the route's log-odds over every possible input by summing independent per-tree leaf extrema.
 
     Some combinations of leaves may be impossible: bounds are conservative.
     Return None for unsupported graphs rather than guess their output semantics.
@@ -46,11 +45,11 @@ def probability_bounds(root: Path) -> tuple[float, float] | None:
         trees = defaultdict(list)
         for tree, weight in zip(attrs["class_treeids"], attrs["class_weights"], strict=True):
             trees[tree].append(weight)
-        low = expit(sum(min(weights) for weights in trees.values()))
-        high = expit(sum(max(weights) for weights in trees.values()))
-        bounds.append((low, high))
+        bounds.append((sum(min(weights) for weights in trees.values()),
+                       sum(max(weights) for weights in trees.values())))
     if not bounds:
         return None
-    low, high = np.mean(bounds, axis=0)
-    # Allow floating point accumulation differences at the inference boundary.
-    return max(0., float(low) - 1e-6), min(1., float(high) + 1e-6)
+    # A mean or median of the members' probabilities lies within the members' extremes, so the extreme
+    # margins bound the ensemble's log-odds. Allow float32 accumulation differences at inference.
+    low, high = min(b[0] for b in bounds), max(b[1] for b in bounds)
+    return float(low) - 1e-4 - 1e-6 * abs(low), float(high) + 1e-4 + 1e-6 * abs(high)

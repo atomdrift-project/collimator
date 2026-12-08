@@ -34,6 +34,7 @@ from sklearn.metrics import (
 
 from . import bundle, cache_identity, data, export, features, train
 from . import thresholds as _severity  # aliased: a local `thresholds` var shadows the name in recall_at_per_100M
+from . import tail as _tail
 from .autocollie_selection import replay_feature_env
 from .filegroups import TRAINED_GROUPS, scoped_filegroup_filetypes
 from .model import predict_proba
@@ -1035,6 +1036,9 @@ def recall_at_per_100M(
     out.update(level_budget_contract=1, level_budget_level=level,
                level_budget_fp_budget=budget, level_budget_fp=fp,
                level_budget_recall=rec, level_budget_threshold=thr)
+    # The optimization objective (collimator.tail): recall averaged over L100/L250/L500/L1000 per 100M,
+    # with L250/L1000 guards. The legacy keys above and below remain for old run records.
+    out.update(_tail.band_metrics(y_true, y_prob))
     for k in RECALL_AT_PER_100M_KS:
         suffix = f"{int(k)}_per_100M"
         thr, _method = _severity.quantile_severity_threshold(
@@ -1575,16 +1579,18 @@ def run_experiment(
         if attempt_probs is not None:
             all_attempt_probs.append(attempt_probs)
 
-        # Select seeds by measured recall at the configured level's FP count
-        # allowance. F1 is only a fallback when class coverage is unavailable.
-        attempt_score = float(attempt_metrics.get("level_budget_recall",
-                              attempt_metrics.get("f1", 0.0)))
+        # Select seeds by the tail band (collimator.tail), PR-AUC breaking ties; F1 only when
+        # class coverage is unavailable.
+        band = attempt_metrics.get("tail_band_recall")
+        attempt_score = (float(band) + 1e-3 * float(attempt_metrics.get("avg_precision", 0.0))
+                         if band is not None else float(attempt_metrics.get("f1", 0.0)))
         seed_search_results.append({
             "seed": attempt_seed,
             "f1": float(attempt_metrics.get("f1", 0.0)),
             "roc_auc": float(attempt_metrics.get("roc_auc", 0.0)),
             "avg_precision": float(attempt_metrics.get("avg_precision", 0.0)),
             "level_budget_recall": float(attempt_metrics.get("level_budget_recall", 0.0)),
+            "tail_band_recall": float(attempt_metrics.get("tail_band_recall") or 0.0),
             "recall_at_50_per_100M": float(attempt_metrics.get("recall_at_50_per_100M", 0.0)),
             "wall_s": float(time.perf_counter() - attempt_started),
             "keyword_selection": getattr(attempt_result, "keyword_selection", {}),
@@ -1660,6 +1666,14 @@ def run_experiment(
             ensemble_threshold,
         )
 
+    # The probabilities the run's metrics describe, kept per row so autocollie can compare this run
+    # with the deployed model on the same files (collimator.tail.paired_bootstrap).
+    if deploy_ensemble:
+        served_probs = ensemble_probs
+    elif all_attempt_probs and winning_idx < len(all_attempt_probs):
+        served_probs = all_attempt_probs[winning_idx]
+    else:
+        served_probs = None
     results = {
         "evaluation_revision": eval_revision,
         "training_partitions": ["train"],
@@ -1740,6 +1754,11 @@ def run_experiment(
             else:
                 export.save_model(result.model, staged / f"model.{ext}")
             cache_identity.write_training_provenance(staged, feature_env=replay_feature_env(results))
+            if served_probs is not None and test_row_ids is not None and len(test_row_ids) == len(served_probs):
+                with open(staged / "holdout_scores.npz", "wb") as handle:
+                    np.savez(handle, row_ids=np.asarray(test_row_ids, dtype=np.int64),
+                             probs=np.asarray(served_probs, dtype=np.float32),
+                             labels=np.asarray(y_test, dtype=np.int8))
             # Publish the result last: it is the marker that all artifacts exist.
             keyed_result_path.unlink(missing_ok=True)
             for name in ("model.txt", "model.json", "model.onnx", "models"):

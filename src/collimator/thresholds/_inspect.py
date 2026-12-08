@@ -22,7 +22,7 @@ from typing import Any
 import numpy as np
 
 from collimator import artifact_features, bundle, cache_identity, data, features
-from collimator.model import load_model, predict_proba
+from collimator.model import load_model, predict_logit
 
 from . import (
     DEFAULT_FP_RATE_RECOMMENDATIONS,
@@ -65,15 +65,15 @@ def _error_rows_for_threshold(
             "sha256": sample.sha256,
             "path": _outermost_sample_path(sample.path),
             "score": sample.score,
-            "probability": float(prob),
+            "logit": float(prob),
             "label": "bad" if int(label) == 1 else "good",
         }
         if int(label) == 0 and prob >= threshold:
             fp_rows.append(row)
         elif int(label) == 1 and prob < threshold:
             fn_rows.append(row)
-    fp_rows.sort(key=lambda row: float(row["probability"]), reverse=True)
-    fn_rows.sort(key=lambda row: float(row["probability"]), reverse=True)
+    fp_rows.sort(key=lambda row: float(row["logit"]), reverse=True)
+    fn_rows.sort(key=lambda row: float(row["logit"]), reverse=True)
     return (
         _outermost_error_rows(fp_rows, limit=top_n),
         _outermost_error_rows(fn_rows, limit=top_n),
@@ -99,7 +99,7 @@ def _score_samples(
         batch_size=batch_size,
     ):
         X_input = features.standardize(X_batch, spec) if spec.standardized else X_batch
-        preds = predict_proba(model, X_input)
+        preds = predict_logit(model, X_input).astype(np.float32)
         pred_batches.append(preds)
         seen += len(y_batch)
     if seen != len(samples):
@@ -171,7 +171,7 @@ def _score_labeled_corpus(
     )
     if cacheable and not refresh_cache and cache_path.exists():
         with np.load(cache_path, allow_pickle=False) as arrays:
-            valid = ("canonical_shas" in arrays.files and "score_identity" in arrays.files
+            valid = ("canonical_shas" in arrays.files and "score_identity" in arrays.files and "logits" in arrays.files
                      and str(arrays["score_identity"]) == identity
                      and int(arrays["corpus_requested_max_id"]) == max_id
                      and (not include_samples or {"sha256", "paths", "scores"} <= set(arrays.files)))
@@ -183,7 +183,7 @@ def _score_labeled_corpus(
                             arrays["row_ids"], arrays["sha256"], arrays["paths"], arrays["scores"],
                             arrays["labels"], arrays["canonical_shas"], strict=True)]
                 log.info("loading verified threshold score cache from %s", cache_path)
-                return samples, arrays["probs"], arrays["labels"].astype(np.float32)
+                return samples, arrays["logits"], arrays["labels"].astype(np.float32)
 
     if cacheable:
         log.info("building threshold score cache at %s", cache_path)
@@ -265,8 +265,7 @@ def _score_labeled_corpus(
         ):
             X_input = features.standardize(X_batch, spec) if spec.standardized else X_batch
             predict_started = time.monotonic()
-            pred_batches.append((model.predict_proba(X_input) if isinstance(model, bundle.Ensemble)
-                                else predict_proba(model, X_input)).astype(np.float32))
+            pred_batches.append(predict_logit(model, X_input).astype(np.float32))  # log-odds (Stage 2)
             predict_sec = time.monotonic() - predict_started
             label_batches.append(y_batch.astype(np.float32))
             scored_samples.extend(
@@ -342,7 +341,7 @@ def _score_labeled_corpus(
         log.info("slowest threshold scoring batches: %s", slow_summary)
     if len(scored_samples) != len(probs) or len(y) != len(probs):
         raise ValueError(f"scored metadata count mismatch: {len(scored_samples)} samples, "
-                         f"{len(probs)} probabilities, {len(y)} labels")
+                         f"{len(probs)} scores, {len(y)} labels")
     # Extraction drops rows hopper deletes mid-pass (features._check_missing_cleave_rows,
     # which also fails a batch on mass loss); a multi-hour full-corpus pass routinely
     # loses one or two. Only an unexplained shortfall beyond that is an error.
@@ -376,7 +375,7 @@ def _score_labeled_corpus(
             score_space=np.asarray("raw"),
             score_partitions=np.asarray(partitions),
             row_ids=np.array([sample.row_id for sample in samples], dtype=np.int64),
-            # Calibration needs IDs, canonical groups, labels and probabilities.
+            # Calibration needs IDs, canonical groups, labels and log-odds scores.
             # Fixed-width Unicode paths pad every row to the longest archive
             # path and can inflate this cache by tens of gigabytes.
             **({
@@ -385,7 +384,7 @@ def _score_labeled_corpus(
                 "scores": np.array([sample.score for sample in samples], dtype=np.int32),
             } if include_samples else {}),
             labels=y.astype(np.int8),
-            probs=probs.astype(np.float32),
+            logits=probs.astype(np.float32),
             canonical_shas=np.array([sample.canonical_sha256 or sample.sha256 for sample in samples]),
             corpus_samples=np.array(len(samples), dtype=np.int64),
             corpus_malware=np.array(int(np.sum(y == 1)), dtype=np.int64),
@@ -569,11 +568,11 @@ def tune_thresholds(
             if level_errors["false_positives"]:
                 print("  top false positives:")
                 for row in level_errors["false_positives"]:
-                    print(f"    {row['probability']:.6f}  {row['sha256'][:16]}  {row['path']}")
+                    print(f"    {row['logit']:.6f}  {row['sha256'][:16]}  {row['path']}")
             if level_errors["false_negatives"]:
                 print("  top false negatives:")
                 for row in level_errors["false_negatives"]:
-                    print(f"    {row['probability']:.6f}  {row['sha256'][:16]}  {row['path']}")
+                    print(f"    {row['logit']:.6f}  {row['sha256'][:16]}  {row['path']}")
         print()
 
     if output_path is not None:
@@ -619,7 +618,7 @@ def show_false_positives(
         and _matches_severity_level(float(prob), basis_level, "hostile")
     ]
     rows = list(raw_rows)
-    rows.sort(key=lambda row: float(row["probability"]), reverse=True)
+    rows.sort(key=lambda row: float(row["logit"]), reverse=True)
     rows = _outermost_error_rows(rows, limit=len(rows))
 
     payload: dict[str, Any] = {
@@ -659,7 +658,7 @@ def show_false_positives(
         print("\n  top false positives:")
         for row in rows[:top_errors]:
             print(
-                f"    {row['probability']:.6f}  H={row['hostile_level'] or '-'} "
+                f"    {row['logit']:.6f}  H={row['hostile_level'] or '-'} "
                 f"score={row['score']:<4} "
                 f"{row['sha256'][:16]}  {row['path']}"
             )
@@ -713,7 +712,7 @@ def show_near_false_positives(
         and _matches_severity_level(float(prob), near_level, "hostile")
     ]
     rows = list(raw_rows)
-    rows.sort(key=lambda row: float(row["probability"]), reverse=True)
+    rows.sort(key=lambda row: float(row["logit"]), reverse=True)
     rows = _outermost_error_rows(rows, limit=len(rows))
 
     payload: dict[str, Any] = {
@@ -763,7 +762,7 @@ def show_near_false_positives(
         print("\n  top near false positives:")
         for row in rows[:top_errors]:
             print(
-                f"    {row['probability']:.6f}  H={row['hostile_level'] or '-'} "
+                f"    {row['logit']:.6f}  H={row['hostile_level'] or '-'} "
                 f"score={row['score']:<4} "
                 f"{row['sha256'][:16]}  {row['path']}"
             )
@@ -810,7 +809,7 @@ def show_false_negatives(
         for sample, prob, label in zip(samples, probs, y, strict=False)
         if int(label) == 1
     ]
-    rows.sort(key=lambda row: float(row["probability"]), reverse=True)
+    rows.sort(key=lambda row: float(row["logit"]), reverse=True)
     rows = _outermost_error_rows(rows, limit=len(rows))
     uncaught = [
         row for row in rows
@@ -842,10 +841,10 @@ def show_false_negatives(
         print(f"  {name}: {counts}")
     print(f"  uncaught by the loosest grid level: {len(uncaught)}")
     if uncaught:
-        print("\n  highest-probability uncaught bad samples:")
+        print("\n  highest-scoring uncaught bad samples:")
         for row in uncaught[:top_errors]:
             print(
-                f"    {row['probability']:.6f}  H=- S=- score={row['score']:<4} "
+                f"    {row['logit']:.6f}  H=- S=- score={row['score']:<4} "
                 f"{row['sha256'][:16]}  {row['path']}"
             )
     else:
@@ -898,7 +897,7 @@ def show_near_false_negatives(
         and _matches_severity_level(float(prob), near_level, "hostile")
     ]
     rows = list(raw_rows)
-    rows.sort(key=lambda row: float(row["probability"]), reverse=True)
+    rows.sort(key=lambda row: float(row["logit"]), reverse=True)
     rows = _outermost_error_rows(rows, limit=len(rows))
 
     payload: dict[str, Any] = {
@@ -934,7 +933,7 @@ def show_near_false_negatives(
         print("\n  top near false negatives:")
         for row in rows[:top_errors]:
             print(
-                f"    {row['probability']:.6f}  H={row['hostile_level'] or '-'} "
+                f"    {row['logit']:.6f}  H={row['hostile_level'] or '-'} "
                 f"score={row['score']:<4} "
                 f"{row['sha256'][:16]}  {row['path']}"
             )

@@ -35,8 +35,8 @@ def test_evaluate_thresholds_at_level_applies_without_search() -> None:
     probs_b = np.clip(0.10 + 0.50 * labels + rng.normal(0, 0.20, size=n), 0.0, 1.0).astype(np.float32)
     indices = np.arange(n, dtype=np.int64)
     route_scores = [
-        {"name": "general", "kind": "general", "indices": indices, "probs": probs_a},
-        {"name": "filetypes/x", "kind": "filetype", "indices": indices, "probs": probs_b},
+        {"name": "general", "kind": "general", "indices": indices, "logits": probs_a},
+        {"name": "filetypes/x", "kind": "filetype", "indices": indices, "logits": probs_b},
     ]
     # Apply thresholds chosen on a hypothetical dev set: a tight one (fewer FPs)
     # and a loose one. Regardless of FP target, the function should compute
@@ -208,8 +208,8 @@ def test_calibrate_one_per_route_quantile_no_search() -> None:
         0.30 + 0.30 * labels + rng.normal(0, 0.10, size=n), 0.0, 1.0,
     ).astype(np.float32)
     route_scores = [
-        {"name": "general", "kind": "general", "indices": indices, "probs": probs_a},
-        {"name": "filetypes/x", "kind": "filetype", "indices": indices, "probs": probs_b},
+        {"name": "general", "kind": "general", "indices": indices, "logits": probs_a},
+        {"name": "filetypes/x", "kind": "filetype", "indices": indices, "logits": probs_b},
     ]
     result = _mod._calibrate_one(  # type: ignore[attr-defined]
         labels, route_scores, target_per_million=10_000.0,
@@ -267,9 +267,9 @@ def _gate_fixture(specialist_probs, *, seed: int = 5):
     ).astype(np.float32)
     return labels, [
         {"name": "general", "kind": "general",
-         "indices": np.arange(n, dtype=np.int64), "probs": probs_g},
+         "indices": np.arange(n, dtype=np.int64), "logits": probs_g},
         {"name": "filetypes/x", "kind": "filetype",
-         "indices": spec_idx, "probs": specialist_probs(labels[spec_idx], rng)},
+         "indices": spec_idx, "logits": specialist_probs(labels[spec_idx], rng)},
     ]
 
 
@@ -332,7 +332,7 @@ def test_admission_gate_never_drops_general() -> None:
     idx = np.arange(n, dtype=np.int64)
     noise = rng.uniform(0.4, 0.6, size=n).astype(np.float32)  # no signal
     route_scores = [
-        {"name": "general", "kind": "general", "indices": idx, "probs": noise},
+        {"name": "general", "kind": "general", "indices": idx, "logits": noise},
     ]
     result = _mod._calibrate_one(  # type: ignore[attr-defined]
         labels, route_scores, target_per_million=1000.0,
@@ -389,13 +389,13 @@ def test_calibrate_one_skips_route_with_too_few_benigns() -> None:
             "name": "general",
             "kind": "general",
             "indices": np.arange(0, n_general, dtype=np.int64),
-            "probs": probs_g,
+            "logits": probs_g,
         },
         {
             "name": "filetypes/specialist",
             "kind": "filetype",
             "indices": np.arange(n_general, n, dtype=np.int64),
-            "probs": probs_s,
+            "logits": probs_s,
         },
     ]
     result = _mod._calibrate_one(  # type: ignore[attr-defined]
@@ -415,7 +415,7 @@ def test_evaluate_thresholds_at_level_skips_missing_route() -> None:
     labels = rng.integers(0, 2, size=n).astype(np.int8)
     probs = np.clip(0.5 + 0.4 * labels + rng.normal(0, 0.1, size=n), 0.0, 1.0).astype(np.float32)
     indices = np.arange(n, dtype=np.int64)
-    route_scores = [{"name": "general", "kind": "general", "indices": indices, "probs": probs}]
+    route_scores = [{"name": "general", "kind": "general", "indices": indices, "logits": probs}]
     # filetypes/missing isn't in route_scores; should not crash.
     result = _mod._evaluate_thresholds_at_level(  # type: ignore[attr-defined]
         labels, route_scores,

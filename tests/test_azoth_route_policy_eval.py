@@ -25,7 +25,7 @@ def test_cli_evaluates_retained_components_in_saved_policy(tmp_path, monkeypatch
              labels=np.array([0, 1, 1]), file_types=np.array(["elf"] * 3),
              file_groups=np.array(["native"] * 3),
              route_names=np.array(["general", route, "filegroups/unrelated"]),
-             scores=np.array([[.1, .1, .1], [.1, .9, .9], [.9, .9, .9]], dtype=np.float32))
+             logits=np.array([[.1, .1, .1], [.1, .9, .9], [.9, .9, .9]], dtype=np.float32))
     output = tmp_path / "eval.json"
     monkeypatch.setattr(sys, "argv", ["evaluate", "--score-table", str(scores),
         "--route-policies", str(policy), "--output-json", str(output),

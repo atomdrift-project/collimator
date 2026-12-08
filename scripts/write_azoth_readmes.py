@@ -1366,6 +1366,115 @@ def _bundle_recall_curve_section(metrics: dict[str, Any], root: Path | None = No
     ]
 
 
+
+_DEPLOYED_DEFAULT_PHRASE = _DEFAULT_LEVEL_PHRASE  # what Scan runs at; differs from the legacy metric's level under the ladder
+
+# Levels set by scripts/azoth_level_ladder.py: L is false positives per 10 million files (LEVEL_PLAN.md).
+LADDER_README_LEVELS = (0, 1, 10, 25, 50, 100, 250, 1000, 2500)
+
+
+def _ladder(root: Path) -> dict[str, Any] | None:
+    path = root / "level_ladder.json"
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _use_ladder_labels(ladder: dict[str, Any]) -> None:
+    """Under the ladder the legacy per-filetype metric keeps its old name, so say which is which."""
+    global _DEFAULT_LEVEL_LABEL, _DEFAULT_LEVEL_PHRASE, _DEPLOYED_DEFAULT_PHRASE
+    default, per = int(ladder.get("default_level") or 0), int(ladder.get("per") or 100_000_000)
+    _DEPLOYED_DEFAULT_PHRASE = f"L{default} (about {default:,} false positives per {per:,} files)"
+    _DEFAULT_LEVEL_LABEL = f"legacy L{DEFAULT_SEVERITY_LEVEL}"
+    _DEFAULT_LEVEL_PHRASE = (f"legacy L{DEFAULT_SEVERITY_LEVEL} (the pre-ladder per-100M budget metric; "
+                             f"see False-positive levels)")
+
+
+def _poisson_interval(k: int) -> tuple[float, float]:
+    from scipy.stats import chi2  # noqa: PLC0415
+    lo = 0.0 if k == 0 else float(chi2.ppf(0.025, 2 * k) / 2)
+    return lo, float(chi2.ppf(0.975, 2 * k + 2) / 2)
+
+
+def _raw_cell(rung: dict[str, Any]) -> str:
+    raw = rung.get("raw_rate")
+    if raw is None:  # a pre-curve ladder report
+        return f"({int(rung.get('events') or 0):,})"
+    return f"{float(raw):,.1f} ({int(rung.get('events') or 0):,})"
+
+
+def _tail_events(ladder: dict[str, Any]) -> str:
+    events = (ladder.get("tail") or {}).get("events")
+    return f"{int(events):,}" if events else "strictest"
+
+
+def _ladder_section(root: Path, ladder: dict[str, Any], eval_data: dict[str, Any]) -> list[str]:
+    per = int(ladder.get("per") or 100_000_000)
+    rungs = {int(r["level"]): r for r in ladder.get("rungs") or []}
+    filetypes = eval_data.get("filetypes") or {}
+    benign = int(eval_data.get("benign") or sum(int(e.get("benign") or 0) for e in filetypes.values()))
+    malware = int(eval_data.get("malware") or sum(int(e.get("malware") or 0) for e in filetypes.values()))
+    default = int(ladder.get("default_level") or 100)
+    lines = [
+        "## False-positive levels",
+        "",
+        f"A level is a false-positive rate: **L{default}** means about {default} benign files flagged per "
+        f"{per:,} scanned (1 in {per // max(default, 1):,}), across the file population. L{default} is the "
+        "default. Levels are continuous: each file gets one real level from a smooth curve fitted on dev held "
+        "out from the policy fit, so any level between the rows below is meaningful and neighbouring levels "
+        "differ. The curve is weighted by each file type's share of the population "
+        f"({100 * float(ladder.get('population_coverage') or 0):.1f}% of it is measurable; the rest is not "
+        "covered by the estimate). The table gives the target, the fitted dev rate at the level's cut beside "
+        "the raw held-out count it smooths, and what the locked test partition measures for the frozen "
+        "decision. Rates are per file, from the model's "
+        "decision alone (rule-based escalation in Scan is not included); an archive is flagged when any member "
+        "is, so packages with many files are flagged more often than one file.",
+        "",
+        f"| Level | Target per {per // 1_000_000}M | Dev fit | Dev raw (events) | Basis | Test per "
+        f"{per // 1_000_000}M, population-weighted | Test FP | Test per {per // 1_000_000}M, corpus mix "
+        "(95% interval) | Test recall |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    weights = ladder.get("weights") or {}
+    for level in LADDER_README_LEVELS:
+        rung = rungs.get(level)
+        rows = [r for r in ((e.get("deployed_or_by_level") or {}).get(f"L{level}_hostile")
+                            for e in filetypes.values()) if r]
+        if rung is None or not rows or not benign:
+            continue
+        fp = sum(int(r.get("fp") or 0) for r in rows)
+        tp = sum(int(r.get("tp") or 0) for r in rows)
+        lo, hi = _poisson_interval(fp)
+        target = "zero known" if level == 0 else f"{level:,}"
+        weighted = 0.0
+        for ft, weight in weights.items():
+            e = filetypes.get(ft) or {}
+            r = (e.get("deployed_or_by_level") or {}).get(f"L{level}_hostile")
+            if r and e.get("benign"):
+                weighted += float(weight) * int(r.get("fp") or 0) / int(e["benign"])
+        weighted_cell = f"{per * weighted:,.0f}" if weights else "n/a"
+        lines.append(
+            f"| L{level} | {target} | {float(rung.get('rate') or 0):,.1f} | {_raw_cell(rung)} | "
+            f"{rung.get('basis')} | {weighted_cell} | {fp:,} | "
+            f"{per * fp / benign:,.0f} ({per * lo / benign:,.0f}-{per * hi / benign:,.0f}) | "
+            f"{_pct(tp / malware if malware else None)} |")
+    lines += [
+        "",
+        "The population-weighted test rate is what a level targets; the corpus-mix rate is the plain count "
+        "over the test partition, whose file-type mix differs from the population's.",
+        "",
+        "Basis: *measured* is the smoothed held-out dev curve; *tail* is the strict end, a generalized Pareto "
+        f"fit to the {_tail_events(ladder)} strictest held-out events, never lighter than exponential, so it "
+        "errs toward caution. The raw column is the unsmoothed held-out rate and its event count; where they "
+        "differ, the raw count is the noisier of the two. Below about L10 the test partition sees too few "
+        "false positives to confirm a rate. See [LEVEL_PLAN.md](https://github.com/atomdrift-project/collimator/blob/main/LEVEL_PLAN.md).",
+        "",
+    ]
+    return lines
+
 def _write_bundle(root: Path) -> None:
     """Bundle README. Lead paragraph, performance table (linked to per-route
     cards), operating points, provenance, limits, sources. No imperatives,
@@ -1375,6 +1484,9 @@ def _write_bundle(root: Path) -> None:
     metrics = _load_per_filetype_metrics(root)
     _warn_if_operating_level_unresolved(metrics)
     eval_data = _load_deployed_eval(root)
+    ladder = _ladder(root)
+    if ladder:
+        _use_ladder_labels(ladder)
     n_eval = eval_data.get("rows") or metrics.get("n_rows_evaluated", 0)
     fit_rows = _int(config.get("fit_rows") or config.get("rows"))
     fit_part = config.get("fit_partition") or "dev"
@@ -1416,24 +1528,26 @@ def _write_bundle(root: Path) -> None:
         f"{_LEVEL_RANGE_LABEL}. Scan reads the hostile threshold at the chosen level "
         "(consumers can label anything firing above the configured critical "
         "level as suspicious if they want a softer tier); the deployed "
-        f"default is {_DEFAULT_LEVEL_PHRASE}. Lower levels tighten the "
+        f"default is {_DEPLOYED_DEFAULT_PHRASE}. Lower levels tighten the "
         "operating point; higher levels loosen it.",
         "",
-        "## False-positive levels",
-        "",
-        "For N benign files, L0 allows zero observed calibration FPs; positive L "
-        "has a continuous allowance `1 + (L - 1) * N / 100_000_000`, rounded down "
-        "for an integer count budget. L1 allows one FP; L25 adds an estimated "
-        "24 FP/100M beyond that initial FP. Components share the final filetype "
-        "decision allowance. These are calibration targets, not guaranteed future "
-        "rates; interpolated or extrapolated estimates and uncertainty are separate "
-        "from observed counts. See the "
-        "[shared level definition](https://github.com/atomdrift-project/collimator/blob/main/LEVELS.md).",
-        "",
-        "Only detection regressions at L0 through L25 (inclusive) can block model "
-        "acceptance. Higher levels remain reportable. Calibration allowances apply "
-        "at every level; empirical test FP overruns do not block installation by default.",
-        "",
+        *(_ladder_section(root, ladder, eval_data) if ladder else [
+            "## False-positive levels",
+            "",
+            "For N benign files, L0 allows zero observed calibration FPs; positive L "
+            "has a continuous allowance `1 + (L - 1) * N / 100_000_000`, rounded down "
+            "for an integer count budget. L1 allows one FP; L25 adds an estimated "
+            "24 FP/100M beyond that initial FP. Components share the final filetype "
+            "decision allowance. These are calibration targets, not guaranteed future "
+            "rates; interpolated or extrapolated estimates and uncertainty are separate "
+            "from observed counts. See the "
+            "[shared level definition](https://github.com/atomdrift-project/collimator/blob/main/LEVELS.md).",
+            "",
+            "Only detection regressions at L0 through L25 (inclusive) can block model "
+            "acceptance. Higher levels remain reportable. Calibration allowances apply "
+            "at every level; empirical test FP overruns do not block installation by default.",
+            "",
+        ]),
         "## Bundle layout",
         "",
         "`config.json` records the deployed thresholds. Each route lives "
@@ -1580,7 +1694,7 @@ def _write_ensemble_card(root: Path) -> None:
         "Litmus reads the per-level thresholds from "
         "`route_policies.json` and assigns severity per file.",
         "",
-        f"Default deploy level: {_DEFAULT_LEVEL_PHRASE} (Scan loads the hostile threshold at "
+        f"Default deploy level: {_DEPLOYED_DEFAULT_PHRASE} (Scan loads the hostile threshold at "
         "that level; any suspicious band is derived consumer-side). Per-route "
         "thresholds and observed FP/100M live in "
         "[route_policies.md](route_policies.md) and each "

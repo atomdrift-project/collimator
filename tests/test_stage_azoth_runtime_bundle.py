@@ -141,3 +141,23 @@ def test_source_linked_staging_requires_the_same_pool_cutoff(tmp_path) -> None:
     with pytest.raises(SystemExit, match="source bundle differs"):
         stage_runtime_bundle(pooled, target, npm_linked_calibration=proof)
     assert bundle.npm_source_linked_files(target, config) == (descriptor, model)
+
+
+def test_a_level_curve_bundle_raises_only_the_spec_version(tmp_path) -> None:
+    from collimator import ladder
+    from scripts.stage_azoth_runtime_bundle import LEVEL_CURVE_SPEC_VERSION
+
+    src = tmp_path / "src_feature_spec.json"
+    raw = b'{\n  "version": 27,\n  "abi_version": 23,\n  "presence_vocab": ["a", "b"],\n  "total_features": 2\n}\n'
+    src.write_bytes(raw)
+    dst = tmp_path / "staged" / "feature_spec.json"
+    _stage_feature_spec(src, dst, min_version=LEVEL_CURVE_SPEC_VERSION)
+    assert dst.read_bytes() == raw.replace(b'"version": 27', b'"version": 28')
+    stamp = json.loads((dst.parent / ladder.SPEC_STAMP_FILE).read_text())
+    assert stamp == {"from": 27, "to": 28, "calibrated_spec_revision": sha256(raw).hexdigest()}
+    assert ladder.calibrated_spec_revision(dst.parent) == sha256(raw).hexdigest()
+    newer = tmp_path / "newer.json"
+    newer.write_bytes(raw.replace(b"27", b"30"))
+    _stage_feature_spec(newer, tmp_path / "n" / "feature_spec.json", min_version=LEVEL_CURVE_SPEC_VERSION)
+    assert (tmp_path / "n" / "feature_spec.json").read_bytes() == newer.read_bytes()
+    assert not (tmp_path / "n" / ladder.SPEC_STAMP_FILE).exists()

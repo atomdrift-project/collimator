@@ -60,8 +60,15 @@ def calibrate_fresh_candidate(stored_scores, fresh_scores, stored_negatives, fre
     return cutoff, agreement
 
 
+def _table(scores: dict) -> dict:
+    """Scores as the float32 score table stores them: cuts here are placed on float32 neighbours
+    (``np.nextafter``), so they must be judged on the same values (``policy.margin`` compares in f64)."""
+    return {route: np.asarray(values, dtype=np.float32) for route, values in scores.items()}
+
+
 def calibrate(snapshots, labels, fit, baseline, pairs):
     """Add one pair with zero incremental calibration FPs in every snapshot."""
+    snapshots = [_table(scores) for scores in snapshots]
     pairs = tuple(pairs)
     if len(snapshots) < 2:
         raise ValueError("provide at least two development score snapshots")
@@ -112,8 +119,10 @@ def calibrate(snapshots, labels, fit, baseline, pairs):
 
 
 def calibrate_fresh(tables, fresh, selected, fresh_flagged, baseline, candidate, partners):
+    tables = [(r, y, _table(scores)) for r, y, scores in tables]
     rows, labels, _ = tables[0]
     fresh_rows, fresh_labels, fresh_scores = fresh
+    fresh_scores = _table(fresh_scores)
     if not np.isin(labels, (0, 1)).all() or not np.isin(fresh_labels, (0, 1)).all():
         raise ValueError("expected binary development labels")
     positions = np.searchsorted(rows, fresh_rows)

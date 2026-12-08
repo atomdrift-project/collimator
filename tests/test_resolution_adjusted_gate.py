@@ -93,7 +93,7 @@ def test_no_benign_evidence_is_explicit():
 
 def test_runtime_fallback_cannot_hide_behind_empty_grid():
     table = {"labels": np.array([0, 0, 1]), "file_types": np.array(["x"] * 3),
-             "route_names": np.array(["general"]), "scores": np.array([[.9, .9, .9]])}
+             "route_names": np.array(["general"]), "logits": np.array([[.9, .9, .9]])}
     config = {"levels": [{"level": 25, "hostile": {
         "target_per_million": .25, "thresholds": {"general": .5}}}]}
     payload = {"routes": {"filetypes/x": {"levels": [{"level": 25,
@@ -120,7 +120,7 @@ def test_filetype_search_generates_one_fp_choice_and_exports_a_budgeted_sweep(mo
     assert any(c["policy"] == "filetype_only_at_fp_1"
                for c in entry["levels"][-1]["hostile"]["candidates"])
     table = {"labels": labels, "file_types": np.array(["x"] * len(labels)),
-             "route_names": np.array(list(scores)), "scores": np.array(list(scores.values()))}
+             "route_names": np.array(list(scores)), "logits": np.array(list(scores.values()))}
     assert not search._swept_budget_errors({"routes": {route: entry}}, config, table)
     assert entry["levels"][-1]["hostile"]["best"]["decision_rule"] == "saved_policy_sweep"
 
@@ -135,7 +135,7 @@ def test_cli_gates_l25_on_test_only_without_resolution_skip(tmp_path, monkeypatc
     # Test: two FPs in three benigns; dev/train have only benign low scores.
     np.savez(tmp_path / "scores.npz", labels=np.zeros(5, dtype=np.int8),
              file_types=np.array(["x"] * 5), route_names=np.array(["general"]),
-             scores=np.array([[.9, .9, .1, .1, .1]], dtype=np.float32),
+             logits=np.array([[.9, .9, .1, .1, .1]], dtype=np.float32),
              sha_bucket=np.array([0, 1, 2, 32, 128]))
     argv = ["gate", "--config", str(tmp_path / "config.json"), "--policy", str(tmp_path / "policy.json"),
             "--score-table", str(tmp_path / "scores.npz"), "--output", str(tmp_path / "report.json"),
@@ -156,7 +156,7 @@ def test_cli_gates_l25_on_test_only_without_resolution_skip(tmp_path, monkeypatc
         (tmp_path / f"{name}.json").write_text(json.dumps(obj))
     np.savez(tmp_path / "scores.npz", labels=np.zeros(5, dtype=np.int8),
              file_types=np.array(["x"] * 5), route_names=np.array(["general"]),
-             scores=np.array([[.9, .1, .1, .1, .1]], dtype=np.float32),
+             logits=np.array([[.9, .1, .1, .1, .1]], dtype=np.float32),
              sha_bucket=np.array([0, 1, 2, 32, 128]))
     assert gate.main() == 0
     report = json.loads((tmp_path / "report.json").read_text())

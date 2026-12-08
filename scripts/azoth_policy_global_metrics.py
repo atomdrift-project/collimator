@@ -275,7 +275,7 @@ def main() -> int:
     labels = score_table["labels"].astype(np.int8)
     file_types = np.asarray([str(value) for value in score_table["file_types"]])
     route_names = [str(value) for value in score_table["route_names"]]
-    scores = score_table["scores"].astype(np.float32)
+    scores = frozen_policy.table_logits(score_table).astype(np.float32)
 
     levels: list[dict[str, Any]] = []
     failed = False

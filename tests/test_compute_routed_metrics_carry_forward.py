@@ -18,7 +18,7 @@ def fixture(tmp_path, levels):
     np.savez(tmp_path / "scores.npz", row_ids=np.arange(4), labels=np.array([1, 0, 1, 0]),
              sha_bucket=np.array([0, 31, 32, 63]), file_types=np.array(["go"] * 4),
              file_groups=np.array(["native"] * 4), route_names=np.array(["general"]),
-             scores=np.array([[.9, .1, .99, .99]], dtype=np.float32))
+             logits=np.array([[.9, .1, .99, .99]], dtype=np.float32))
     return tmp_path / "scores.npz", tmp_path / "route_policies.json"
 
 

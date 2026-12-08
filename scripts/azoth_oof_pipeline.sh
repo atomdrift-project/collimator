@@ -539,11 +539,20 @@ if stage_active 3 || stage_active 6; then
         PARALLEL_CHAINS=0
     fi
 fi
-# Stage 3 (~37 min) finishes long before stage 6 (~84 min), which then had the
-# box alone on half the workers (2026-11-05). Give stage 6 the rest of the
-# scoring budget; the DB fetchers in total stay under postgres's 100 connections.
-# 48 in total, not 64: at 64 (40 here beside stage 3's 24) the 2026-12-02 merge held 170 GiB,
-# against 102 GiB at 24 workers, and the host ran out of memory (global OOM at 05:57).
+# Stages 3 and 6 run one after the other, each with the whole scoring budget. Side by
+# side (2026-12-05) their idle pool workers held ~140 GiB between them, worker admission
+# sat at 0-1 for hours, and stage 3 died of Postgres connection timeouts under 65-78%
+# memory stalls; alone, stage 3 took 66 min at 24 workers (12-06). 48 in total, not 64: at
+# 64 the 2026-12-02 merge held 170 GiB and the host ran out of memory (global OOM at 05:57),
+# and fetch throughput on zip rose almost linearly to 36 workers and fell by a third at 64.
+# AZOTH_OOF_SCORING_CONCURRENT=1 restores the overlap below.
+SCORING_WORKERS=${AZOTH_OOF_SCORING_WORKERS:-48}
+[[ $SCORING_WORKERS =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: AZOTH_OOF_SCORING_WORKERS must be a positive integer"; exit 1; }
+if [[ ${AZOTH_OOF_SCORING_CONCURRENT:-0} != 1 ]] && { stage_active 3 || stage_active 6; }; then
+    PARALLEL_CHAINS=0
+    unsplit_resources
+    PAR_ARGS=("WORKERS=$SCORING_WORKERS")
+fi
 STAGE6_ARGS=("${PAR_ARGS[@]}")
 if [[ "$PARALLEL_CHAINS" = "1" ]] && stage_active 3; then
     # The pool is sized for the whole budget and each process shares it by the live share
@@ -551,7 +560,7 @@ if [[ "$PARALLEL_CHAINS" = "1" ]] && stage_active 3; then
     # it once stage 3 releases the share. A fixed split left 24 of 48 slots idle for the
     # last 2.5 h of the 2026-12-02 merge. Measured on zip (40k rows), fetch throughput rose
     # almost linearly to 36 workers and fell by a third at 64, so 48 is the ceiling, not more.
-    STAGE6_WORKERS=${AZOTH_OOF_SCORING_WORKERS:-48}
+    STAGE6_WORKERS=$SCORING_WORKERS
     (( STAGE6_WORKERS < CHAIN_WORKERS )) && STAGE6_WORKERS=$CHAIN_WORKERS
     STAGE6_ARGS=("WORKERS=$STAGE6_WORKERS" "COLLIMATOR_SPLIT_WORKERS_BY_SHARES=1")
 fi

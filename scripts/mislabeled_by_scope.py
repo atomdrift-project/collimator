@@ -30,6 +30,15 @@ comma-separated list; rows are deduped by row_id across scopes and the
                 Uses the threshold from that route's home filetype
                 policy (e.g. ``filetypes/jpeg``) at (level, severity).
 
+Ranks:
+  margin      — (default) by margin, as above.
+  population  — false positives only, ensemble scope: by each benign file's share of the population-weighted
+                false-positive rate across the strict levels (``--band``, default L100/L250/L500/L1000 per 100M
+                under LEVEL_PLAN.md's ladder). A file's weight is its filetype's population share divided by
+                the filetype's benign count, so a javascript FP outranks an rtf FP that fires at the same
+                level; files firing at stricter levels count at more band levels. Ties break toward the
+                strictest first-firing level, then margin. Used by ``make triage-population``.
+
 Common combined-pool invocation:
   --scope ensemble,specialists,filegroups
 This unions errors visible to each of the three deploy-relevant scopes
@@ -54,6 +63,7 @@ _SRC = Path(__file__).resolve().parent.parent / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 from collimator import policy as frozen_policy  # noqa: E402
+from collimator.logodds import expit  # noqa: E402
 from collimator.thresholds import DEFAULT_SEVERITY_LEVEL  # noqa: E402
 
 
@@ -141,8 +151,8 @@ def _per_filetype_thresholds(
                         ts = cand["thresholds"]
                         break
             for route, threshold in ts.items():
-                if threshold is not None and 0 <= np.float32(threshold) <= 1:
-                    cuts[route] = min(cuts.get(route, float("inf")), float(np.float32(threshold)))
+                if threshold is not None:
+                    cuts[route] = min(cuts.get(route, float("inf")), float(threshold))
         if cuts:
             out[ft] = cuts
     return out
@@ -152,16 +162,15 @@ def _ensemble_margins(
     scores: dict[str, np.ndarray], levels: list[dict[str, Any]],
     level: int, size: int, severity: str,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Return serving margins and the winning rule's display score/cut.
+    """Return serving margins and the winning rule's score and cut, both log-odds.
 
-    A blend is reported as an aggregate, rather than attributing its verdict
-    to an unrelated component OR surrogate. Classification uses the shared
-    float32 policy margin; reconstructed blend probabilities are display only.
+    A blend is reported as an aggregate (its combined log-odds), rather than attributing its verdict
+    to an unrelated component OR surrogate. Classification uses the shared log-odds policy margin.
     """
     margins = frozen_policy.swept_margin(scores, levels, level, size, severity=severity)
     names = np.full(size, "", dtype=object)
-    probabilities = np.full(size, np.nan, dtype=np.float32)
-    thresholds = np.full(size, np.nan, dtype=np.float32)
+    logits = np.full(size, np.nan, dtype=np.float64)
+    thresholds = np.full(size, np.nan, dtype=np.float64)
     pending = np.isfinite(margins)
     for item in sorted(levels, key=lambda value: int(value["level"])):
         if int(item["level"]) > level:
@@ -172,25 +181,23 @@ def _ensemble_margins(
         if blend:
             distance = frozen_policy.margin(scores, decision, size)
             chosen = pending & np.isfinite(distance) & (distance == margins)
-            cut = np.float32(blend["threshold"])
             names[chosen] = "ensemble:blend"
-            probabilities[chosen] = np.clip(distance[chosen] + cut, 0, 1)
-            thresholds[chosen] = cut
+            logits[chosen] = frozen_policy.blend_logit(scores, blend, size)[chosen]
+            thresholds[chosen] = blend["threshold"]
             pending[chosen] = False
         else:
             for route, threshold in (decision.get("thresholds") or {}).items():
-                if route not in scores or threshold is None or not 0 <= np.float32(threshold) <= 1:
+                if route not in scores or threshold is None:
                     continue
-                p = np.asarray(scores[route], dtype=np.float32)
-                cut = np.float32(threshold)
-                chosen = pending & np.isfinite(p) & ((p - cut) == margins)
+                distance = frozen_policy.margin(scores, {"thresholds": {route: threshold}}, size)
+                chosen = pending & np.isfinite(distance) & (distance == margins)
                 names[chosen] = route
-                probabilities[chosen] = p[chosen]
-                thresholds[chosen] = cut
+                logits[chosen] = np.asarray(scores[route])[chosen]
+                thresholds[chosen] = threshold
                 pending[chosen] = False
     if pending.any():
         raise ValueError("Unable to identify a finite ensemble decision")
-    return margins, names, probabilities, thresholds
+    return margins, names, logits, thresholds
 
 
 def _global_min_thresholds(per_ft: dict[str, dict[str, float]]) -> dict[str, float]:
@@ -311,6 +318,20 @@ def main() -> None:
         help="Skip the first N ranked rows before taking --top-errors. Use to "
              "page past samples you've already reviewed.",
     )
+    p.add_argument(
+        "--rank", choices=["margin", "population"], default="margin",
+        help="margin (default) or population: false positives by share of the population-weighted "
+             "false-positive rate across --band (needs --population-mix and the ensemble scope).",
+    )
+    p.add_argument(
+        "--population-mix", type=Path,
+        help="File-type counts of the file population (population_mix.json from azoth_level_ladder.py, "
+             "or a plain {filetype: count} object).",
+    )
+    p.add_argument(
+        "--band", default="100,250,500,1000",
+        help="Levels whose population false-positive rate --rank population ranks by (default 10,25,50,100).",
+    )
     p.add_argument("--output", required=True, type=Path)
     p.add_argument(
         "--db",
@@ -320,6 +341,20 @@ def main() -> None:
     args = p.parse_args()
     if args.level < 0:
         p.error("--level must be nonnegative")
+    band: tuple[int, ...] = ()
+    if args.rank == "population":
+        if args.kind != "false-positives":
+            p.error("--rank population ranks false positives only")
+        if "ensemble" not in [s.strip() for s in str(args.scope).split(",")]:
+            p.error("--rank population needs the ensemble scope (the deployed decision)")
+        if not args.population_mix or not args.population_mix.is_file():
+            p.error("--rank population needs --population-mix (population_mix.json)")
+        try:
+            band = tuple(sorted(int(x) for x in args.band.split(",") if x.strip()))
+        except ValueError:
+            p.error("--band must be comma-separated levels")
+        if not band:
+            p.error("--band names no level")
 
     raw_scopes = [s.strip() for s in str(args.scope).split(",") if s.strip()]
     if not raw_scopes:
@@ -351,7 +386,7 @@ def main() -> None:
     unknown = set(selected_filetypes) - set(map(str, np.unique(file_types)))
     if unknown:
         p.error(f"unknown filetypes in score table: {', '.join(sorted(unknown))}")
-    scores: np.ndarray = table["scores"]  # (R, N)
+    scores: np.ndarray = frozen_policy.table_logits(table)  # (R, N)
     if selected_filetypes:
         keep = np.isin(file_types, selected_filetypes)
         row_ids, labels, file_types = row_ids[keep], labels[keep], file_types[keep]
@@ -388,6 +423,16 @@ def main() -> None:
     #   }
     agg: dict[int, dict[str, Any]] = {}
     unique_fts = np.unique(file_types[target_mask])
+    weight_per_100m: dict[str, float] = {}
+    if args.rank == "population":
+        mix = json.loads(args.population_mix.read_text())
+        mix = mix.get("counts", mix)
+        total = float(sum(mix.values())) or 1.0
+        benign_counts = dict(zip(*np.unique(file_types[labels == 0], return_counts=True), strict=True))
+        for ft in unique_fts:
+            n = int(benign_counts.get(ft, 0))
+            # One benign file's share of the population false-positive rate, per 10 million files.
+            weight_per_100m[str(ft)] = 1e8 * float(mix.get(str(ft), 0)) / total / n if n else 0.0
 
     for raw_scope, canon_scope, explicit_route in scope_specs:
         scope_flagged = 0
@@ -410,9 +455,9 @@ def main() -> None:
                 contributing.append((ridx, route_name, t))
             if not contributing and canon_scope != "ensemble":
                 continue
-            # margin per row: max(score - threshold) across contributing routes.
-            # NaN scores (route didn't run / not applicable to this filetype)
-            # are excluded — they contribute neither a hit nor a deficit.
+            # margin per row: the largest log-odds margin over contributing routes, in f64, as the
+            # ensemble scope and Scan decide (``policy.margin``). NaN scores (route didn't run / not
+            # applicable to this filetype) contribute neither a hit nor a deficit.
             if canon_scope == "ensemble":
                 local = {name: scores[index, ft_row_indices] for name, index in r_idx.items()}
                 levels = frozen_policy.routing_levels(
@@ -422,15 +467,17 @@ def main() -> None:
                     local, levels, args.level, len(ft_row_indices), args.severity,
                 )
                 any_finite = np.isfinite(margins)
+                first_level, _ = frozen_policy.first_firing_level(
+                    local, levels, len(ft_row_indices), args.level, severity=args.severity,
+                )
             else:
-                margins = np.full(ft_row_indices.shape, -np.inf, dtype=np.float32)
+                margins = np.full(ft_row_indices.shape, -np.inf, dtype=np.float64)
                 any_finite = np.zeros(ft_row_indices.shape, dtype=bool)
-                for ridx, _, t in contributing:
-                    row_scores = scores[ridx, ft_row_indices].astype(np.float32)
-                    finite = np.isfinite(row_scores)
-                    delta = np.where(finite, row_scores - np.float32(t), -np.inf)
-                    margins = np.where(finite & (delta > margins), delta, margins)
-                    any_finite |= finite
+                for ridx, route_name, t in contributing:
+                    row_scores = scores[ridx, ft_row_indices]
+                    any_finite |= np.isfinite(row_scores)
+                    np.maximum(margins, frozen_policy.margin(
+                        {route_name: row_scores}, {"thresholds": {route_name: t}}, len(row_scores)), out=margins)
             # no_cutoff: rank EVERY routable row by margin, ignore the
             # threshold-sign gate. The level then only sets the reference
             # the margin is measured against — it no longer decides
@@ -457,24 +504,29 @@ def main() -> None:
                     ))
                 elif is_fp and not no_cutoff:
                     for ridx, route_name, t in contributing:
-                        s = float(np.float32(scores[ridx, row_i]))
-                        if np.isfinite(s) and s >= t:
+                        s = float(scores[ridx, row_i])
+                        if np.isfinite(s) and frozen_policy.margin(
+                                {route_name: np.array([s])}, {"thresholds": {route_name: t}}, 1)[0] >= 0:
                             row_trigs.append((route_name, s, t))
                 else:
                     # FN, or no_cutoff FP: record every contributing route so
                     # the headline reflects the max-score route even when no
                     # route crossed its threshold.
                     for ridx, route_name, t in contributing:
-                        s = float(np.float32(scores[ridx, row_i]))
+                        s = float(scores[ridx, row_i])
                         if np.isfinite(s):
                             row_trigs.append((route_name, s, t))
                 entry = agg.get(row_i)
+                if canon_scope == "ensemble":
+                    fired_at = int(first_level[pos])
+                    fired_at = fired_at if fired_at != np.iinfo(np.int64).max else -1
                 if entry is None:
                     agg[row_i] = {
                         "margin": margin,
                         "scopes": {raw_scope},
                         "scope_margins": {raw_scope: margin},
                         "trigs": {(r, s, t) for r, s, t in row_trigs},
+                        "first_level": fired_at if canon_scope == "ensemble" else -1,
                     }
                 else:
                     if is_fp:
@@ -484,6 +536,8 @@ def main() -> None:
                     entry["scopes"].add(raw_scope)
                     entry["scope_margins"][raw_scope] = margin
                     entry["trigs"].update((r, s, t) for r, s, t in row_trigs)
+                    if canon_scope == "ensemble":
+                        entry["first_level"] = fired_at
                 scope_flagged += 1
         print(
             f"  scope={raw_scope}: flagged {scope_flagged:,} row-hits "
@@ -493,7 +547,17 @@ def main() -> None:
 
     # Flatten and sort. FPs: largest margin first. FNs: smallest first.
     flat = [(entry["margin"], row_i, entry) for row_i, entry in agg.items()]
-    flat.sort(key=lambda x: -x[0] if is_fp else x[0])
+    if args.rank == "population":
+        for _, row_i, entry in flat:
+            fired = entry.get("first_level", -1)
+            levels_hit = sum(1 for level in band if 0 <= fired <= level)
+            entry["weight_per_100M"] = weight_per_100m.get(str(file_types[row_i]), 0.0)
+            entry["band_impact_per_100M"] = entry["weight_per_100M"] * levels_hit / len(band)
+        big = np.iinfo(np.int64).max
+        flat.sort(key=lambda x: (-x[2]["band_impact_per_100M"],
+                                 x[2]["first_level"] if x[2]["first_level"] >= 0 else big, -x[0]))
+    else:
+        flat.sort(key=lambda x: -x[0] if is_fp else x[0])
     skip = max(0, int(args.skip))
     flat = flat[skip:]
     if args.per_filetype_top and args.per_filetype_top > 0:
@@ -550,7 +614,8 @@ def main() -> None:
             "current_label": current_label,
             "hopper_skip": hopper_skip,
             "filetype": str(file_types[row_i]),
-            "probability": headline[1] if headline else 0.0,
+            "probability": float(expit(headline[1])) if headline else 0.0,  # display
+            "logit": headline[1] if headline else None,
             "margin": margin,
             "scope": args.scope,
             "scopes_flagged": sorted(entry["scopes"]),
@@ -558,6 +623,9 @@ def main() -> None:
             "level": args.level,
             "severity": args.severity,
             "headline_route": headline[0] if headline else "",
+            "first_level": entry.get("first_level", -1),
+            **({"weight_per_100M": entry["weight_per_100M"], "band_impact_per_100M": entry["band_impact_per_100M"]}
+               if "band_impact_per_100M" in entry else {}),
             "routes": [
                 {"route": r, "score": s, "threshold": t} for (r, s, t) in trigs
             ],
@@ -582,6 +650,8 @@ def main() -> None:
         "level": args.level,
         "severity": args.severity,
         "filetypes": selected_filetypes or None,
+        "rank": args.rank,
+        "band": list(band) or None,
         "raw_count": len(flat),
         "skip": skip,
     }

@@ -115,6 +115,8 @@ def test_growth_is_booked_to_the_pools_mean_not_its_largest_worker(monkeypatch):
     assert memory.typical_gb == pytest.approx(target) and memory.workers == 11
     # Settled workers are booked together up to the target; the new one on its own.
     assert memory.growth_gb == pytest.approx((10 * target - 11.0) + (target - 0.2))
+    assert memory.growth_by_worker == pytest.approx(
+        sorted((max(0.0, target - gb) for gb in sizes.values()), reverse=True))
 
 
 def test_existing_idle_workers_are_not_booked_a_second_time(run):
@@ -151,3 +153,84 @@ def test_passes_over_one_pool_share_a_booking_and_what_they_learned(monkeypatch)
     third.estimate(other)
     assert first.key == second.key != third.key
     assert second.mean_peak == 1.5 and third.mean_peak == 0.0
+
+
+def _idle_pool(headroom_pool, gaps, *, running, key, workers=24, **kw):
+    """A pool whose processes exist already, each able to grow by ``gaps``."""
+    return features.clamp_workers_to_available_ram(
+        workers, allow_zero=True, running=running, per_worker_gb=2.0, growth_gb=sum(gaps),
+        existing_workers=len(gaps), new_worker_gb=1.5, growth_by_worker=sorted(gaps, reverse=True),
+        ledger_key=key, **kw)
+
+
+def test_idle_workers_do_not_reserve_growth_they_cannot_take(run):
+    headroom, directory = run
+    headroom["gb"] = 8.0
+    gaps = [0.4] * 24                          # 9.6 GiB if every process grew at once
+    assert _idle_pool(headroom, gaps, running=1, key="a") == 20    # 20 x 0.4 fits in 8
+    recorded = json.loads((directory / "extraction.json").read_text())
+    assert [round(entry["gb"], 1) for entry in recorded.values()] == [8.0]
+
+
+def test_pools_with_idle_workers_do_not_starve_each_other(run):
+    """2026-12-05 08:28: 24 GiB free, 28 GiB booked for mostly idle workers, every pool at zero."""
+    headroom, directory = run
+    headroom["gb"] = 24.0
+    pools = {"fold": [0.37] * 24, "pe": [0.46] * 18, "tar": [0.23] * 12, "zip": [0.40] * 18}
+    for name, gaps in pools.items():           # each has already booked all of its growth
+        features.clamp_workers_to_available_ram(
+            len(gaps), allow_zero=True, running=1, per_worker_gb=2.0, growth_gb=sum(gaps),
+            existing_workers=len(gaps), new_worker_gb=1.5, ledger_key=name)
+    assert sum(map(sum, pools.values())) > 24.0
+    admitted = {name: _idle_pool(headroom, gaps, running=1, key=name, workers=len(gaps))
+                for name, gaps in pools.items()}
+    assert all(count >= 4 for count in admitted.values()), admitted
+    booked = json.loads((directory / "extraction.json").read_text())
+    assert sum(entry["gb"] for entry in booked.values()) <= 24.0 + 1e-6
+
+
+def test_a_task_beyond_the_existing_processes_costs_a_whole_worker(run):
+    headroom, _ = run
+    headroom["gb"] = 6.0
+    # Four processes can grow 0.5 each (2 GiB); the other 4 GiB holds two new ones at 1.5.
+    assert _idle_pool(headroom, [0.5] * 4, running=4, key="a") == 6
+
+
+def test_with_nothing_free_a_pool_never_starts_more_than_it_runs(run):
+    headroom, _ = run
+    headroom["gb"] = 0.0
+    assert _idle_pool(headroom, [0.0] * 24, running=3, key="a") == 3
+    assert _idle_pool(headroom, [0.4] * 24, running=3, key="b") == 0
+
+
+def test_a_pool_that_no_longer_fits_sheds_running_tasks(run):
+    headroom, _ = run
+    headroom["gb"] = 1.0
+    assert _idle_pool(headroom, [0.5] * 10, running=8, key="a") == 2
+
+
+def test_a_new_pool_books_under_the_same_name_before_and_after_its_workers_start(monkeypatch):
+    class Pool:
+        _processes = {}
+
+    pool, memory = Pool(), features._ObservedWorkerMemory()
+    monkeypatch.setattr(features, "_worker_anon_gb", lambda pid: 1.0)
+    memory.estimate(pool)
+    before = memory.key
+    pool._processes = {1: None}
+    memory.estimate(pool)
+    assert memory.key == before
+
+
+def test_a_pool_whose_idle_workers_hold_the_memory_still_runs_one_task(monkeypatch, tmp_path):
+    monkeypatch.setenv("COLLIMATOR_FIT_RESOURCE_DIR", str(tmp_path))
+    monkeypatch.setattr(features, "ram_headroom_gb", lambda reserve: 0.0)
+    memory = features._ObservedWorkerMemory()
+    memory.workers, memory.typical_gb, memory.growth_gb = 36, 5.0, 40.0
+    memory.growth_by_worker = [2.0] * 36
+    memory.key = "pool-test"
+    got = features._admitted_workers(48, None, running=0, per_worker=5.0, held=3.0,
+                                     log_budget=False, memory=memory)
+    assert got == 1
+    assert features._admitted_workers(48, None, running=2, per_worker=5.0, held=3.0,
+                                      log_budget=False, memory=memory) == 0

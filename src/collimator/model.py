@@ -301,11 +301,19 @@ class OnnxModel:
 
     def __init__(self, session: Any, input_name: str, *,
                  input_columns: np.ndarray | None = None,
-                 original_features: int | None = None) -> None:
+                 original_features: int | None = None,
+                 raw_margin: bool = False) -> None:
         self._session = session
         self._input_name = input_name
         self._input_columns = input_columns
         self._original_features = original_features
+        # True when the session's sigmoid post-transform was removed at load: its second output column
+        # is then the raw margin z (log-odds), and probabilities are derived from it in float64.
+        self._raw_margin = raw_margin
+
+    @property
+    def raw_margin(self) -> bool:
+        return self._raw_margin
 
     def shares_input_layout(self, other: OnnxModel) -> bool:
         return (self._original_features == other._original_features
@@ -321,13 +329,45 @@ class OnnxModel:
         self.validate_input(X)
         return X if self._input_columns is None else X[:, self._input_columns]
 
-    def _predict_dense(self, chunk: np.ndarray) -> np.ndarray:
-        """Run one already-projected, bounded dense batch."""
+    def _run_dense(self, chunk: np.ndarray) -> np.ndarray:
         outputs = self._session.run(None, {self._input_name: chunk})
-        probs = outputs[1]
-        if probs.ndim != 2 or probs.shape != (len(chunk), 2):
-            raise ValueError(f'unexpected ONNX output shape: {probs.shape}; expected (n, 2) probabilities')
-        return probs
+        values = outputs[1]
+        if values.ndim != 2 or values.shape != (len(chunk), 2):
+            raise ValueError(f'unexpected ONNX output shape: {values.shape}; expected (n, 2)')
+        return values
+
+    def _logit_dense(self, chunk: np.ndarray) -> np.ndarray:
+        """Log-odds (float64) for one already-projected, bounded dense batch."""
+        values = self._run_dense(chunk)
+        if self._raw_margin:
+            return values[:, 1].astype(np.float64)
+        from collimator.logodds import logit  # noqa: PLC0415
+        return logit(values[:, 1])
+
+    def _predict_dense(self, chunk: np.ndarray) -> np.ndarray:
+        """Probabilities, shape (n, 2), for one already-projected, bounded dense batch."""
+        values = self._run_dense(chunk)
+        if not self._raw_margin:
+            return values
+        from collimator.logodds import expit  # noqa: PLC0415
+        positive = expit(values[:, 1])
+        return np.stack([1.0 - positive, positive], axis=1).astype(np.float32)
+
+    def predict_logit(self, X: Any) -> np.ndarray:
+        """Positive-class log-odds in float64, batched like ``predict_proba``."""
+        import scipy.sparse as sp  # noqa: PLC0415 — optional dep
+
+        n_rows = X.shape[0]
+        self.validate_input(X)
+        out = np.empty(n_rows, dtype=np.float64)
+        chunk_rows = self.dense_chunk_rows(X.shape[1])
+        for start in range(0, n_rows, chunk_rows):
+            end = min(start + chunk_rows, n_rows)
+            chunk = self.project_input(X[start:end])
+            if sp.issparse(chunk):
+                chunk = chunk.toarray()
+            out[start:end] = self._logit_dense(np.ascontiguousarray(chunk, dtype=np.float32))
+        return out
 
     def predict_proba(self, X: Any) -> np.ndarray:
         """Returns shape (n_samples, 2) probabilities for parity with
@@ -380,12 +420,38 @@ def load_onnx_models(paths: list[Path]) -> list[OnnxModel]:
     options.add_session_config_entry('session.inter_op.allow_spinning', '0')
     members = []
     for path, payload in zip(paths, payloads, strict=True):
+        payload, raw = _raw_margin_payload(payload)
         session = ort.InferenceSession(payload, options, providers=['CPUExecutionProvider'])
         inputs = session.get_inputs()
         if not inputs:
             raise ValueError(f'ONNX model {path} has no inputs')
-        members.append(OnnxModel(session, inputs[0].name, input_columns=columns, original_features=width))
+        members.append(OnnxModel(session, inputs[0].name, input_columns=columns, original_features=width,
+                                 raw_margin=raw))
     return members
+
+
+def _raw_margin_payload(payload: str | bytes) -> tuple[str | bytes, bool]:
+    """The model with its binary TreeEnsembleClassifier's LOGISTIC post-transform removed.
+
+    onnxruntime then emits ``[-z, z]`` in place of ``[1 - p, p]`` (checked against the shipped bundle,
+    LEVEL_PLAN.md log 2026-12-07), so scores keep full precision in log-odds. Any other graph is returned
+    unchanged, and its log-odds are derived from its probabilities.
+    """
+    try:
+        import onnx  # noqa: PLC0415
+    except ImportError:
+        return payload, False
+    model = onnx.load_from_string(payload) if isinstance(payload, bytes) else onnx.load(payload)
+    trees = [n for n in model.graph.node if n.op_type == 'TreeEnsembleClassifier']
+    if len(trees) != 1:
+        return payload, False
+    attrs = {a.name: a for a in trees[0].attribute}
+    labels = attrs.get('classlabels_int64s')
+    if (attrs.get('post_transform') is None or attrs['post_transform'].s != b'LOGISTIC'
+            or labels is None or list(labels.ints) != [0, 1]):
+        return payload, False
+    attrs['post_transform'].s = b'NONE'
+    return model.SerializeToString(), True
 
 
 def load_model(model_path: Path) -> Any:
@@ -403,6 +469,25 @@ def load_model(model_path: Path) -> Any:
             return lgb.Booster(model_file=path_str)
         except Exception:
             raise xgb_exc
+
+
+def predict_logit(model: Any, X: np.ndarray) -> np.ndarray:
+    """Malware log-odds (float64) for each sample: the raw margin where the model exposes one."""
+    own = getattr(model, "predict_logit", None)
+    if callable(own):  # OnnxModel, bundle.Ensemble
+        return np.asarray(own(X), dtype=np.float64).reshape(-1)
+    module = model.__class__.__module__
+    if module.startswith("lightgbm"):
+        best_iteration = getattr(model, "best_iteration_", None)
+        kwargs = {"num_iteration": best_iteration} if best_iteration else {}
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="X does not have valid feature names.*")
+            margins = model.predict(X, raw_score=True, **kwargs)
+        return np.asarray(margins, dtype=np.float64).reshape(-1)
+    if module.startswith("xgboost"):
+        return np.asarray(model.predict(X, output_margin=True), dtype=np.float64).reshape(-1)
+    from collimator.logodds import logit  # noqa: PLC0415
+    return logit(predict_proba(model, X))
 
 
 def predict_proba(model: Any, X: np.ndarray) -> np.ndarray:

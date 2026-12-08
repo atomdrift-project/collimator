@@ -40,7 +40,7 @@ def test_scoped_update_never_scores_general_or_train_and_preserves_other_routes(
            'sha_bucket':np.array([0,32,0,32,64,64]), 'file_types':np.array(['foo','foo','bar','bar','foo','bar']),
            'file_groups':np.array(['source']*6), 'route_names':np.array(['general',candidate_route,'filetypes/bar']),
            'route_kinds':np.array(['general',candidate_kind,'filetype']), 'score_space':np.array('raw'),
-           'scores':np.array([[.1,.2,.3,.4,.5,.6],[.2,.3,np.nan,np.nan,.7,np.nan],[np.nan,np.nan,.8,.9,np.nan,.2]],dtype=np.float32)}
+           'logits':np.array([[.1,.2,.3,.4,.5,.6],[.2,.3,np.nan,np.nan,.7,np.nan],[np.nan,np.nan,.8,.9,np.nan,.2]],dtype=np.float32)}
     scores=tmp_path/'scores.npz';np.savez(scores,**table)
     config={'score_table_hash':refresh.digest(scores), 'filetype_to_group':{'foo':'source','bar':'source'},
         'models':[{'route':r} for r in table['route_names']], 'levels':[{'level':25,'hostile':{'target_per_million':.25,
@@ -86,8 +86,8 @@ def test_scoped_update_never_scores_general_or_train_and_preserves_other_routes(
     new_policy=json.loads((output/'runtime/route_policies.json').read_text())
     assert new_policy['routes']['filetypes/bar']==policies['routes']['filetypes/bar']
     with np.load(output/'scores.npz') as result:
-        np.testing.assert_array_equal(result['scores'][0],table['scores'][0,:4])
-        np.testing.assert_array_equal(result['scores'][2],table['scores'][2,:4])
+        np.testing.assert_array_equal(result['logits'][0],table['logits'][0,:4])
+        np.testing.assert_array_equal(result['logits'][2],table['logits'][2,:4])
         assert result['row_ids'].tolist()==[1,2,3,4]
     (output/'runtime/general/model.onnx').write_bytes(b'changed')
     with pytest.raises(AssertionError):

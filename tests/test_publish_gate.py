@@ -1,4 +1,4 @@
-"""The publish gate ships a bundle that is better overall at L0 and L25."""
+"""The publish gate ships a bundle that is better overall at the judged levels (L0 and L25 here)."""
 import importlib.util
 import json
 import sys
@@ -41,7 +41,8 @@ def run_gate(tmp_path, monkeypatch, staged, deployed):
         folder.mkdir(exist_ok=True)
         if value is not None:
             (folder / 'route_policy_eval_oof.json').write_text(json.dumps(value))
-    return gate.main(['--staged', str(tmp_path / 'staged'), '--deployed', str(tmp_path / 'deployed')])
+    return gate.main(['--staged', str(tmp_path / 'staged'), '--deployed', str(tmp_path / 'deployed'),
+                      '--levels', '0,25'])
 
 
 BASE = {'pe': {0: (30_000, 100), 25: (40_000, 400)}, 'zip': {0: (20_000, 100), 25: (35_000, 400)}}
@@ -152,3 +153,80 @@ def test_models_that_moved_are_listed_but_do_not_decide(tmp_path, monkeypatch, c
     assert 'filetypes/pe' in better.split('models that got better')[1]
     assert 'filetypes/zip' in worse
     assert 'general' not in out.split('models that got better')[1]  # unmoved
+
+
+# Stricter levels: half the FPs at L0 and L25, less recall there, more at L1000.
+STRICT = {
+    'pe': {0: (28_000, 50), 25: (39_000, 200), 1_000: (41_500, 400)},
+    'zip': {0: (20_000, 50), 25: (35_000, 200), 1_000: (35_500, 400)},
+}
+
+
+def test_stricter_levels_that_catch_more_at_matched_fps_ship(tmp_path, monkeypatch, capsys):
+    # L0: deployed 50,000 at 200 FP; staged 59,000 at 400, 48,000 at 100 -> 59,000 at <= 200 (L25).
+    # L25: deployed 75,000 at 800 FP; staged 77,000 at 800 (L1000) -> +2pp.
+    assert run_gate(tmp_path, monkeypatch, report(STRICT), report(BASE)) == 0
+    out = capsys.readouterr().out
+    assert 'PASS: better at matched FPs' in out
+    assert 'Ships stricter levels than deployed: L0 recall -2.00pp, FP 200 → 100' in out
+
+
+def test_matched_fps_interpolate_between_levels(tmp_path, monkeypatch, capsys):
+    # Staged reaches 200 FP only halfway between L0 (100 FP) and L25 (300 FP).
+    staged = {
+        'pe': {0: (28_000, 50), 25: (32_000, 150), 1_000: (41_500, 400)},
+        'zip': {0: (20_000, 50), 25: (22_000, 150), 1_000: (35_500, 400)},
+    }
+    run_gate(tmp_path, monkeypatch, report(staged), report(BASE))
+    # (48,000 + 54,000) / 2 = 51,000 of 100,000 at 200 FP.
+    assert 'L0   recall  50.00% →  51.00% (+1.00pp)   at ≤ 200 FP' in capsys.readouterr().out
+
+
+def test_stricter_levels_that_catch_less_at_matched_fps_do_not_ship(tmp_path, monkeypatch, capsys):
+    staged = {k: {**v, 1_000: (v[25][0], 400)} for k, v in STRICT.items()}  # nothing more past L25
+    assert run_gate(tmp_path, monkeypatch, report(staged), report(BASE)) == 1
+    out = capsys.readouterr().out
+    assert 'L25 recall fell 1.00pp' in out
+    assert 'L25 recall at matched FPs fell 1.00pp' in out
+
+
+def test_matched_fps_never_excuse_more_false_positives(tmp_path, monkeypatch, capsys):
+    staged = changed(L25=(42_000, 600), L1000=(43_000, 600))
+    assert run_gate(tmp_path, monkeypatch, report(staged), report(BASE)) == 1
+    assert 'L25 FPs rose 800 → 1,000' in capsys.readouterr().out
+
+
+BAND = {100: (30_000, 20), 250: (40_000, 50), 500: (50_000, 100), 1000: (60_000, 200),
+        2500: (70_000, 500), 10000: (80_000, 2_000)}  # per 100M
+
+
+def default_gate(tmp_path, monkeypatch, staged, ladder=None):
+    monkeypatch.delenv('AZOTH_ALLOW_REGRESSION', raising=False)
+    for name, value in [('staged', staged), ('deployed', {'pe': BAND})]:
+        (tmp_path / name).mkdir()
+        (tmp_path / name / 'route_policy_eval_oof.json').write_text(json.dumps(report(value)))
+    if ladder is not None:
+        (tmp_path / 'staged' / 'level_ladder.json').write_text(json.dumps(ladder))
+    return gate.main(['--staged', str(tmp_path / 'staged'), '--deployed', str(tmp_path / 'deployed')])
+
+
+def test_the_default_levels_are_the_tail_band_with_guards(tmp_path, monkeypatch, capsys):
+    staged = {'pe': {**BAND, 250: (41_000, 50)}}
+    assert default_gate(tmp_path, monkeypatch, staged) == 0
+    out = capsys.readouterr().out
+    assert all(f'L{lv} ' in out for lv in (100, 250, 500, 1000)) and 'L0 ' not in out
+    assert 'guard' in out
+
+
+def test_a_guard_level_loss_blocks(tmp_path, monkeypatch, capsys):
+    staged = {'pe': {**BAND, 250: (41_000, 50), 10000: (79_000, 2_000)}}  # L10000 -1pp
+    assert default_gate(tmp_path, monkeypatch, staged) == 1
+    assert 'guard L10000 recall fell 1.00pp' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('rate,per,expected', [(970.0, 100_000_000, 0), (600.0, 100_000_000, 1),
+                                              (1400.0, 100_000_000, 1), (97.0, 10_000_000, 1)])
+def test_the_default_level_estimate_must_match_its_label(tmp_path, monkeypatch, capsys, rate, per, expected):
+    staged = {'pe': {**BAND, 250: (41_000, 50)}}
+    ladder = {'per': per, 'default_level': 1000, 'rungs': [{'level': 1000, 'rate': rate, 'basis': 'measured'}]}
+    assert default_gate(tmp_path, monkeypatch, staged, ladder) == expected

@@ -31,7 +31,7 @@ from collimator.filegroups import load_scoped_filegroup_routes
 
 # Raw float32 model probabilities can equal one. An inactive route needs a
 # value that remains above one after scanner serialization and conversion.
-_INACTIVE_THRESHOLD = float(np.nextafter(np.float32(1), np.float32(np.inf)))
+_INACTIVE_THRESHOLD = None  # a log-odds cut that never fires (LEVEL_PLAN.md, Stage 2)
 
 
 def _json_clean(value: Any) -> Any:
@@ -54,7 +54,7 @@ def _json_clean(value: Any) -> Any:
 def _route_arrays(score_table: np.lib.npyio.NpzFile) -> dict[str, dict[str, Any]]:
     names = [str(name) for name in score_table["route_names"]]
     kinds = [str(kind) for kind in score_table["route_kinds"]]
-    scores = score_table["scores"]
+    scores = policy.table_logits(score_table)
     out: dict[str, dict[str, Any]] = {}
     for idx, name in enumerate(names):
         dense_probs = scores[idx].astype(np.float32, copy=False)
@@ -63,7 +63,7 @@ def _route_arrays(score_table: np.lib.npyio.NpzFile) -> dict[str, dict[str, Any]
         out[name] = {
             "kind": kinds[idx],
             "indices": np.flatnonzero(present).astype(np.int64),
-            "probs": probs[present].astype(np.float32),
+            "logits": probs[present].astype(np.float32),
             "dense_probs": dense_probs,
         }
     return out
@@ -88,7 +88,7 @@ def _dense_route_probs(
     for pos, global_idx in enumerate(global_indices):
         route_pos = local_by_global.get(int(global_idx))
         if route_pos is not None:
-            out[pos] = route["probs"][route_pos]
+            out[pos] = route["logits"][route_pos]
     if np.all(np.isnan(out)):
         return None
     return out
@@ -188,7 +188,7 @@ def _calibrate_policy(
         route_benign_mask = valid & (labels == 0)
         benign_probs = probs[route_benign_mask].astype(np.float64)
         if len(benign_probs) < 50:
-            # Below the resolution floor — leave inactive (sentinel > 1
+            # Below the resolution floor — leave inactive (null cut
             # below). Documented presence preserves litmus's
             # contains_route check.
             continue
@@ -198,9 +198,8 @@ def _calibrate_policy(
         selected[route_name] = float(threshold)
         union_hit |= (probs >= threshold) & valid
 
-    # Preserve route references without turning saturated probabilities into
-    # detections. One is a valid firing threshold, not an inactive sentinel.
-    thresholds_out: dict[str, float] = {}
+    # Preserve route references; a route without a cut never fires (null).
+    thresholds_out: dict[str, float | None] = {}
     for route_name in present_routes:
         sel = selected.get(route_name)
         thresholds_out[route_name] = float(sel) if sel is not None else _INACTIVE_THRESHOLD
@@ -353,7 +352,8 @@ def _joint_or_small_budget(
         probs = np.asarray(route_probs[route], dtype=np.float32)
         cut, _, _ = _specialist_threshold_for_fp(probs, labels, 0)
         thresholds[route] = float(cut) if cut is not None else _INACTIVE_THRESHOLD
-        base |= np.isfinite(probs) & (probs >= thresholds[route])
+        if thresholds[route] is not None:
+            base |= np.isfinite(probs) & (probs >= thresholds[route])
         if fp_budget == 0:
             continue
         cut, _, _ = _specialist_threshold_for_fp(probs, labels, 1)
@@ -411,7 +411,7 @@ def _joint_or_search(
     Returns ``(thresholds, union_hit)``.
     """
     n = len(labels)
-    thresholds: dict[str, float] = {route: _INACTIVE_THRESHOLD for route in routes}
+    thresholds: dict[str, float | None] = {route: _INACTIVE_THRESHOLD for route in routes}
     if fp_budget < 0:
         return thresholds, np.zeros(n, dtype=bool)
     if fp_budget <= 1:
@@ -426,7 +426,7 @@ def _joint_or_search(
     def _hit_union(except_route: str | None = None) -> np.ndarray:
         out = np.zeros(n, dtype=bool)
         for r, t in thresholds.items():
-            if r == except_route or t > 1.0:
+            if r == except_route or t is None:
                 continue
             probs = route_probs[r]
             valid = ~np.isnan(probs)
@@ -442,7 +442,7 @@ def _joint_or_search(
             remaining = fp_budget - other_fp
             if remaining < 0:
                 # Other routes already exhaust the budget; turn this one off.
-                if thresholds[route] <= 1.0:
+                if thresholds[route] is not None:
                     thresholds[route] = _INACTIVE_THRESHOLD
                     changed = True
                 continue
@@ -450,20 +450,20 @@ def _joint_or_search(
             valid = ~np.isnan(probs)
             mask = valid & ~other_hit
             if not mask.any():
-                if thresholds[route] <= 1.0:
+                if thresholds[route] is not None:
                     thresholds[route] = _INACTIVE_THRESHOLD
                     changed = True
                 continue
             p = probs[mask].astype(np.float64)
             y = labels[mask].astype(np.int8)
             if int((y == 1).sum()) == 0:
-                if thresholds[route] <= 1.0:
+                if thresholds[route] is not None:
                     thresholds[route] = _INACTIVE_THRESHOLD
                     changed = True
                 continue
             threshold, _, _ = _specialist_threshold_for_fp(p, y, remaining)
             new_t = float(threshold) if threshold is not None else _INACTIVE_THRESHOLD
-            if abs(thresholds[route] - new_t) > 1e-12:
+            if new_t != thresholds[route]:
                 thresholds[route] = new_t
                 changed = True
         if not changed:
@@ -472,7 +472,6 @@ def _joint_or_search(
     return thresholds, _hit_union()
 
 
-_LEARNED_BLEND_LOGIT_EPS = 1e-6
 # A blend route is dropped when its fitted weight falls below -_BLEND_MIN_WEIGHT.
 # The small tolerance keeps numerically-trivial negatives (a route contributing
 # ~nothing) from triggering a needless refit, while still catching real vetoes
@@ -498,13 +497,8 @@ def _logit_stack(
         probs = route_probs.get(route)
         if probs is None or np.all(np.isnan(probs)):
             continue
-        p = np.clip(
-            probs.astype(np.float64),
-            _LEARNED_BLEND_LOGIT_EPS,
-            1.0 - _LEARNED_BLEND_LOGIT_EPS,
-        )
-        with np.errstate(divide="ignore"):
-            cols.append(np.log(p / (1.0 - p)))
+        # Route scores are log-odds; clip them as the blend is applied (policy.blend_logit).
+        cols.append(np.clip(probs.astype(np.float64), -policy.BLEND_LOGIT_CLIP, policy.BLEND_LOGIT_CLIP))
         present.append(route)
     if not cols:
         return (
@@ -513,8 +507,7 @@ def _logit_stack(
             tuple(),
         )
     stacked = np.stack(cols, axis=1)
-    # A row is valid if no retained route has NaN; the logit clip above
-    # only handles in-range probs, NaN passes through to the stack.
+    # A row is valid if no retained route has NaN; the clip above passes NaN through to the stack.
     valid = ~np.any(np.isnan(stacked), axis=1)
     return stacked, valid, tuple(present)
 
@@ -609,9 +602,9 @@ def _fit_learned_blend(
     # can make rows valid that were excluded solely for that route's NaN.
     valid_row = ~np.any(np.isnan(sub), axis=1)
     # Apply the blend to every valid slice row, NaN otherwise.
-    blend = policy.margin(route_probs, {"blend": {
-        "routes": kept_routes, "weights": weights, "intercept": intercept, "threshold": 0.,
-    }}, len(labels))
+    blend = policy.blend_logit(route_probs, {
+        "routes": kept_routes, "weights": weights, "intercept": intercept,
+    }, len(labels))
     blend[~valid_row] = np.nan
     return {
         "blend_score": blend,
@@ -756,7 +749,7 @@ def _make_joint_or_candidate_at_fp(
     )
     if not np.any(hit):
         return None
-    thresholds_out = {r: t for r, t in thresholds.items() if t <= 1.0}
+    thresholds_out = {r: t for r, t in thresholds.items() if t is not None}
     if not thresholds_out:
         return None
     return _metrics(
@@ -1382,7 +1375,7 @@ def _swept_budget_errors(payload: dict[str, Any], config: dict[str, Any], table:
     for ft in np.unique(table["file_types"]):
         mask = table["file_types"] == ft
         labels = table["labels"][mask]
-        scores = {str(name): table["scores"][i, mask]
+        scores = {str(name): policy.table_logits(table)[i, mask]
                   for i, name in enumerate(table["route_names"])}
         grid = policy.routing_levels(scores, config, payload, str(ft))
         first, _ = policy.first_firing_level(scores, grid, len(labels), -1)
@@ -1792,11 +1785,11 @@ def _apply_route_overrides(
             if batches
             else sp.csr_matrix((0, spec.total_features), dtype=np.float32)
         )
-        probs = clf.predict_proba(x_matrix).astype(np.float32)
+        probs = clf.predict_logit(x_matrix).astype(np.float32)
         routes[route_name] = {
             "kind": kind,
             "indices": indices,
-            "probs": probs,
+            "logits": probs,
             "override_dir": str(route_dir),
             "feature_spec": str(spec_path),
         }
@@ -2185,6 +2178,7 @@ def main() -> int:
     payload = {
         "timestamp": datetime.now(UTC).isoformat(),
         "schema": "azoth.route_policy_search.v1",
+        "cut_space": policy.CUT_SPACE,
         "fit_partition": "dev",
         "score_space": "raw",
         "score_table_hash": config.get("score_table_hash"),

@@ -16,7 +16,7 @@ _SRC = Path(__file__).resolve().parent.parent / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-from collimator import bundle  # noqa: E402
+from collimator import bundle, ladder  # noqa: E402
 
 
 # Per-route files that aren't model artifacts. Model files are picked up
@@ -66,16 +66,38 @@ def _stage_route_policies(src: Path, dst: Path) -> None:
     bundle.atomic_write_json(dst, policy, indent=None)
 
 
-def _stage_feature_spec(src: Path, dst: Path) -> None:
+# Bundles whose config carries a level curve need a Scan that reads it (log-odds decisions, continuous levels;
+# LEVEL_PLAN.md). Scan refuses feature specs newer than it knows, so the published specs carry this version and
+# manifest-gen's per-release validation keeps older Scans on older bundles.
+LEVEL_CURVE_SPEC_VERSION = ladder.CURVE_SPEC_VERSION
+
+
+def _stage_feature_spec(src: Path, dst: Path, *, min_version: int | None = None) -> None:
     """Preserve the feature extractor calibrated with the model, byte for byte.
 
     Vocabulary repair and ABI changes belong before training/scoring. Rewriting
     them during publication makes the verified scores describe another model.
+    The one exception is ``min_version``: the spec format version, raised to mark a
+    bundle older Scans must not load. Only its digits change, byte for byte, and
+    ``spec_stamp.json`` records the original so validation can recover the
+    calibrated spec exactly (``ladder.unstamp_spec_version``).
     """
-    _copy_if_exists(src, dst)
+    if min_version is None or not src.is_file():
+        _copy_if_exists(src, dst)
+        return
+    raw = src.read_bytes()
+    version = int(json.loads(raw).get("version", 0))
+    if version >= min_version:
+        _copy_if_exists(src, dst)
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_bytes(ladder.stamp_spec_version(raw, min_version))
+    # The audit trail: validation undoes exactly this change and checks the calibrated spec's hash.
+    bundle.atomic_write_json(dst.parent / ladder.SPEC_STAMP_FILE, {
+        "from": version, "to": min_version, "calibrated_spec_revision": hashlib.sha256(raw).hexdigest()})
 
 
-def _copy_route(src: Path, dst: Path) -> bool:
+def _copy_route(src: Path, dst: Path, *, min_spec_version: int | None = None) -> bool:
     if not src.is_dir():
         return False
     if not bundle.has_model(src):
@@ -103,7 +125,7 @@ def _copy_route(src: Path, dst: Path) -> bool:
         _copy_if_exists(model_path, dst / model_path.relative_to(src))
     for name in ROUTE_AUX_FILES:
         if name == "feature_spec.json":
-            _stage_feature_spec(src / name, dst / name)
+            _stage_feature_spec(src / name, dst / name, min_version=min_spec_version)
         else:
             _copy_if_exists(src / name, dst / name)
     return True
@@ -213,6 +235,7 @@ def stage_runtime_bundle(
     _copy_if_exists(src / "LICENSE", dst / "LICENSE")
 
     missing: list[str] = []
+    min_spec_version = LEVEL_CURVE_SPEC_VERSION if config.get("level_curve") else None
     for route in _routes_from_config(config):
         if route == "general":
             route_src = src / "general"
@@ -220,7 +243,7 @@ def stage_runtime_bundle(
         else:
             route_src = src / route
             route_dst = dst / route
-        if not _copy_route(route_src, route_dst):
+        if not _copy_route(route_src, route_dst, min_spec_version=min_spec_version):
             missing.append(route)
 
     if missing:

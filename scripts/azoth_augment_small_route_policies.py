@@ -64,7 +64,7 @@ from typing import Any
 import numpy as np
 import scipy.sparse as sp
 
-from collimator import bundle, data, features, model, thresholds
+from collimator import bundle, data, features, model, policy, thresholds
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from azoth_specialist_suite import DEPLOYMENT_GROUPS  # noqa: E402
@@ -94,7 +94,7 @@ def _own_benign_count(score_table: dict[str, np.ndarray], route_name: str) -> in
     if len(matches) == 0:
         return 0
     r_idx = int(matches[0])
-    valid = ~np.isnan(score_table["scores"][r_idx])
+    valid = ~np.isnan(policy.table_logits(score_table)[r_idx])
     return int(((labels == 0) & valid).sum())
 
 
@@ -115,9 +115,9 @@ def _own_malware_scores(
     mask = (
         np.isin(file_types_arr, file_types)
         & (labels == 1)
-        & ~np.isnan(score_table["scores"][r_idx])
+        & ~np.isnan(policy.table_logits(score_table)[r_idx])
     )
-    return score_table["scores"][r_idx][mask].astype(np.float32)
+    return policy.table_logits(score_table)[r_idx][mask].astype(np.float32)
 
 
 def _fetch_family_benigns(

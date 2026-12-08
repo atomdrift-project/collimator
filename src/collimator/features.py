@@ -107,7 +107,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from itertools import combinations, islice
 from multiprocessing.util import Finalize
 from typing import Any, TypeVar
@@ -6232,7 +6232,8 @@ def clamp_workers_to_available_ram(n_workers: int, *, log_budget: bool = True,
                                    ledger_key: str | None = None,
                                    existing_workers: int = 0,
                                    new_worker_gb: float | None = None,
-                                   settle: Callable[[int], int] | None = None) -> int:
+                                   settle: Callable[[int], int] | None = None,
+                                   growth_by_worker: Sequence[float] | None = None) -> int:
     """Best-effort cap on the DB-fetch worker count from currently-available RAM.
 
     ``growth_gb`` is what the running workers may still grow by, measured by
@@ -6259,6 +6260,11 @@ def clamp_workers_to_available_ram(n_workers: int, *, log_budget: bool = True,
     hold is not in it. So the cap is ``running`` plus however many more workers
     the headroom covers, not the headroom's worth of workers in total (which
     counted every admitted worker twice and shrank the cap as work started).
+    With ``growth_by_worker`` (what each existing process may still grow by,
+    largest first) only processes that hold a task are assumed to grow, and a
+    task on an existing process costs that growth, not a new worker. Reserving
+    for idle processes left no pool any room while their memory sat unused
+    (2026-12-05: 24 GiB free, 28 GiB reserved, every pool at zero workers).
     A running worker may still grow to ``per_worker_gb`` from the
     ``held_per_worker_gb`` it holds now; that growth is reserved out of the
     headroom first. If the headroom cannot cover even that, the pool is over
@@ -6286,24 +6292,41 @@ def clamp_workers_to_available_ram(n_workers: int, *, log_budget: bool = True,
     live = max(0, int(running))
     growth = (max(0.0, float(growth_gb)) if growth_gb is not None
               else live * max(0.0, per_worker - max(0.0, held_per_worker_gb)))
+    # A new worker is expected to hold what the pool's workers usually do.
+    new_gb = new_worker_gb if new_worker_gb else per_worker
+
+    def booked(tasks: int) -> float:
+        """GiB this pool may still take with ``tasks`` of them in flight."""
+        if growth_by_worker is None:
+            return growth + max(0, tasks - max(live, existing_workers)) * new_gb
+        return (min(growth, sum(growth_by_worker[:tasks]))
+                + max(0, tasks - len(growth_by_worker)) * new_gb)
+
+    def admits(budget: float) -> int:
+        floor = 0 if allow_zero else 1
+        if growth_by_worker is None:
+            return max(floor, live + math.floor((budget - growth) / new_gb))  # negative when over committed
+        tasks = 0
+        while tasks < resolved and booked(tasks + 1) <= budget:
+            tasks += 1
+        if budget <= 0:
+            tasks = min(tasks, live)  # nothing free: never start more than already run
+        return max(floor, tasks)
+
     from .fit_resources import extraction_ledger
     with extraction_ledger(ledger_key) as ledger:
         if ledger is None:
-            free = headroom / shares - growth
+            cap = admits(headroom / shares)
         else:
             shares = 1
-            free = headroom - ledger.others_gb - growth
-        # A new worker is expected to hold what the pool's workers usually do.
-        spare = math.floor(free / (new_worker_gb if new_worker_gb else per_worker))  # negative when over committed
-        cap = max(0 if allow_zero else 1, live + spare)
-        if ledger is not None:
+            cap = admits(headroom - ledger.others_gb)
             admitted = min(cap, resolved)
             if settle is not None:
                 admitted = settle(cap)
-            # Processes that exist are already in ``growth``, busy or idle; only
-            # workers still to be started are booked, at what one usually holds.
-            ledger.commit(growth + max(0, admitted - max(live, existing_workers))
-                          * (new_worker_gb if new_worker_gb else per_worker))
+            # Without per-worker figures every existing process is in ``growth``,
+            # busy or idle, and only workers still to be started are added. With
+            # them, only as many as may hold a task are booked.
+            ledger.commit(booked(admitted if growth_by_worker is None else max(admitted, live)))
             return admitted
     if settle is not None:
         return settle(cap)
@@ -6738,21 +6761,24 @@ class _ObservedWorkerMemory:
         # What the running workers may still grow by (see estimate), and the
         # name this pool records it under for other pools to read.
         self.growth_gb: float | None = None
+        self.growth_by_worker: list[float] | None = None   # per process, largest first
         self.key = uuid.uuid4().hex[:12]
         self.workers, self.typical_gb, self.mean_peak = 0, None, 0.0
         self._first_seen: dict[int, float] = {}
 
     def estimate(self, pool) -> tuple[float, float]:
         """``(planning figure, mean now)`` per worker, both in GiB."""
-        pids = list(getattr(pool, "_processes", None) or ())
-        held = [gb for gb in map(_worker_anon_gb, pids) if gb is not None]
-        if not held:
-            return self.default_gb, 0.0
         # One booking per pool, however many passes run over it. Scoring reuses one pool
         # for every unit; with a name per pass, each finished pass's booking stayed for
         # 30 s and the pool counted it as another pool's (2026-12-04, 3% sample: up to
         # 521 GiB booked for 42 workers holding 62 GiB, 33 of 41 passes started at 0 workers).
+        # Named before there is any process to measure: a new pool's first booking under
+        # another name was counted against that same pool for 30 s.
         self.key = f"pool-{id(pool):x}"
+        pids = list(getattr(pool, "_processes", None) or ())
+        held = [gb for gb in map(_worker_anon_gb, pids) if gb is not None]
+        if not held:
+            return self.default_gb, 0.0
         self.mean_peak = max(self.mean_peak, getattr(pool, "_collimator_mean_peak", 0.0))
         self.peak = max(max(held), self.peak * self.decay)
         plan = self.peak
@@ -6792,6 +6818,7 @@ class _ObservedWorkerMemory:
             self.mean_peak = max(self.mean_peak, sum(settled) / len(settled))
         target = min(plan, _WORKER_MEAN_MARGIN * self.mean_peak) if self.mean_peak else plan
         self.workers, self.typical_gb = len(sizes), target
+        self.growth_by_worker = sorted((max(0.0, target - gb) for gb in sizes.values()), reverse=True)
         return (max(0.0, len(settled) * target - sum(settled))
                 + sum(max(0.0, target - gb) for gb in young))
 
@@ -6804,17 +6831,26 @@ def _pool_workers(n_workers: int) -> int:
 def _admitted_workers(n_workers, elastic, *, running, per_worker, held, log_budget, memory=None):
     """Workers to admit now: the fixed request, or the elastic budget bounded by live memory."""
     observed = (dict(growth_gb=memory.growth_gb, ledger_key=memory.key,
-                     existing_workers=memory.workers, new_worker_gb=memory.typical_gb)
+                     existing_workers=memory.workers, new_worker_gb=memory.typical_gb,
+                     growth_by_worker=memory.growth_by_worker)
                 if memory is not None else {})
     if elastic is None:
-        return clamp_workers_to_available_ram(n_workers, log_budget=log_budget, allow_zero=True,
-                                              running=running, per_worker_gb=per_worker,
-                                              held_per_worker_gb=held, **observed)
-    # Memory is asked about the whole ceiling, so the answer is how many workers it covers now.
-    return clamp_workers_to_available_ram(elastic.ceiling, log_budget=False, allow_zero=True,
-                                          running=running, per_worker_gb=per_worker,
-                                          held_per_worker_gb=held,
-                                          settle=lambda cap: elastic.update(cap, running), **observed)
+        admitted = clamp_workers_to_available_ram(n_workers, log_budget=log_budget, allow_zero=True,
+                                                  running=running, per_worker_gb=per_worker,
+                                                  held_per_worker_gb=held, **observed)
+    else:
+        # Memory is asked about the whole ceiling, so the answer is how many workers it covers now.
+        admitted = clamp_workers_to_available_ram(elastic.ceiling, log_budget=False, allow_zero=True,
+                                                  running=running, per_worker_gb=per_worker,
+                                                  held_per_worker_gb=held,
+                                                  settle=lambda cap: elastic.update(cap, running),
+                                                  **observed)
+    # A pool with nothing running but its own idle processes alive must still take a task: those
+    # processes hold the memory that keeps the budget at zero, and nothing else will free it
+    # (2026-12-05: stage 6 sat at 0/48 with 0 running for 4.5 h while 36 idle workers held 100 GiB).
+    if admitted == 0 and running == 0 and memory is not None and memory.workers > 0:
+        return 1
+    return admitted
 
 
 def _extraction_budget(n_workers):

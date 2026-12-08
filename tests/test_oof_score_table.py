@@ -14,7 +14,7 @@ def _route(root, name, row_ids, probs):
     path = root / name
     path.mkdir(parents=True)
     np.savez(path / "threshold_scores.npz", row_ids=np.asarray(row_ids, dtype=np.int64),
-             probs=np.asarray(probs, dtype=np.float32))
+             logits=np.asarray(probs, dtype=np.float32))
 
 
 def test_routes_align_to_the_general_row_order_and_missing_routes_are_reported(tmp_path, monkeypatch):
@@ -25,7 +25,7 @@ def test_routes_align_to_the_general_row_order_and_missing_routes_are_reported(t
     shas = np.array(["a" * 62 + "05", "b" * 62 + "ff", "c" * 62 + "40", "d" * 62 + "zz"])
     np.savez(oof / "general" / "threshold_scores.npz", row_ids=ids,
              labels=np.array([1, 0, 0, 1], dtype=np.int8),
-             probs=np.array([.9, .1, .2, .8], dtype=np.float32), canonical_shas=shas)
+             logits=np.array([.9, .1, .2, .8], dtype=np.float32), canonical_shas=shas)
     _route(oof, "filetypes/pe", [20, 30, 999], [.25, .95, .5])  # 999 is not in the corpus
     summary = tmp_path / "specialists.json"
     summary.write_text(json.dumps({"results": [
@@ -43,7 +43,7 @@ def test_routes_align_to_the_general_row_order_and_missing_routes_are_reported(t
         assert [str(n) for n in t["route_names"]] == ["general", "filetypes/pe"]
         assert t["row_ids"].tolist() == [30, 10, 20, 40]
         assert t["sha_bucket"].tolist() == [5, 255, 64, 255]  # unusable hash -> train bucket
-        pe = t["scores"][1]
+        pe = t["logits"][1]
         assert pe[0] == np.float32(.95) and pe[2] == np.float32(.25)
         assert np.isnan(pe[1]) and np.isnan(pe[3])
         assert str(t["score_space"]) == "raw"

@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 
 from azoth_calibrate_ensemble import _budget, _candidate_thresholds, _hit_mask
+from collimator import policy
 
 
 def _fmt(value: Any, digits: int = 6) -> str:
@@ -28,7 +29,7 @@ def _fmt(value: Any, digits: int = 6) -> str:
 def _route_arrays(score_table: np.lib.npyio.NpzFile) -> dict[str, dict[str, Any]]:
     names = [str(name) for name in score_table["route_names"]]
     kinds = [str(kind) for kind in score_table["route_kinds"]]
-    scores = score_table["scores"]
+    scores = policy.table_logits(score_table)
     out: dict[str, dict[str, Any]] = {}
     for idx, name in enumerate(names):
         probs = scores[idx]
@@ -36,7 +37,7 @@ def _route_arrays(score_table: np.lib.npyio.NpzFile) -> dict[str, dict[str, Any]
         out[name] = {
             "kind": kinds[idx],
             "indices": np.flatnonzero(present).astype(np.int64),
-            "probs": probs[present].astype(np.float32),
+            "logits": probs[present].astype(np.float32),
         }
     return out
 
@@ -75,7 +76,7 @@ def _best_after_general(
         route_hit = _hit_mask(
             n_rows,
             route["indices"],
-            route["probs"],
+            route["logits"],
             None if threshold is None else float(threshold),
         )
         proposed = base_hit | route_hit
@@ -113,7 +114,7 @@ def _general_base(
     base_hit = _hit_mask(
         len(labels),
         general["indices"],
-        general["probs"],
+        general["logits"],
         None if general_best["threshold"] is None else float(general_best["threshold"]),
     )
     benign = labels == 0
@@ -138,7 +139,7 @@ def _rows(config: dict[str, Any], score_table: np.lib.npyio.NpzFile) -> list[dic
                     _candidate_thresholds(
                         labels,
                         route["indices"],
-                        route["probs"],
+                        route["logits"],
                         max_fp=max_fp,
                     ),
                 )
@@ -207,7 +208,7 @@ def _route_hit(
     route: dict[str, Any],
     threshold: float | None,
 ) -> np.ndarray:
-    return _hit_mask(n_rows, route["indices"], route["probs"], threshold)
+    return _hit_mask(n_rows, route["indices"], route["logits"], threshold)
 
 
 def _score_union(
@@ -418,7 +419,7 @@ def _write_slice_markdown(path: Path, config: dict[str, Any], rows: list[dict[st
 
 
 def _ceiling_diagnostics(
-    score_table: np.lib.npyio.NpzFile, *, ceiling: float = 0.99,
+    score_table: np.lib.npyio.NpzFile, *, ceiling: float = 4.59511985013459,  # log-odds of p=0.99
 ) -> list[dict[str, Any]]:
     """Per-route benign mass at the score ceiling.
 
@@ -433,7 +434,7 @@ def _ceiling_diagnostics(
     """
     labels = score_table["labels"].astype(np.int8)
     names = [str(name) for name in score_table["route_names"]]
-    scores = score_table["scores"]
+    scores = policy.table_logits(score_table)
     benign = labels == 0
     out: list[dict[str, Any]] = []
     for idx, name in enumerate(names):

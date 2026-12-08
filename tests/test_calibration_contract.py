@@ -25,7 +25,7 @@ import azoth_stacker_experiment as stacker
 import convert_bundle_to_onnx as convert
 import stage_azoth_runtime_bundle as stage
 import validate_azoth_bundle as validate
-from collimator import bundle, cache_identity, data, export, features, model, model_bounds, policy, route_prune, train
+from collimator import bundle, cache_identity, data, export, features, logodds, model, model_bounds, policy, route_prune, train
 from collimator.thresholds import _inspect
 
 
@@ -128,7 +128,7 @@ def score_table():
         "sha_bucket": np.array([0, 31, 32, 63, 64, 255], dtype=np.uint8),
         "route_names": np.array(["general", "filetypes/vsix"]),
         "route_kinds": np.array(["general", "filetype"]),
-        "scores": np.array([[.2, .1, .9, .2, .99, .01], [.51, .1, .9, .3, 1, 0]], dtype=np.float32),
+        "logits": np.array([[.2, .1, .9, .2, .99, .01], [.51, .1, .9, .3, 1, 0]], dtype=np.float32),
         "score_space": np.asarray("raw"),
     }
 
@@ -151,7 +151,7 @@ def test_partition_table_keeps_column_order_and_rejects_missing_canonical_partit
     table = score_table()
     dev = policy.partition_table(table, "dev")
     assert dev["row_ids"].tolist() == [2, 3]
-    np.testing.assert_array_equal(dev["scores"], table["scores"][:, [2, 3]])
+    np.testing.assert_array_equal(dev["logits"], table["logits"][:, [2, 3]])
     assert dev["route_names"].tolist() == table["route_names"].tolist()
     del table["sha_bucket"]
     with pytest.raises(ValueError, match="canonical partitions"):
@@ -241,7 +241,7 @@ def test_selected_blend_scores_and_counts_survive_runtime_float_roundtrip():
     candidate = search._blend_candidate_from_fit(
         fit, labels, fp_target=1, target_per_million=10000., total_benign=100)
     assert candidate is not None
-    raw = policy.margin(scores, {"blend": dict(candidate["blend"], threshold=0.)}, len(labels))
+    raw = policy.blend_logit(scores, candidate["blend"], len(labels))
     np.testing.assert_array_equal(fit["blend_score"], raw)
     hit = policy.margin(scores, candidate, len(labels)) >= 0
     assert candidate["tp"] == int((hit & (labels == 1)).sum())
@@ -258,12 +258,16 @@ def test_general_fallback_matches_runtime_general_threshold_on_all_available_rou
     assert policy.routed_margin(scores, config, empty_policy, "zip", 25, 1)[0] >= 0
 
 
-def test_runtime_float32_boundary_and_probability_one():
-    # scan accepts a threshold of exactly one, and compares in f32.
-    scores = {"general": np.array([1., .5], dtype=np.float32)}
-    assert (policy.margin(scores, {"thresholds": {"general": 1.}}, 2) >= 0).tolist() == [True, False]
-    assert (policy.margin(scores, {"thresholds": {"general": .5000000001}}, 2) >= 0).all()
-    assert not (policy.margin(scores, {"thresholds": {"general": 1.00001}}, 2) >= 0).any()
+def test_runtime_boundary_in_log_odds():
+    # Scan, like collimator, compares f64 log-odds: a cut is not rounded to float32, so a score just below
+    # it does not fire; a null cut never fires; an infinite score keeps an infinite margin.
+    scores = {"general": np.array([np.inf, .5, 3.], dtype=np.float32)}
+    assert (policy.margin(scores, {"thresholds": {"general": 3.}}, 3) >= 0).tolist() == [True, False, True]
+    assert (policy.margin(scores, {"thresholds": {"general": .5}}, 3) >= 0).all()
+    assert (policy.margin(scores, {"thresholds": {"general": .5000000001}}, 3) >= 0).tolist() == [True, False, True]
+    assert not (policy.margin(scores, {"thresholds": {"general": None}}, 3) >= 0).any()
+    margin = policy.margin(scores, {"thresholds": {"general": .5}}, 3)
+    assert margin[0] == np.inf and margin[1] == 0 and margin[2] == 2.5
 
 
 def test_policy_report_average_precision_is_invariant_to_order_of_tied_scores():
@@ -406,7 +410,7 @@ def test_policy_search_only_sees_dev_and_never_carries_forward_test_fitted_polic
     seen = []
     def process(ft):
         seen.append(search._SHARED["labels"].copy())
-        np.testing.assert_array_equal(search._SHARED["routes"]["general"]["dense_probs"], table["scores"][0, 2:4])
+        np.testing.assert_array_equal(search._SHARED["routes"]["general"]["dense_probs"], table["logits"][0, 2:4])
         return "filetypes/" + ft, {"filetype": ft, "levels": []}
     monkeypatch.setattr(search, "_process_filetype", process)
     monkeypatch.setattr(search, "_write_markdown", lambda *a: None)
@@ -452,8 +456,8 @@ def test_general_cache_averages_ensemble_preserves_unordered_canonical_rows_and_
         __module__ = "lightgbm.sklearn"
         def __init__(self, probabilities):
             self.probabilities = np.array(probabilities)
-        def predict_proba(self, x):
-            return np.column_stack((1 - self.probabilities, self.probabilities))
+        def predict_logit(self, x):
+            return logodds.logit(self.probabilities)
     ensemble = bundle.Ensemble([Member([.5, .1]), Member([.9, .3])])
     calls = []
     monkeypatch.setattr(bundle.Ensemble, "load_bundle", lambda p: calls.append(p) or ensemble)
@@ -471,7 +475,7 @@ def test_general_cache_averages_ensemble_preserves_unordered_canonical_rows_and_
         samples, probs, labels = _inspect._score_labeled_corpus("db", **options)
         assert [s.canonical_sha256 for s in samples] == ["parent00", "parent20"]
         assert labels.tolist() == [0, 1]
-        np.testing.assert_allclose(probs, [.7, .2])
+        np.testing.assert_allclose(logodds.expit(probs), [.7, .2], rtol=1e-6)  # stored as log-odds
     assert calls == [root]
     with np.load(cache) as stored:
         assert str(stored["model_revision"]) == cache_identity.model_revision(root)
@@ -497,7 +501,7 @@ def test_general_cache_averages_ensemble_preserves_unordered_canonical_rows_and_
                             (metadata[::-1], sp.csr_matrix((2, 1)), np.array([0, 1]), {}),
                         ]))
     result = oof._score_partition("db", root, spec_path, oof_rows, oof_fold=None, workers=1)
-    np.testing.assert_allclose(result["probs"], [.7, .2])
+    np.testing.assert_allclose(logodds.expit(result["logits"]), [.7, .2], rtol=1e-6)
     assert calls[-1] == root
 
 
@@ -509,8 +513,8 @@ def test_corpus_scoring_tolerates_rows_deleted_mid_pass_but_not_mass_loss(tmp_pa
     features.FeatureSpec().save(spec_path)
     class Member:
         __module__ = "lightgbm.sklearn"
-        def predict_proba(self, x):
-            return np.column_stack((np.full(x.shape[0], .6), np.full(x.shape[0], .4)))
+        def predict_logit(self, x):
+            return np.full(x.shape[0], logodds.logit(.4))
     monkeypatch.setattr(bundle.Ensemble, "load_bundle", lambda p: bundle.Ensemble([Member()]))
     monkeypatch.setattr(cache_identity, "database_revision", lambda db: "fixed")
     rows = [(i, f"own{i:02d}", str(i), 0, i % 2, f"parent{i:02d}") for i in range(1, 2001)]
@@ -540,9 +544,8 @@ def test_partition_scoring_uses_canonical_groups_and_separates_cache_scopes(tmp_
     features.FeatureSpec().save(spec)
     class Member:
         __module__ = 'lightgbm.sklearn'
-        def predict_proba(self, x):
-            p = x.toarray()[:, 0] / 10
-            return np.column_stack([1-p, p])
+        def predict_logit(self, x):
+            return logodds.logit(x.toarray()[:, 0] / 10)
     monkeypatch.setattr(bundle.Ensemble, 'load_bundle', lambda p: bundle.Ensemble([Member()]))
     monkeypatch.setattr(cache_identity, 'database_revision', lambda db: 'fixed')
     rows = [(1, 'own00', 'a', 5, 1, 'parent80'),
@@ -563,13 +566,13 @@ def test_partition_scoring_uses_canonical_groups_and_separates_cache_scopes(tmp_
     with np.load(cache) as values:
         assert values['row_ids'].tolist() == [4, 3, 2]
         assert values['score_partitions'].tolist() == ['dev', 'test']
-        scoped = dict(zip(values['row_ids'], values['probs'], strict=True))
+        scoped = dict(zip(values['row_ids'], values['logits'], strict=True))
     _inspect._score_labeled_corpus('db', **options, score_partitions=('test', 'dev'))
     assert extracted == [[2, 3, 4]]
     _inspect._score_labeled_corpus('db', **options)
     with np.load(cache) as values:
         assert len(values['row_ids']) == 5
-        full = dict(zip(values['row_ids'], values['probs'], strict=True))
+        full = dict(zip(values['row_ids'], values['logits'], strict=True))
         assert all(full[rid] == p for rid, p in scoped.items())
     _inspect._score_labeled_corpus('db', **options, score_partitions=('dev', 'test'))
     assert extracted == [[2, 3, 4], [1, 2, 3, 4, 5], [2, 3, 4]]
@@ -596,23 +599,23 @@ def test_model_bounds_export_staging_and_calibration_identity(tmp_path):
         clf.fit(X, y)
         export.save_model(clf, route / "models" / f"seed_{seed}.txt")
     cache_identity.write_training_provenance(route)
-    bounds = model_bounds.probability_bounds(route)
+    bounds = model_bounds.logit_bounds(route)
     assert bounds is not None
-    probs = bundle.Ensemble.load_bundle(route).predict_proba(X)
-    assert bounds[0] <= probs.min() <= probs.max() <= bounds[1]
+    logits = bundle.Ensemble.load_bundle(route).predict_logit(X)
+    assert bounds[0] <= logits.min() <= logits.max() <= bounds[1]
     config = {
         "fit_partition": "dev", "score_space": "raw", "score_table_hash": "table",
         "models": [{"route": "general", "model_revision": cache_identity.model_revision(route),
                     "spec_revision": hashlib.sha256((route / "feature_spec.json").read_bytes()).hexdigest()}],
-        "levels": [{"level": 25, "hostile": {"thresholds": {"general": bounds[1] / 2}}}],
+        "levels": [{"level": 25, "hostile": {"thresholds": {"general": bounds[1] - 1}}}],
     }
     policies = {"fit_partition": "dev", "score_space": "raw", "score_table_hash": "table", "routes": {}}
     assert validate._calibration_errors(root, config, policies) == []
     staged = tmp_path / "staged"
     assert stage._copy_route(route, staged / "general")
     assert validate._calibration_errors(staged, config, policies) == []
-    config["levels"][0]["hostile"]["thresholds"]["general"] = (bounds[1] + 1) / 2
-    assert any("upper bound" in e for e in validate._calibration_errors(root, config, policies))
+    config["levels"][0]["hostile"]["thresholds"]["general"] = bounds[1] + 1
+    assert any("largest log-odds" in e for e in validate._calibration_errors(root, config, policies))
     (staged / "general" / "feature_spec.json").write_text("{}")
     assert any("feature spec differs" in e for e in validate._calibration_errors(staged, config, policies))
     (staged / "general" / "training_provenance.json").unlink()
@@ -671,7 +674,7 @@ def test_specialist_cache_invalidates_changed_row_positions(tmp_path, monkeypatc
     monkeypatch.setattr(calibrate, "_fetch_rows", fetch_rows)
     calls = []
     monkeypatch.setattr(bundle.Ensemble, "load_bundle", lambda p: calls.append(p) or SimpleNamespace(
-        predict_proba=lambda x: np.array([.7, .2], dtype=np.float32)))
+        predict_logit=lambda x: np.array([.7, .2], dtype=np.float32)))
     monkeypatch.setattr(features, "extract_labeled_from_db_batches", lambda *a, **kw: iter([
         (sp.csr_matrix([[1], [0]], dtype=np.float32), np.array([1, 0])),
     ]))
@@ -746,7 +749,7 @@ def test_shared_specialist_cache_reuses_only_matching_scores(tmp_path, monkeypat
 
     def load_model(path):
         positive = .8 if (path / "model.onnx").read_bytes() == b"model" else .6
-        return SimpleNamespace(predict_proba=lambda x: np.array([positive, .2], dtype=np.float32))
+        return SimpleNamespace(predict_logit=lambda x: np.array([positive, .2], dtype=np.float32))
 
     monkeypatch.setattr(bundle.Ensemble, "load_bundle", load_model)
     route = {"route": "filetypes/vsix", "name": "vsix", "kind": "filetype", "file_types": ["vsix"]}
@@ -759,7 +762,7 @@ def test_shared_specialist_cache_reuses_only_matching_scores(tmp_path, monkeypat
 
     original = score(first)
     reused = score(second)
-    np.testing.assert_array_equal(original["probs"], reused["probs"])
+    np.testing.assert_array_equal(original["logits"], reused["logits"])
     assert reused["indices"].tolist() == [1, 0]
     assert len(queries) == 1 and reused["output_dir"] == str(second)
     assert (first / "calibration_scores.npz").read_bytes() == (second / "calibration_scores.npz").read_bytes()
@@ -768,7 +771,7 @@ def test_shared_specialist_cache_reuses_only_matching_scores(tmp_path, monkeypat
     score(second, refresh=True)
     assert len(queries) == 2
     (second / "model.onnx").write_bytes(b"updated")
-    np.testing.assert_allclose(score(second)["probs"], [.6, .2])
+    np.testing.assert_allclose(score(second)["logits"], [.6, .2])
     assert len(queries) == 3
     route["file_types"] = ["zip"]
     score(second)
@@ -786,7 +789,7 @@ def test_specialist_audit_preserves_predictions_and_records_changed_rows(tmp_pat
         if mutate_model:
             (tmp_path/'model.onnx').write_bytes(b'changed')
         return np.array([.7, .2], dtype=np.float32)
-    monkeypatch.setattr(bundle.Ensemble, 'load_bundle', lambda p: SimpleNamespace(predict_proba=predict))
+    monkeypatch.setattr(bundle.Ensemble, 'load_bundle', lambda p: SimpleNamespace(predict_logit=predict))
     monkeypatch.setattr(features, 'extract_labeled_from_db_batches', lambda *a, **kw: iter([
         (sp.csr_matrix([[1], [0]], dtype=np.float32), np.array([1, 0]))]))
     versions = iter([np.array([b'a'*32, b'b'*32], dtype='V32'),
@@ -803,12 +806,12 @@ def test_specialist_audit_preserves_predictions_and_records_changed_rows(tmp_pat
         return
     result = calibrate._score_route('unused', route, **options)
     assert result['indices'].tolist() == [1, 0]
-    np.testing.assert_array_equal(result['probs'], np.array([.7, .2], dtype=np.float32))
+    np.testing.assert_array_equal(result['logits'], np.array([.7, .2], dtype=np.float32))
     with np.load(tmp_path / 'calibration_scores.npz') as saved:
         assert saved['audit_row_ids'].tolist() == [2, 1]
         assert saved['audit_labels'].tolist() == [1, 0]
         assert saved['audit_stable_rows'].tolist() == [True, False]
-        np.testing.assert_array_equal(saved['probs'], result['probs'])
+        np.testing.assert_array_equal(saved['logits'], result['logits'])
 
 
 def test_specialist_replays_feature_settings_and_invalidates_cached_values(tmp_path, monkeypatch):
@@ -822,7 +825,7 @@ def test_specialist_replays_feature_settings_and_invalidates_cached_values(tmp_p
     benchmark = tmp_path / "benchmark.json"
     monkeypatch.setattr(calibrate, "_fetch_rows", lambda *a, **kw: [(1, 1)])
     monkeypatch.setattr(bundle.Ensemble, "load_bundle", lambda p: SimpleNamespace(
-        predict_proba=lambda x: x.toarray()[:, 0] / 10))
+        predict_logit=lambda x: x.toarray()[:, 0] / 10))
     report = {"v": "9", "files": [{"id": 0, "type": "text", "size": 100,
         "facts": {"metrics": {"text": {"max_whitespace_run": 9}}}, "traits": []}]}
     extractions = []
@@ -841,7 +844,7 @@ def test_specialist_replays_feature_settings_and_invalidates_cached_values(tmp_p
         benchmark.write_text(json.dumps({"feature_env": {"COLLIMATOR_TEXT_METRICS_FULL": enabled}}))
         for _ in range(2):
             result = calibrate._score_route("unused", route, **options)
-            np.testing.assert_allclose(result["probs"], [expected])
+            np.testing.assert_allclose(result["logits"], [expected])
             assert not features.feature_config_from_env().include_text_metrics_full
     assert extractions == [True, False]
 
@@ -874,9 +877,9 @@ def test_export_calibrate_select_and_report_end_to_end(tmp_path, monkeypatch):
     cache_identity.write_training_provenance(general)
     holdout = rng.normal(size=(400, 2))
     labels = (holdout[:, 0] + holdout[:, 1] > .5).astype(np.int8)
-    scores = bundle.Ensemble.load_bundle(general).predict_proba(holdout)
+    scores = bundle.Ensemble.load_bundle(general).predict_logit(holdout).astype(np.float32)
     canonical = np.array([f"{i:062x}{('20' if i < 200 else '00')}" for i in range(400)])
-    arrays = dict(row_ids=np.arange(1, 401), labels=labels, probs=scores, canonical_shas=canonical,
+    arrays = dict(row_ids=np.arange(1, 401), labels=labels, logits=scores, canonical_shas=canonical,
                   corpus_requested_max_id=np.asarray(400), corpus_max_row_id=np.asarray(400),
                   model_revision=np.asarray(cache_identity.model_revision(general)),
                   spec_revision=np.asarray(calibrate._file_sha256(general / "feature_spec.json")),

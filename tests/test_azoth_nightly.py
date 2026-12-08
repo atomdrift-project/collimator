@@ -270,7 +270,7 @@ def test_scoring_rechecks_memory(shell_env, tmp_path, before, after):
     env.update(
         OUT_ROOT=str(models), STOP_STAGE="6",
         TEST_MEMORY_SWITCH_TARGET="azoth-specialists-fold-b",
-        TEST_MEMORY_AFTER=str(after),
+        TEST_MEMORY_AFTER=str(after), AZOTH_OOF_SCORING_CONCURRENT="1",
     )
     result = run_pipeline(env)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -283,15 +283,44 @@ def test_scoring_rechecks_memory(shell_env, tmp_path, before, after):
 
 
 @needs_bash_4_4
-def test_route_scoring_gets_the_rest_of_the_scoring_budget(shell_env, tmp_path):
-    env, _, _ = shell_env
+def _scoring_bundles(tmp_path):
     models = tmp_path / "models"
     for name in ("azoth", "azoth.oof-fold-a", "azoth.oof-fold-b"):
         bundle = models / name
         (bundle / "general").mkdir(parents=True)
         (bundle / "specialists.json").write_text("{}\n")
+    return models
+
+
+@needs_bash_4_4
+def test_scoring_stages_run_one_after_the_other_with_the_whole_budget(shell_env, tmp_path):
+    env, memory, events = shell_env
+    memory.write_text("200\n")
     args = tmp_path / "make-args"
-    env.update(OUT_ROOT=str(models), START_STAGE="3", STOP_STAGE="6", TEST_MAKE_ARGS=str(args))
+    env.update(
+        OUT_ROOT=str(_scoring_bundles(tmp_path)), START_STAGE="3", STOP_STAGE="6",
+        TEST_MAKE_ARGS=str(args),
+    )
+    result = run_pipeline(env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    lines = events.read_text().splitlines()
+    # Side by side, their idle pool workers starved each other of memory (2026-12-05).
+    assert lines.index("end azoth-oof-merge-general") < lines.index("start azoth-oof-route-scores")
+    calls = {line.split()[0]: line.split()[1:] for line in args.read_text().splitlines()}
+    assert "WORKERS=48" in calls["azoth-oof-merge-general"]
+    assert "WORKERS=48" in calls["azoth-oof-route-scores"]
+    assert "COLLIMATOR_SPLIT_WORKERS_BY_SHARES=1" not in calls["azoth-oof-route-scores"]
+
+
+@needs_bash_4_4
+def test_route_scoring_gets_the_rest_of_the_scoring_budget(shell_env, tmp_path):
+    env, _, _ = shell_env
+    models = _scoring_bundles(tmp_path)
+    args = tmp_path / "make-args"
+    env.update(
+        OUT_ROOT=str(models), START_STAGE="3", STOP_STAGE="6", TEST_MAKE_ARGS=str(args),
+        AZOTH_OOF_SCORING_CONCURRENT="1",
+    )
     result = run_pipeline(env)
     assert result.returncode == 0, result.stdout + result.stderr
     calls = {line.split()[0]: line.split()[1:] for line in args.read_text().splitlines()}
@@ -374,8 +403,8 @@ def test_reinstall_preserves_schedule_and_sets_limits(shell_env):
     assert result.returncode == 0, result.stderr
     assert schedule in (units / "azoth-nightly.timer").read_text()
     train = (units / "azoth-nightly.service").read_text()
-    assert "MemoryHigh=168G" in train
-    assert "MemoryMax=172G" in train
+    assert "MemoryHigh=156G" in train
+    assert "MemoryMax=160G" in train
     assert "MemorySwapMax=16G" in train
     assert "OOMPolicy=stop" in train
     assert "Restart=on-abnormal" in train
@@ -407,6 +436,8 @@ def test_nightly_logger_protection_and_snapshot_gate(shell_env, tmp_path, snapsh
     def pin_query(value):
         return (
             '#!/bin/bash\n'
+            'if [[ $1 == scripts/prune_caches.py ]]; then echo "prune $*" >> "$TEST_EVENTS"; '
+            'exit "${TEST_PRUNE_RC:-0}"; fi\n'
             '[[ "$2" == *"data.snapshot_max_id("* ]] || exit 97\n'
             'echo pin-query >> "$TEST_EVENTS"\n'
             f'echo {value}\n'
@@ -464,7 +495,20 @@ def test_nightly_logger_protection_and_snapshot_gate(shell_env, tmp_path, snapsh
             text=True, capture_output=True, timeout=10,
         )
         assert "snapshot for this run: max_id=999999" in fresh.stdout
+        assert "fresh run: dropping caches that could repeat earlier labels" in fresh.stdout
+        assert "elastic extraction workers off" in fresh.stdout
+        pruned = [line for line in events.read_text().splitlines() if line.startswith("prune ")]
+        assert ["--fresh" in line for line in pruned] == [False, False, True]
         assert events.read_text().splitlines().count("pin-query") == 2
+        # A fresh run that cannot clear old labels must not train on them.
+        env["TEST_PRUNE_RC"] = "1"
+        refused = subprocess.run(
+            ["bash", str(scripts / "nightly.sh"), "train"], cwd=sandbox, env=env,
+            text=True, capture_output=True, timeout=10,
+        )
+        assert refused.returncode != 0 and "would reuse old labels" in refused.stdout
+        assert events.read_text().splitlines().count("start azoth-publish-train") == 3
+        env.pop("TEST_PRUNE_RC")
 
         # Scope setup happens before any training or lock acquisition.
         scope = bindir / "systemd-run"
@@ -476,6 +520,6 @@ def test_nightly_logger_protection_and_snapshot_gate(shell_env, tmp_path, snapsh
             text=True, capture_output=True, timeout=10,
         )
         assert scoped.returncode == 0, scoped.stderr
-        assert "MemoryMax=172G" in events.read_text()
+        assert "MemoryMax=160G" in events.read_text()
         assert "OOMPolicy=kill" in events.read_text()
         assert "NIGHTLY_IN_SCOPE=1" in events.read_text()

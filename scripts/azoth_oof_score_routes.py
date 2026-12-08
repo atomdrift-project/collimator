@@ -18,7 +18,7 @@ Output: ``<output-dir>/<route_path>/threshold_scores.npz`` per route. The
 schema matches what ``azoth_oof_score.py`` writes (row_ids, sha256,
 scores, labels, probs, canonical_shas, plus corpus_* metadata). The
 downstream consumer in ``azoth_calibrate_ensemble.py --oof-route-scores-dir``
-reads these files in lieu of running its own in-sample ``predict_proba``
+reads these files in lieu of running its own in-sample ``predict_logit``
 pass.
 
 Why this exists: the current score_table.npz carries in-sample specialist
@@ -55,7 +55,7 @@ if str(_SCRIPTS) not in sys.path:
 
 from collimator import bundle, data, features  # noqa: E402
 from collimator.artifact_features import scoring_feature_env, temporary_feature_env  # noqa: E402
-from collimator.model import load_model, predict_proba  # noqa: E402
+from collimator.model import load_model, predict_logit  # noqa: E402
 from collimator.profiling import event, timed  # noqa: E402
 
 LOG = logging.getLogger("azoth_oof_score_routes")
@@ -189,7 +189,7 @@ def _score_route_shared_extract(
     Returns ``None`` when the independently learned fold vocabularies differ;
     the caller then uses each bundle's own spec on its disjoint row partition.
 
-    Memory: streams batches end-to-end. One ``predict_proba`` call per
+    Memory: streams batches end-to-end. One ``predict_logit`` call per
     bundle per batch instead of one batched-extract-and-predict per
     bundle, which means the full union matrix is never materialized in
     memory.
@@ -237,7 +237,7 @@ def _score_route_shared_extract(
     # Per-fold accumulators. Probabilities + the per-row metadata get
     # appended here as batches arrive; we assemble result dicts at the end.
     accumulators: dict[int | None, dict[str, list[Any]]] = {
-        fold: {"probs": [], "labels": [], "samples": []}
+        fold: {"logits": [], "labels": [], "samples": []}
         for fold in bundles
     }
 
@@ -261,10 +261,10 @@ def _score_route_shared_extract(
             if not mask.any():
                 continue
             sub_x = x_matrix[mask]
-            sub_probs = clf.predict_proba(sub_x).astype(np.float32)
+            sub_probs = predict_logit(clf, sub_x).astype(np.float32)
             sub_y = y[mask]
             sub_samples = [m for i, m in enumerate(batch_meta) if mask[i]]
-            accumulators[fold]["probs"].append(sub_probs)
+            accumulators[fold]["logits"].append(sub_probs)
             accumulators[fold]["labels"].append(sub_y)
             accumulators[fold]["samples"].extend(sub_samples)
 
@@ -279,7 +279,7 @@ def _score_route_shared_extract(
             "sha256": np.array([s[1] for s in sample_buffer]),
             "scores": np.array([s[3] for s in sample_buffer], dtype=np.int32),
             "labels": np.concatenate(acc["labels"]).astype(np.int8),
-            "probs": np.concatenate(acc["probs"]).astype(np.float32),
+            "logits": np.concatenate(acc["logits"]).astype(np.float32),
             "canonical_shas": np.array(
                 [s[canonical_idx] or s[1] for s in sample_buffer],
             ),
@@ -314,7 +314,7 @@ def _score_rows(
             "sha256": empty_str,
             "scores": np.array([], dtype=np.int32),
             "labels": np.array([], dtype=np.int8),
-            "probs": np.array([], dtype=np.float32),
+            "logits": np.array([], dtype=np.float32),
             "canonical_shas": empty_str,
         }
     started = time.monotonic()
@@ -338,7 +338,7 @@ def _score_rows(
             totals[name] += stats.get(name, 0.)
         context_rebuilds += int(stats.get("context_rebuilt", 0))
         predict_started = time.monotonic()
-        pred_batches.append(clf.predict_proba(x_matrix).astype(np.float32))
+        pred_batches.append(predict_logit(clf, x_matrix).astype(np.float32))
         totals["predict_sec"] += time.monotonic() - predict_started
         label_batches.append(y)
         sample_buffer.extend(batch_meta)
@@ -364,7 +364,7 @@ def _score_rows(
         "sha256": np.array([s[1] for s in sample_buffer]),
         "scores": np.array([s[3] for s in sample_buffer], dtype=np.int32),
         "labels": np.concatenate(label_batches).astype(np.int8),
-        "probs": np.concatenate(pred_batches).astype(np.float32),
+        "logits": np.concatenate(pred_batches).astype(np.float32),
         "canonical_shas": np.array(
             [s[canonical_idx] or s[1] for s in sample_buffer],
         ),
@@ -399,7 +399,7 @@ def _split_by_fold(
 
 def _combine(parts: Iterable[dict[str, np.ndarray]]) -> dict[str, np.ndarray]:
     """Concatenate per-fold score dicts and sort by row_id."""
-    keys = ("row_ids", "sha256", "scores", "labels", "probs", "canonical_shas")
+    keys = ("row_ids", "sha256", "scores", "labels", "logits", "canonical_shas")
     parts = [p for p in parts if len(p["row_ids"])]
     if not parts:
         return {k: np.array([]) for k in keys}
@@ -425,7 +425,7 @@ def _write_route(
         sha256=combined["sha256"],
         scores=combined["scores"],
         labels=combined["labels"],
-        probs=combined["probs"],
+        logits=combined["logits"],
         canonical_shas=combined["canonical_shas"],
         corpus_samples=np.array(n_total, dtype=np.int64),
         corpus_malware=np.array(n_mal, dtype=np.int64),
@@ -472,7 +472,7 @@ def _compact_part(sample_buffer: list[Any], labels: list[np.ndarray], probs: lis
         "sha256": np.array([s[1] for s in sample_buffer]),
         "scores": np.array([s[3] for s in sample_buffer], dtype=np.int32),
         "labels": np.concatenate(labels).astype(np.int8),
-        "probs": np.concatenate(probs).astype(np.float32),
+        "logits": np.concatenate(probs).astype(np.float32),
         "canonical_shas": np.array([s[canonical_idx] or s[1] for s in sample_buffer]),
     }
 
@@ -548,7 +548,7 @@ def _score_units_with_shared_decode(
             if jobs:
                 groups.append((subset, tuple(jobs)))
         buffers: dict[tuple[str, int | None], dict[str, list]] = {
-            key: {"meta": [], "labels": [], "probs": []} for key in ensembles
+            key: {"meta": [], "labels": [], "logits": []} for key in ensembles
         }
         totals = dict(fetch_sec=0., extract_sec=0., context_sec=0., predict_sec=0.)
         unit_started = time.monotonic()
@@ -558,11 +558,11 @@ def _score_units_with_shared_decode(
             for name in ("fetch_sec", "extract_sec", "context_sec"):
                 totals[name] += stats.get(name, 0.)
             predict_started = time.monotonic()
-            probs = ensembles[key].predict_proba(x_matrix).astype(np.float32)
+            probs = predict_logit(ensembles[key], x_matrix).astype(np.float32)
             totals["predict_sec"] += time.monotonic() - predict_started
             buffers[key]["meta"].extend(batch_meta)
             buffers[key]["labels"].append(y)
-            buffers[key]["probs"].append(probs)
+            buffers[key]["logits"].append(probs)
         for route in unit_routes:
             pieces = []
             for fold in (0, 1, None):
@@ -571,7 +571,7 @@ def _score_units_with_shared_decode(
                     continue
                 if not buffer["meta"]:
                     raise RuntimeError(f"{route} fold {fold}: feature extraction returned no rows for a unit of {len(rows)} rows")
-                pieces.append(_compact_part(buffer["meta"], buffer["labels"], buffer["probs"]))
+                pieces.append(_compact_part(buffer["meta"], buffer["labels"], buffer["logits"]))
             if pieces:
                 path = parts_dir / route / f"unit{index:03d}.npz"
                 _save_part(path, _combine(pieces))

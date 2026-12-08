@@ -191,10 +191,14 @@ AZOTH_VALIDATE_DIAGNOSTICS ?= 0
 # on demand). Set to 1/true/yes to opt back in.
 AZOTH_DEPLOY_DIAGNOSTICS ?= 0
 # Publish gate (scripts/check_azoth_regression.py): ship when the staged bundle
-# is better overall than the deployed one at L0 and L25 — pooled recall up more
-# than 0.1pp at either level, or up at least 0.02pp at both and 0.06pp combined.
-# Losses remain bounded to 0.2pp and FPs stay within noise. Per-filetype swings
-# are printed, not gated.
+# is better overall than the deployed one across the tail band L100/L250/L500/L1000
+# per 100M: pooled recall up more than 0.1pp at a band level, or up at least 0.02pp
+# at all of them and 0.06pp combined. Losses stay within 0.2pp at band levels and at
+# the L2500/L10000 guards, FPs stay within noise, and the ladder's dev estimate at its
+# default sits within 0.8-1.25 times the level's label. A bundle with stricter
+# levels (fewer FPs and less recall at the band) also ships when it passes the same
+# rule at matched FPs, read off its level grid; it never ships more FPs. Per-filetype
+# swings are printed, not gated.
 # Extra args go here (e.g. "--min-gain 0.002"); AZOTH_ALLOW_REGRESSION=1
 # bypasses it. litmus validate + severity-sync stay on regardless.
 AZOTH_REGRESSION_ARGS ?=
@@ -363,6 +367,13 @@ ifneq ($(strip $(AZOTH_SCOPED_FILEGROUP_ROUTES)),)
 export AZOTH_SCOPED_FILEGROUP_ROUTES
 endif
 AZOTH_SCOPED_FILEGROUP_ROUTES_ARG = $(if $(AZOTH_SCOPED_FILEGROUP_ROUTES),--scoped-filegroup-routes "$(AZOTH_SCOPED_FILEGROUP_ROUTES)",)
+# Severity ladder (scripts/azoth_level_ladder.py, LEVEL_PLAN.md): after every policy search, set each
+# level to L false positives per 100 million files across the file population, from one shared shift
+# chosen on cross-fitted dev (8 fold policy searches, ~10 min). The default level is the strictest with
+# cross-fitted dev recall >= 84% (LEVEL_PLAN.md, Goals and release rule). Never reads test.
+AZOTH_LEVEL_LADDER = $(PYTHON) scripts/azoth_level_ladder.py --azoth-root $(AZOTH_ROOT) \
+	--score-table $(AZOTH_SCORE_TABLE) --db $(DB) --parallelism $(AZOTH_POLICY_PARALLELISM) \
+	$(if $(AZOTH_SCOPED_FILEGROUP_ROUTES),--policy-search-arg=--scoped-filegroup-routes --policy-search-arg=$(AZOTH_SCOPED_FILEGROUP_ROUTES),)
 AZOTH_SPECIALIST_PARALLELISM ?= $(shell expr $(NPROC) / $(EXP_LGBM_THREADS))
 WORKERS ?= $(NPROC)
 EXP_WORKERS ?= $(WORKERS)
@@ -1336,6 +1347,7 @@ azoth-policies: venv
 		$(foreach route,$(AZOTH_POLICY_OVERRIDE_ROUTE),--override-route $(route)) \
 		$(AZOTH_PREVIOUS_BUNDLE_ARG) \
 		$(EXP_WORKERS_ARG)
+	$(AZOTH_LEVEL_LADDER)
 
 # azoth-validate runs every gate that azoth-deploy runs (calibrate, route
 # diagnostics, policy search, global FP/M with --fail-on-budget, bundle
@@ -1380,6 +1392,7 @@ azoth-validate: azoth-calibrate
 		$(foreach route,$(AZOTH_POLICY_OVERRIDE_ROUTE),--override-route $(route)) \
 		$(AZOTH_PREVIOUS_BUNDLE_ARG) \
 		$(EXP_WORKERS_ARG)
+	$(AZOTH_LEVEL_LADDER)
 	$(PYTHON) scripts/azoth_policy_global_metrics.py \
 		--config $(AZOTH_CONFIG) \
 		--policy $(AZOTH_ROUTE_POLICIES) \
@@ -1423,7 +1436,8 @@ azoth-validate: azoth-calibrate
 	  else \
 	    echo "Running litmus deployed-ensemble compatibility checks against staged copy..." && \
 	    ( cd $(LITMUS_DIR) && SCAN_MODELS_DIR="$$_STAGE" cargo test --release --test scan_no_deadlock -- --ignored ) && \
-	    $(PYTHON) scripts/verify_azoth_litmus_runtime.py --litmus-dir $(LITMUS_DIR) --models-dir "$$_STAGE" --required-model az/native --required-model az/elf; \
+	    $(PYTHON) scripts/verify_azoth_litmus_runtime.py --litmus-dir $(LITMUS_DIR) --models-dir "$$_STAGE" --required-model az/native --required-model az/elf && \
+	    $(AZOTH_CURVE_PARITY); \
 	  fi && \
 	  _NOW=$$(md5sum "$$_STAGE/config.json" | cut -d' ' -f1) && \
 	  if [ "$$_NOW" != "$$_STAGED" ]; then \
@@ -1568,6 +1582,7 @@ azoth-score-route: venv
 		--deploy-root $(AZOTH_ROOT) \
 		--workers $(EXP_WORKERS) \
 		$(if $(ROW_IDS_FILE),--row-ids-file $(ROW_IDS_FILE),) \
+		$(if $(CANDIDATE_SCORES),--candidate-scores $(CANDIDATE_SCORES),) \
 		--output $(OUTPUT)
 
 # Convenience: full deploy into a fresh run dir, then publish.
@@ -1611,6 +1626,7 @@ azoth-deploy: azoth-calibrate
 		$(foreach route,$(AZOTH_POLICY_OVERRIDE_ROUTE),--override-route $(route)) \
 		$(AZOTH_PREVIOUS_BUNDLE_ARG) \
 		$(EXP_WORKERS_ARG)
+	$(AZOTH_LEVEL_LADDER)
 	$(PYTHON) scripts/azoth_policy_global_metrics.py \
 		--config $(AZOTH_CONFIG) \
 		--policy $(AZOTH_ROUTE_POLICIES) \
@@ -1781,6 +1797,7 @@ azoth-ship-bundle: venv
 	  $(PYTHON) scripts/verify_azoth_litmus_runtime.py --litmus-dir $(LITMUS_DIR) --models-dir "$$_STAGE" --required-model az/native --required-model az/elf && \
 	  echo "Running litmus validate (fatal feature-layout + benign-corpus gate) against staged copy..." && \
 	  ( cd $(LITMUS_DIR) && SCAN_MODELS_DIR="$$_STAGE" cargo run --release -- validate --local --no-update ) && \
+	  $(AZOTH_CURVE_PARITY) && \
 	  echo "Checking deploy tuning goal agreement (collimator / bundle / litmus)..." && \
 	  $(PYTHON) scripts/check_severity_level_sync.py --staged "$$_STAGE" --litmus-dir $(LITMUS_DIR) && \
 	  _NOW=$$(md5sum "$$_STAGE/config.json" | cut -d' ' -f1) && \
@@ -2026,7 +2043,7 @@ TRIAGE_FN_REPORT  ?= $(TRIAGE_DIR)/mislabeled-bad.report.json
 # (the password comes from ~/.pgpass: hopper-db:5432:hopper:hopper).
 TRIAGE_DB         ?= $(DB)
 
-.PHONY: triage triage-good triage-bad
+.PHONY: triage triage-good triage-bad triage-population
 # triage runs both sides sequentially (FP then FN) via sub-make so a heavy
 # FP archive pull can't run concurrently with the FN pull. The sides are also
 # standalone targets — re-run just one (e.g. `make triage-bad`) without redoing
@@ -2058,6 +2075,40 @@ triage-good: venv $(AZOTH_TRIAGE_SCORE_TABLE)
 		--kind false-positives \
 		$(TRIAGE_KEEP_OTHERS_ARG) \
 		--group-by-filetype --top $(TRIAGE_TOP)
+
+# triage-population: the top-$(TRIAGE_POP_TOP) benign files across all filetypes, ranked by their share of
+# the population-weighted false-positive rate at the strict levels ($(TRIAGE_POP_BAND) per 100M; LEVEL_PLAN.md).
+# A file's weight is its filetype's population share over the filetype's benign count, so the list follows
+# where the population is (javascript, github_actions, ...) instead of an even quota per filetype. Needs
+# $(AZOTH_ROOT)/population_mix.json, written by the level ladder. Lands in $(TRIAGE_DIR)/population-good/.
+#   make triage-population TOP=300
+comma := ,
+TRIAGE_POP_TOP    ?= $(if $(TOP),$(TOP),200)
+TRIAGE_POP_FETCH  ?= $(shell echo $$(( $(TRIAGE_POP_TOP) * 2 )))
+TRIAGE_POP_BAND   ?= 100,250,500,1000
+TRIAGE_POP_LEVEL  ?= $(lastword $(subst $(comma), ,$(TRIAGE_POP_BAND)))
+TRIAGE_POP_MIX    ?= $(AZOTH_ROOT)/population_mix.json
+TRIAGE_POP_REPORT ?= $(TRIAGE_DIR)/population-good.report.json
+triage-population: venv $(AZOTH_TRIAGE_SCORE_TABLE)
+	@test -f $(TRIAGE_POP_MIX) || { echo "error: $(TRIAGE_POP_MIX) not found (run the level ladder, or set TRIAGE_POP_MIX)"; exit 1; }
+	@mkdir -p $(TRIAGE_DIR)/misplaced-good
+	$(PYTHON) scripts/mislabeled_by_scope.py \
+		--kind false-positives \
+		--score-table $(AZOTH_TRIAGE_SCORE_TABLE) \
+		--route-policies $(AZOTH_ROOT)/route_policies.json \
+		--config $(AZOTH_ROOT)/config.json \
+		--scope ensemble --level $(TRIAGE_POP_LEVEL) --severity $(TRIAGE_SEVERITY) \
+		$(TRIAGE_FILETYPES_ARG) \
+		--rank population --population-mix $(TRIAGE_POP_MIX) --band $(TRIAGE_POP_BAND) \
+		--top-errors $(TRIAGE_POP_FETCH) --db $(TRIAGE_DB) \
+		--output $(TRIAGE_POP_REPORT)
+	$(PYTHON) scripts/triage_error_samples.py \
+		--report $(TRIAGE_POP_REPORT) \
+		--output-dir $(TRIAGE_DIR)/population-good \
+		--samples-dir $(SAMPLES_DIR) \
+		--kind false-positives \
+		--top $(TRIAGE_POP_TOP)
+	@echo "population-good: $(TRIAGE_DIR)/population-good/  (labeled good, ranked by population FP impact)"
 
 # triage-bad: per filetype, the top-$(TRIAGE_TOP) malware the ensemble most
 # strongly scores benign (most-likely-mislabeled bad files).
@@ -2312,6 +2363,11 @@ XDG_DATA_HOME ?= $(HOME)/.local/share
 LIGHTGBM_ARS_DIR ?= ../lightgbm-ars
 
 LITMUS_DIR ?= ../scan
+# Level-curve bundles: Scan's verdicts and levels must equal collimator's on dev rows (LEVEL_PLAN.md, Parity).
+# Runs inside the gate recipes, where $$_STAGE is the staged copy; the cases file sits beside it, not in it.
+AZOTH_CURVE_PARITY = echo "Checking Scan/collimator level-curve parity against staged copy..." && \
+	$(PYTHON) scripts/level_curve_parity.py --bundle "$$_STAGE" --output "$$_STAGE.curve-parity.json" \
+	  --scan-dir $(LITMUS_DIR) --if-curve && rm -f "$$_STAGE.curve-parity.json"
 
 # Azoth (LightGBM → ONNX ensemble) is the only deploy path. The legacy
 # single-model deploy and its xgboost-ars cross-language parity gate were
