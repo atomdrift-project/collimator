@@ -17,7 +17,7 @@ _SRC = Path(__file__).resolve().parent.parent / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-from collimator import bundle, thresholds  # noqa: E402
+from collimator import bundle, ladder, thresholds  # noqa: E402
 
 
 def _json_clean(value: Any) -> Any:
@@ -47,25 +47,32 @@ def _load_json(path: Path) -> dict[str, Any]:
     return data
 
 
-def _config_thresholds(config: dict[str, Any], level: int, severity: str) -> dict[str, float]:
+def _config_thresholds(config: dict[str, Any], level: int, severity: str) -> dict[str, float | None]:
     for item in config.get("levels", []):
         if int(item.get("level", -1)) == level:
-            return {str(k): float(v) for k, v in item[severity].get("thresholds", {}).items()}
+            return {
+                str(k): (None if v is None else float(v))
+                for k, v in item[severity].get("thresholds", {}).items()
+            }
     return {}
 
 
-def _policy_thresholds(policy: dict[str, Any], filetype: str, level: int, severity: str) -> dict[str, float] | None:
+def _policy_thresholds(policy: dict[str, Any], filetype: str, level: int, severity: str) -> dict[str, float | None] | None:
     route = policy.get("routes", {}).get(f"filetypes/{filetype}")
     if not route:
         return None
     for item in route.get("levels", []):
         if int(item.get("level", -1)) == level:
             thresholds = item.get(severity, {}).get("best", {}).get("thresholds", {})
-            return {str(k): float(v) for k, v in thresholds.items()}
+            return {
+                str(k): (None if v is None else float(v))
+                for k, v in thresholds.items()
+            }
     return None
 
 
-def _metrics(labels: np.ndarray, hit: np.ndarray, target_per_million: float) -> dict[str, Any]:
+def _metrics(labels: np.ndarray, hit: np.ndarray, target_per_million: float,
+             *, nominal_only: bool = False) -> dict[str, Any]:
     benign = labels == 0
     malware = labels == 1
     tp = int(np.sum(hit & malware))
@@ -74,7 +81,8 @@ def _metrics(labels: np.ndarray, hit: np.ndarray, target_per_million: float) -> 
     fn = int(np.sum((~hit) & malware))
     benign_n = int(np.sum(benign))
     malware_n = int(np.sum(malware))
-    budget = _budget(benign_n, target_per_million)
+    nominal = int(math.floor(benign_n * target_per_million / 1_000_000))
+    budget = nominal if nominal_only else _budget(benign_n, target_per_million)
     precision = tp / max(tp + fp, 1)
     recall = tp / malware_n if malware_n else math.nan
     f1 = 2 * precision * recall / max(precision + recall, 1e-12) if malware_n else math.nan
@@ -83,7 +91,7 @@ def _metrics(labels: np.ndarray, hit: np.ndarray, target_per_million: float) -> 
         "benign": benign_n,
         "malware": malware_n,
         "budget": budget,
-        "nominal_rate_budget": int(math.floor(benign_n * target_per_million / 1_000_000)),
+        "nominal_rate_budget": nominal,
         "fp_upper_95_per_100M": _fp_upper_95(fp, benign_n),
         "tp": tp,
         "fp": fp,
@@ -107,17 +115,17 @@ def _fp_upper_95(fp: int, benign: int) -> float | None:
     return float(beta.isf(0.05, fp + 1, benign - fp) * 1e8)
 
 
-def _level_metrics(labels, hit, groups, target_per_million, *, multiplier=1.0):
+def _level_metrics(labels, hit, groups, target_per_million, *, multiplier=1.0, nominal_only=False):
     """One allowance per final filetype decision pool, never per component model.
 
     Aggregate FP alone could hide one bad route behind unused allowances on
     other routes. Each route must pass; totals are a summary of those checks.
     The literal population-rate bound remains separate from this empirical gate.
     """
-    result = _metrics(labels, hit, target_per_million)
+    result = _metrics(labels, hit, target_per_million, nominal_only=nominal_only)
     routes = {}
     for route, indices in groups.items():
-        m = _metrics(labels[indices], hit[indices], target_per_million)
+        m = _metrics(labels[indices], hit[indices], target_per_million, nominal_only=nominal_only)
         m["scaled_budget"] = int(math.floor(m["budget"] * multiplier))
         m["within_scaled_budget"] = m["fp"] <= m["scaled_budget"]
         m["status"] = ("insufficient_benign_data" if not m["benign"] else
@@ -181,13 +189,25 @@ def _first_decisions(file_types, route_names, scores, config, policy, *, severit
     return first, groups
 
 
+def _served_decisions(table, config, policy):
+    """Group every row, including never-firing and fallback rows, on either bundle format."""
+    file_types = table["file_types"]
+    if not config.get("level_curve"):
+        return _first_decisions(file_types, list(map(str, table["route_names"])),
+                                table["logits"], config, policy)
+    _, real_levels = ladder.row_levels(table, config, policy, np.arange(len(file_types)))
+    groups = {f"filetypes/{ft}": np.flatnonzero(file_types == ft) for ft in np.unique(file_types)}
+    return ladder.wire_levels(real_levels), groups
+
+
 def _write_markdown(path: Path, payload: dict[str, Any]) -> None:
     lines = [
         "# Azoth Global Policy Metrics",
         "",
         f"- Rows: {payload['rows']} ({payload['malware']} malware, {payload['benign']} benign)",
         f"- Calibration snapshot: `{payload.get('calibration_snapshot_id')}`",
-        "- Budget: one resolution-adjusted allowance per filetype's final swept decision.",
+        f"- Decision rule: `{payload['decision_rule']}`",
+        "- Budget: one resolution-adjusted allowance per filetype; the served curve's FPR 0 uses its nominal allowance.",
         "- Passing this empirical gate does not certify the nominal population FP rate.",
         "",
         "| L | Severity | Nominal level | Sum of allowances | Recall | Precision | F1 | FP | Observed FP/100M | Status |",
@@ -229,8 +249,8 @@ def main() -> int:
     parser.add_argument("--markdown", type=Path, default=Path("out/models/azoth/global_policy_metrics.md"))
     parser.add_argument("--fail-on-budget", action="store_true")
     parser.add_argument(
-        "--budget-gate-level", type=int, default=thresholds.DEFAULT_SEVERITY_LEVEL,
-        help="Deployment operating point to gate (default: canonical L25); other levels are reported.",
+        "--budget-gate-level", type=int,
+        help="Operating point to gate (default: bundle's recommended FPR, or 25 for legacy bundles).",
     )
     parser.add_argument(
         "--max-budget-multiplier",
@@ -265,32 +285,45 @@ def main() -> int:
         parser.error("resolution skipping is incompatible with the adjusted count gate; use 0")
 
     config = _load_json(args.config)
-    if not any(int(item["level"]) == args.budget_gate_level
-               for item in config.get("levels", [])):
+    curve = config.get("level_curve")
+    operating_level = config.get("default_severity_level", thresholds.DEFAULT_SEVERITY_LEVEL)
+    if curve and (type(config.get("default_severity_level")) is not int or
+                  not 0 <= operating_level <= ladder.WIRE_MAX_LEVEL):
+        raise ValueError("curve bundle is missing a valid default_severity_level")
+    gate_level = operating_level if args.budget_gate_level is None else args.budget_gate_level
+    for level in (gate_level, args.budget_gate_max_level):
+        if level is not None and not 0 <= level <= ladder.WIRE_MAX_LEVEL:
+            parser.error("budget gate levels must be between 0 and 65535")
+    targets = {int(item["level"]): float(item["hostile"]["target_per_million"])
+               for item in config.get("levels", [])}
+    if curve:
+        points = targets.keys() | {0, operating_level, gate_level}
+        if args.budget_gate_max_level is not None:
+            points.add(args.budget_gate_max_level)
+        targets = {level: (level if level else ladder.L0_TARGET_RATE) / 100 for level in points}
+    elif gate_level not in targets:
         raise ValueError("config is missing the deployment operating level")
     policy = _load_json(args.policy)
     from collimator import policy as frozen_policy
     with np.load(args.score_table) as table:
         score_table = frozen_policy.partition_table(table, "test")
     labels = score_table["labels"].astype(np.int8)
-    file_types = np.asarray([str(value) for value in score_table["file_types"]])
-    route_names = [str(value) for value in score_table["route_names"]]
-    scores = frozen_policy.table_logits(score_table).astype(np.float32)
+    if not len(labels):
+        raise ValueError("score table has no locked-test rows")
 
     levels: list[dict[str, Any]] = []
     failed = False
     multiplier = max(1.0, float(args.max_budget_multiplier))
     gate_max_level = args.budget_gate_max_level
-    first, groups = _first_decisions(file_types, route_names, scores, config, policy)
-    for level_item in config.get("levels", []):
-        level = int(level_item["level"])
+    first, groups = _served_decisions(score_table, config, policy)
+    for level, target in sorted(targets.items()):
         out: dict[str, Any] = {"level": level}
         for severity in ("hostile",):
-            target = float(level_item[severity]["target_per_million"])
             hit = first <= level
-            m = _level_metrics(labels, hit, groups, target, multiplier=multiplier)
+            m = _level_metrics(labels, hit, groups, target, multiplier=multiplier,
+                               nominal_only=bool(curve and level == 0))
             m["budget_gated"] = (level <= gate_max_level if gate_max_level is not None
-                                 else level == args.budget_gate_level)
+                                 else level == gate_level)
             if m["budget_gated"]:
                 failed = failed or m["status"] != "within_adjusted_budget"
             out[severity] = m
@@ -299,8 +332,8 @@ def main() -> int:
     payload = {
         "schema": "azoth.global_policy_metrics.v2",
         "budget_semantics": "resolution_adjusted_per_filetype_v1",
-        "decision_rule": "saved_policy_sweep",
-        "operating_level": args.budget_gate_level,
+        "decision_rule": "served_curve" if curve else "saved_policy_sweep",
+        "operating_level": gate_level if not curve else operating_level,
         "confidence_note": "FP allowances are empirical; confidence bounds assume representative independent benign samples.",
         "calibration_snapshot_id": config.get("calibration_snapshot_id"),
         "rows": int(len(labels)),
@@ -309,6 +342,9 @@ def main() -> int:
         "benign": int(np.sum(labels == 0)),
         "levels": levels,
     }
+    if curve:
+        payload["served_curve_sha256"] = ladder.curve_identity(config, policy)
+        payload["budget_gate_level"] = gate_level
     payload = _json_clean(payload)
     bundle.atomic_write_json(args.output, payload)
     _write_markdown(args.markdown, payload)

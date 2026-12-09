@@ -1037,7 +1037,7 @@ def recall_at_per_100M(
                level_budget_fp_budget=budget, level_budget_fp=fp,
                level_budget_recall=rec, level_budget_threshold=thr)
     # The optimization objective (collimator.tail): recall averaged over L100/L250/L500/L1000 per 100M,
-    # with L250/L1000 guards. The legacy keys above and below remain for old run records.
+    # with FPR 2500/10000 guards. The legacy keys above and below remain for old run records.
     out.update(_tail.band_metrics(y_true, y_prob))
     for k in RECALL_AT_PER_100M_KS:
         suffix = f"{int(k)}_per_100M"
@@ -1202,6 +1202,10 @@ def run_experiment(
         train_samples = len(selected_corpus.train_samples)
         max_test_samples = len(selected_corpus.test_samples)
     aggregation = bundle.validate_ensemble_aggregation(feature_env.get("COLLIMATOR_ENSEMBLE_AGGREGATION", "mean"))
+    deploy_root = Path(os.environ.get("COLLIMATOR_AZOTH_INCUMBENT_DIR") or
+                       Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+                       / "atomdrift/scan/models/azoth")
+    operating = _tail.operating_levels(deploy_root / "config.json") if learner == "azoth" else None
     experiment_spec: dict[str, object] = {
         "database_revision": db_revision,
         "code_revision": cache_identity.code_revision("training"),
@@ -1237,6 +1241,8 @@ def run_experiment(
             "monotone_constraints": monotone_constraints or {},
         },
     }
+    if operating is not None:
+        experiment_spec["operating_objective"] = dict(zip(("incumbent_fpr", "target_fpr"), operating))
     if requested_seeds is not None:
         experiment_spec['ensemble_seeds'] = requested_seeds
     if selected_corpus_revision:
@@ -1497,12 +1503,12 @@ def run_experiment(
     # the single-fit current behavior.  Corpus + matrix are reused across attempts
     # — only the model fit varies — so wall clock is K × model_fit, not K × full_pipeline.
     seed_search_k = max(int(seed_search_k), 1)
-    seed_search_results: list[dict[str, float | int]] = []
+    seed_search_results: list[dict[str, Any]] = []
     result = None
-    sampled_test_metrics: dict[str, float] = {}
+    sampled_test_metrics: dict[str, Any] = {}
     winning_seed = int(seed)
     winning_idx = 0
-    best_score = -math.inf
+    best_score = (-math.inf, -math.inf, -math.inf)
     # When `save_all_seeds=True` and seed_search_k>1, we deploy the *averaged*
     # ensemble across all K seeds rather than the best single seed. We keep
     # every trained model and its test-time probabilities here so we can both
@@ -1554,7 +1560,7 @@ def run_experiment(
             sample_file_types=train_file_types,
         )
 
-        attempt_metrics: dict[str, float] = {}
+        attempt_metrics: dict[str, Any] = {}
         attempt_probs: np.ndarray | None = None
         if X_test.shape[0] > 0:
             attempt_probs = predict_proba(attempt_result.model, X_test)
@@ -1572,6 +1578,8 @@ def run_experiment(
                 "brier": float(brier_score_loss(y_test, attempt_probs)) if len(np.unique(y_test)) > 1 else 0.0,
             }
             attempt_metrics.update(recall_at_per_100M(y_test, attempt_probs))
+            if operating is not None:
+                attempt_metrics["operating_objective"] = _tail.operating_metrics(y_test, attempt_probs, operating)
         elif k_idx == 0:
             print("\nNo external test rows available.")
         all_attempt_models.append(attempt_result.model)
@@ -1579,11 +1587,13 @@ def run_experiment(
         if attempt_probs is not None:
             all_attempt_probs.append(attempt_probs)
 
-        # Select seeds by the tail band (collimator.tail), PR-AUC breaking ties; F1 only when
-        # class coverage is unavailable.
+        # Prefer the quieter rung when measurable. Paired promotion separately enforces
+        # the incumbent guard against the served model, not against other candidate seeds.
         band = attempt_metrics.get("tail_band_recall")
-        attempt_score = (float(band) + 1e-3 * float(attempt_metrics.get("avg_precision", 0.0))
-                         if band is not None else float(attempt_metrics.get("f1", 0.0)))
+        band_score = (float(band) + 1e-3 * float(attempt_metrics.get("avg_precision", 0.0))
+                      if band is not None else float(attempt_metrics.get("f1", 0.0)))
+        op = attempt_metrics.get("operating_objective", {})
+        attempt_score = (op.get("target_recall", -math.inf), op.get("incumbent_recall", -math.inf), band_score)
         seed_search_results.append({
             "seed": attempt_seed,
             "f1": float(attempt_metrics.get("f1", 0.0)),
@@ -1595,6 +1605,8 @@ def run_experiment(
             "wall_s": float(time.perf_counter() - attempt_started),
             "keyword_selection": getattr(attempt_result, "keyword_selection", {}),
         })
+        if op:
+            seed_search_results[-1]["operating_objective"] = op
         if seed_search_k > 1:
             log.info(
                 "seed-search attempt %d/%d done: F1=%.4f AUC=%.4f recall@L50/100M=%.4f (%.1fs)",
@@ -1613,7 +1625,7 @@ def run_experiment(
 
     if seed_search_k > 1:
         log.info(
-            "seed-search winner: attempt %d/%d (seed=%d, score=%.4f)",
+            "seed-search winner: attempt %d/%d (seed=%d, rank=%s)",
             winning_idx + 1, seed_search_k, winning_seed, best_score,
         )
 
@@ -1656,6 +1668,8 @@ def run_experiment(
             "threshold": ensemble_threshold,
             **recall_at_per_100M(y_test, ensemble_probs),
         }
+        if operating is not None:
+            sampled_test_metrics["operating_objective"] = _tail.operating_metrics(y_test, ensemble_probs, operating)
         log.info(
             "seed-search %s ensemble (K=%d): F1=%.4f AUC=%.4f recall@L50/100M=%.4f threshold=%.4f",
             aggregation,
@@ -1758,7 +1772,9 @@ def run_experiment(
                 with open(staged / "holdout_scores.npz", "wb") as handle:
                     np.savez(handle, row_ids=np.asarray(test_row_ids, dtype=np.int64),
                              probs=np.asarray(served_probs, dtype=np.float32),
-                             labels=np.asarray(y_test, dtype=np.int8))
+                             labels=np.asarray(y_test, dtype=np.int8),
+                             **({"operating_fprs": np.asarray(operating, dtype=np.int64)}
+                                if operating is not None else {}))
             # Publish the result last: it is the marker that all artifacts exist.
             keyed_result_path.unlink(missing_ok=True)
             for name in ("model.txt", "model.json", "model.onnx", "models"):

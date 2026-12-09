@@ -1,4 +1,6 @@
 """Tail-band objective (src/collimator/tail.py)."""
+import json
+
 import numpy as np
 import pytest
 
@@ -16,6 +18,19 @@ def test_budgets_follow_the_per_100m_rate():
     assert tail.fp_budget(2_000_000, 100) == 2
     assert tail.fp_budget(2_000_000, 1000) == 20
     assert tail.fp_budget(400_000, 100) == 0
+    assert tail.fp_budget(100_000_000, 0) == 0
+    assert tail.fp_budget(200_000_000, 0) == 1
+
+
+def test_operating_levels_require_a_population_rate_policy(tmp_path):
+    config = tmp_path / "config.json"
+    assert tail.operating_levels(config) is None
+    config.write_text(json.dumps({"default_severity_level": 25}))
+    assert tail.operating_levels(config) is None
+    for incumbent, expected in [(3000, (3000, 2700)), (1, (1, 0)), (0, None)]:
+        config.write_text(json.dumps({"level_semantics": "population_rate_per_100M_v1",
+                                      "default_severity_level": incumbent}))
+        assert tail.operating_levels(config) == expected
 
 
 def test_band_is_the_mean_of_nested_levels():
@@ -44,3 +59,24 @@ def test_paired_bootstrap_sees_a_real_gain_and_not_a_null_one():
     assert gain["tail_band"]["lo95"] > 0
     same = tail.paired_bootstrap(y, base, base, draws=50)
     assert same["tail_band"]["delta"] == 0 and same["tail_band"]["lo95"] == 0 == same["tail_band"]["hi95"]
+
+
+def test_paired_operating_points_report_a_gain_at_the_frozen_target():
+    levels = (3000, 2700)
+    y, base = _rows(1, benign=100_000, malware=3000)
+    _, better = _rows(1, benign=100_000, malware=3000, lift=1.5)
+    op = tail.paired_bootstrap(y, better, base, draws=100, operating=levels)["operating_objective"]
+    assert (op["incumbent_fpr"], op["target_fpr"], op["resolved"]) == (3000, 2700, True)
+    assert op["target"]["lo95"] > 0
+    assert op["target"]["delta"] == pytest.approx(
+        tail.operating_metrics(y, better, levels)["target_recall"]
+        - tail.operating_metrics(y, base, levels)["target_recall"])
+    assert op["incumbent"]["lo95"] > 0
+
+
+def test_equal_allowances_cannot_establish_an_operating_gain():
+    y, p = _rows(1, benign=50_000, malware=100)
+    assert tail.fp_budget(50_000, 3000) == tail.fp_budget(50_000, 2700) == 1
+    out = tail.paired_bootstrap(y, p, p, draws=10, operating=(3000, 2700))
+    assert out["operating_objective"] == {"incumbent_fpr": 3000, "target_fpr": 2700, "resolved": False}
+    assert "tail_band" in out

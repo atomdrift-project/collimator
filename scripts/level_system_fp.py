@@ -9,8 +9,7 @@ benign file adds a false positive at every level, so it bounds how strict an hon
 
 This replays the floor, ported line for line, on the stored atomscan report of a random sample of
 test-partition files (sha bucket < 32; nothing here selects anything, so reading test is a
-measurement, not tuning), and combines it with the model's decision at given levels (shipped
-policies, optionally shifted by a shared logit delta as in level_curve.py).
+measurement, not tuning), and combines it with the model's served decision at selected FPRs.
 
 Limits: the stored report carries the findings of the ruleset it was scanned with, not today's;
 member roll-up and adopted dependency verdicts are not modelled (each file is judged on its own).
@@ -30,8 +29,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "src"))
 
-from collimator import data, features, policy  # noqa: E402
-from level_curve import swept_logit_margin  # noqa: E402
+from collimator import data, features, ladder, policy  # noqa: E402
+from collimator.thresholds import DEFAULT_SEVERITY_LEVEL  # noqa: E402
 
 # ../scan/src/engine/verdict.rs
 HOSTILE_CRIT5 = 2
@@ -124,6 +123,25 @@ def fetch_floors(dsn: str, ids: list[int], workers: int) -> dict[int, tuple[str,
     return result
 
 
+def model_firings(table: dict, config: dict, policies: dict, rows: np.ndarray, fprs: list[int]) -> dict:
+    """Replay frozen model decisions, without trait floors or package roll-up."""
+    if config.get("level_curve"):
+        _, real_levels = ladder.row_levels(table, config, policies, rows)
+        markers = ladder.wire_levels(real_levels)
+        return {fpr: markers <= fpr for fpr in fprs}
+    filetypes = table["file_types"][rows]
+    routes = [str(r) for r in table["route_names"]]
+    decisions = {fpr: np.zeros(len(rows), dtype=bool) for fpr in fprs}
+    for ft in np.unique(filetypes):
+        idx = np.flatnonzero(filetypes == ft)
+        scores = {name: table[policy.SCORE_KEY][j, rows[idx]] for j, name in enumerate(routes)}
+        levels = policy.routing_levels(scores, config, policies, str(ft))
+        first, _ = policy.first_firing_level(scores, levels, len(idx), max(fprs))
+        for fpr, fired in decisions.items():
+            fired[idx] = first <= fpr
+    return decisions
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--azoth-root", type=Path, default=ROOT / "out/models/azoth")
@@ -132,6 +150,7 @@ def main() -> int:
     parser.add_argument("--malware", type=int, default=40_000, help="test malware files to sample")
     parser.add_argument("--workers", type=int, default=12)
     parser.add_argument("--seed", type=int, default=20261207)
+    parser.add_argument("--fpr", type=int, action="append", help="Exact FPR to add to FPR 0 and the model default.")
     parser.add_argument("--output", type=Path, default=ROOT / "out/level_plan/system_fp.json")
     args = parser.parse_args()
 
@@ -139,6 +158,11 @@ def main() -> int:
         table = {k: npz[k] for k in ("row_ids", "labels", "file_types", "sha_bucket", "route_names", policy.SCORE_KEY)}
     config = json.loads((args.azoth_root / "config.json").read_text())
     policies = json.loads((args.azoth_root / "route_policies.json").read_text())
+    curve = config.get("level_curve")
+    default = config.get("default_severity_level") if curve else config.get("default_severity_level", DEFAULT_SEVERITY_LEVEL)
+    fprs = [0, default, *(args.fpr or [])]
+    if any(type(fpr) is not int or not 0 <= fpr <= ladder.WIRE_MAX_LEVEL for fpr in fprs):
+        parser.error("default and requested FPRs must be between 0 and 65535")
     test = np.flatnonzero(table["sha_bucket"] < data.TEST_BUCKET_MAX)
     rng = np.random.default_rng(args.seed)
     picks = []
@@ -147,16 +171,7 @@ def main() -> int:
         picks.append(np.sort(rng.choice(pool, size=min(n, len(pool)), replace=False)))
     rows = np.concatenate(picks)
     labels, fts = table["labels"][rows], table["file_types"][rows]
-    routes = [str(r) for r in table["route_names"]]
-
-    # Model margins (logit units) for today's L0 and L25 swept decisions.
-    m0, m25 = np.full(len(rows), -np.inf), np.full(len(rows), -np.inf)
-    for ft in np.unique(fts):
-        idx = np.flatnonzero(fts == ft)
-        scores = {name: table[policy.SCORE_KEY][j][rows[idx]] for j, name in enumerate(routes)}
-        levels = policy.routing_levels(scores, config, policies, str(ft))
-        m0[idx] = swept_logit_margin(scores, levels, 0, len(idx))
-        m25[idx] = swept_logit_margin(scores, levels, 25, len(idx))
+    decisions = model_firings(table, config, policies, rows, sorted(set(fprs)))
     del table[policy.SCORE_KEY]
 
     ids = [int(x) for x in table["row_ids"][rows]]
@@ -167,13 +182,13 @@ def main() -> int:
     f_host = np.array([f is not None and f[0] == "hostile" for f in fl])
     f_susp = np.array([f is not None and f[0] == "suspicious" for f in fl])
 
-    decisions = {
-        "today L0": m0 >= 0, "today L25": m25 >= 0,
-        "new L100 (L0 policies +0.85)": m0 >= 0.85, "new L25 (L0 policies +3.05)": m0 >= 3.05,
-    }
     out = {"benign_sampled": int((labels == 0).sum()), "malware_sampled": int((labels == 1).sum()),
            "with_report": {"benign": int((have & (labels == 0)).sum()), "malware": int((have & (labels == 1)).sum())},
+           "decision_rule": "served_curve" if curve else "saved_policy_sweep", "default_level": default,
+           "scope": "stored-report trait floor only; no package roll-up or dependency verdicts",
            "floor": {}, "levels": {}}
+    if curve:
+        out["served_curve_sha256"] = ladder.curve_identity(config, policies)
     for name, lab in (("benign", 0), ("malware", 1)):
         m = have & (labels == lab)
         arms = Counter(f[1] for f, keep in zip(fl, m, strict=True) if keep and f is not None)
@@ -181,12 +196,15 @@ def main() -> int:
                               "arms": dict(arms), "n": int(m.sum())}
     b, mal = have & (labels == 0), have & (labels == 1)
     nb, nm = int(b.sum()), int(mal.sum())
+    if not nb or not nm:
+        parser.error("need stored reports for both benign and malware rows")
     print(f"\nreports: {nb:,} benign, {nm:,} malware (test partition, random)")
     for name, v in out["floor"].items():
         print(f"floor on {name}: hostile {v['hostile']:,}, suspicious {v['suspicious']:,} of {v['n']:,}  arms {v['arms']}")
     print(f"\n{'decision':<30} {'model FP':>9} {'+floor hostile':>15} {'+floor any':>11}   per 100M: model / +hostile / +any   "
           f"recall: model / +hostile")
-    for name, fire in decisions.items():
+    for fpr, fire in decisions.items():
+        name = f"FPR {fpr}" if curve else f"Legacy L{fpr}"
         a, h, s = (fire & b).sum(), ((fire | f_host) & b).sum(), ((fire | f_host | f_susp) & b).sum()
         ra, rh = 100 * (fire & mal).sum() / nm, 100 * ((fire | f_host) & mal).sum() / nm
         out["levels"][name] = {"model_fp": int(a), "with_floor_hostile_fp": int(h), "with_floor_any_fp": int(s),
@@ -196,7 +214,8 @@ def main() -> int:
     by_ft = Counter(str(ft) for ft, keep in zip(fts, b & f_host, strict=True) if keep)
     out["floor_hostile_benign_by_filetype"] = dict(by_ft.most_common())
     print("\nfloor-hostile benign files by filetype:", dict(by_ft.most_common(12)))
-    args.output.write_text(json.dumps(out, indent=1))
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(out, indent=1) + "\n")
     print(f"wrote {args.output}")
     return 0
 

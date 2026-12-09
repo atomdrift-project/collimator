@@ -542,11 +542,13 @@ fi
 # Stages 3 and 6 run one after the other, each with the whole scoring budget. Side by
 # side (2026-12-05) their idle pool workers held ~140 GiB between them, worker admission
 # sat at 0-1 for hours, and stage 3 died of Postgres connection timeouts under 65-78%
-# memory stalls; alone, stage 3 took 66 min at 24 workers (12-06). 48 in total, not 64: at
-# 64 the 2026-12-02 merge held 170 GiB and the host ran out of memory (global OOM at 05:57),
-# and fetch throughput on zip rose almost linearly to 36 workers and fell by a third at 64.
+# memory stalls; alone, stage 3 took 66 min at 24 workers (12-06). With bounded streaming
+# fetches (iter_cleave_result_batches) and connections released during CPU extraction
+# (65-80% of worker time is Python extraction, so ~20 of 64 workers touch Postgres at once
+# — under the ~36-connection fetch knee and max_connections=100), 64 workers saturates
+# more of the 128-core host while live memory admission caps archive peaks cleanly.
 # AZOTH_OOF_SCORING_CONCURRENT=1 restores the overlap below.
-SCORING_WORKERS=${AZOTH_OOF_SCORING_WORKERS:-48}
+SCORING_WORKERS=${AZOTH_OOF_SCORING_WORKERS:-64}
 [[ $SCORING_WORKERS =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: AZOTH_OOF_SCORING_WORKERS must be a positive integer"; exit 1; }
 if [[ ${AZOTH_OOF_SCORING_CONCURRENT:-0} != 1 ]] && { stage_active 3 || stage_active 6; }; then
     PARALLEL_CHAINS=0
@@ -633,6 +635,10 @@ unsplit_resources
 # OOF outputs are diagnostics of the fold models. Publication regenerates raw
 # scores from the production ensembles, fits on dev and reports on test.
 if stage_active 7; then
+    if [[ ${AZOTH_STAGE_ONLY:-0} == 1 && ${AZOTH_VALIDATE_ONLY:-0} == 1 ]]; then
+        echo "AZOTH_STAGE_ONLY and AZOTH_VALIDATE_ONLY select different endpoints" >&2
+        exit 2
+    fi
     wait_for_azoth_memory "${AZOTH_SINGLE_MIN_AVAILABLE_GB:-96}" || exit 1
     deploy_target=azoth-deploy
     if [[ ${AZOTH_VALIDATE_ONLY:-0} == 1 ]]; then

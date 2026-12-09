@@ -18,17 +18,18 @@ retrain and rescore, which needs the user's go-ahead. Progress is tracked in
   flagged per 100 million scanned (1 in 100,000), across the file population, all file types together. The
   unit is a label; the claim is the measured rate, its interval and its coverage, published beside it. The
   wire marker is u16, so the loosest expressible level is L65535 (0.066%).
-- **The default is chosen from recall, not fixed** (user, 2026-12-07: "I think 84% is a good goal, I'd
-  prefer to stay within 4% of that goal; go lower if it lowers the false-positive rate significantly"). It
-  is the strictest grid level whose cross-fitted dev recall reaches 84%; see [Goals and release
-  rule](#goals-and-release-rule). On the prototype curve that is roughly L4,000-5,000 per 100M (today's
-  default measures ~7,000 at 86.4%; today's L0 ~2,400 at 80.0%). This replaces the earlier "default L100 per
+- **The default is chosen from recall, not fixed** (user, 2026-12-07: "I think 84% is a good goal ... go
+  lower if it lowers the false-positive rate significantly"; "significantly" = "I'd trade 1% of recall to
+  reduce false-positives by 10% ... I'd go up to 5%"). Start at the strictest grid level reaching 84%
+  cross-fitted dev recall, then step stricter while each recall point given up buys at least 10% fewer false
+  positives, never below 77% (user); see [Goals and release rule](#goals-and-release-rule). On the dry run that is
+  L3000 per 100M at 80.9% (today's default measures ~7,000 at 86.4%; today's L0 ~2,400 at 80.0%). This replaces the earlier "default L100 per
   10M" (= L1000 per 100M, ~70% recall), which the recall goal overrides.
 - **The bundle names its default.** `config.json` `default_severity_level` is written by the ladder and
   required by the validator and Scan for any bundle with levels; Scan's constant is only a placeholder for
   runs with no level grid.
-- **L0** stays "the most malware we can detect with zero known false positives", and is always at least as
-  strict as L1.
+- **FPR 0 (L0)** selects the fitted cut targeting 0.5 false positives per 100 million benign files, half
+  the target of FPR 1. The zero marker remains an integer on the wire.
 - **Honesty comes from measurement:** every release publishes each level's measured rate, interval, recall and
   coverage. The label is a calibration target; the published numbers are the claim.
 - Train/dev/test split unchanged; nothing is selected on test.
@@ -41,26 +42,141 @@ retrain and rescore, which needs the user's go-ahead. Progress is tracked in
 Recorded 2026-12-07 from the user's decisions and the critique discussion. Provisional where marked.
 
 - **Recall goal 84%** at the default, population-weighted, cross-fitted dev (test confirms, never chooses).
-- **Floor 80%** ("within 4% of that goal", read as 4 percentage points): a default below 84% recall is allowed
-  only when it lowers the false-positive rate significantly. "Significantly" is not yet a number; until the
-  user sets one, going below the goal is a reviewed choice (`--default-level`), never automatic. The ladder
-  reports the strictest level reaching 80% and its fitted rate as a fraction of the goal level's, so the
-  trade is visible each release.
+- **The 10:1 trade** (user, 2026-12-07): from the 84% level, step to the next stricter grid level while its
+  false-positive cut is at least 10% per recall point given up. Judged step by step (a good step cannot pay
+  for a bad one), in log rate so steps compound (each point must cut log rate by >= -ln 0.9 = 0.105), on the
+  fitted rates (smooth, less noisy than raw counts). The walk stops at the first step that does not pay.
+- **Floor 77%** (user, 2026-12-07; first proposed as 5 points below the goal, 79%): a hard guardrail against noisy steps near the elbow, where each
+  step is 1-2 recall points on 60-100 events. The ladder records every step weighed (`default_choice.steps`);
+  `--default-level` remains for a reviewed override.
 - **The default moves only on confirmation:** a frozen, served setting must pass independent confirmation
   (fresh data the ladder never saw) before it replaces the incumbent. Candidate and incumbent recall are
   compared pairwise on the same fresh cohort against a recall loss agreed in advance.
 - **Autocollie and training reward recall at the next quieter budget**, guarded at the incumbent default:
   a model is better when it catches more at fewer false positives, never by spending more of the budget.
-  (Open: the tail band is still the per-10M band restated, L100-L1000 per 100M, stricter than an 84%
-  default; re-centering it is a separate decision.)
+  Experiments freeze the incumbent FPR and a target 10% lower (rounded down) from the published bundle
+  (`AZOTH_INCUMBENT_DIR` in Make). Seed search prefers recall at that target when both budgets are
+  observable and distinct. Autocollie requires a positive paired 95% interval at the target, with
+  recall guarded at the incumbent FPR and at the fixed broad guard points. An underpowered holdout
+  cannot establish this gain. Legacy bundles without a published FPR still use the fixed band.
+  (Open: the tail band is still the per-10M band restated, L100-L1000 per 100M, stricter than the
+  recall-chosen default; re-centering it is a separate decision.)
 - **Coverage is part of the claim.** About 2.9% of the population is in file types with no dev or test data.
   Every published rate states its coverage and how high the uncovered share's rate would have to run to use up
   the rest of the budget.
 - **The publish gate's default-level check is circular** (the dev estimate at the default comes from the
   same fit that placed the cut), so it is now a sanity bound (0.8-1.25 times the label) that catches a broken
-  inversion, not evidence. The real check, still to build: an observed rate on independent data at the
-  frozen cut, with its interval, against a prespecified upper bound, plus the recall guard (goal 84%, floor
-  80%); "inconclusive" when there are too few events.
+  inversion, not evidence. For independent confirmation, use observed rates at both frozen defaults on the
+  same fresh cohort. A candidate passes with a confirmed FPR reduction within the allowed recall loss, or
+  a confirmed recall gain within the allowed FPR increase. Its FPR upper bound must satisfy a prespecified
+  ceiling and its recall lower bound must clear the 77% floor. Too few events can leave the result
+  inconclusive.
+
+### Running independent default confirmation
+
+Before scoring, predeclare the sampling plan and all three margins. Use an
+independent cohort with the target population mix within each class, since
+the gate uses unweighted counts. Save its roster as an NPZ with integer
+`row_ids`, `labels` (0 benign, 1 malware), and `file_types`.
+
+Check feasibility before setting the collection window. For example, a ceiling
+of FPR 3000 needs at least 182,686 benign files even with **zero** candidate FPs.
+A recall-loss margin of 0.2 percentage points needs 2,738 malware files to
+establish the recall guard if the models agree on every one. These are
+best-case bounds, not powered sample sizes or proposed release settings.
+Power the actual plan for expected false positives and paired disagreements,
+using a separate pilot or historical cohort, then freeze the plan before
+scoring the confirmation cohort. A cohort with too little evidence is not a pass.
+
+```sh
+python scripts/azoth_default_confirmation.py --size \
+  --max-recall-loss "$MAX_RECALL_LOSS" --max-candidate-fpr-per-100m "$MAX_CANDIDATE_FPR"
+```
+
+For a prospective Hopper cohort, use an exclusive `AFTER_ID` covering
+every row available to either bundle's training, calibration, tuning and
+previous evaluations. Set the inclusive end of the collection window and
+sample sizes before looking at model results:
+
+```sh
+python scripts/azoth_default_confirmation.py --sample roster.npz --db "$DB" \
+  --after-id "$AFTER_ID" --through-id "$THROUGH_ID" \
+  --benign "$BENIGN_COUNT" --malware "$MALWARE_COUNT" --seed "$SEED"
+```
+
+This samples uniformly within each label from usable labelled Hopper rows
+in that ID range, with no model-score filter. It records the eligible
+counts, window, seed and SHA-256 for each selected artifact. It refuses an
+undersized window. This is a sample of **Hopper's labelled intake**. Use it
+to support a deployment-population claim only when the label and report
+collection process supports that claim. An externally sampled and reviewed
+roster can use the same gate.
+
+Freeze the roster and runtime bundles together:
+
+```sh
+python scripts/azoth_default_confirmation.py --freeze frozen.json --roster roster.npz \
+  --incumbent "$INCUMBENT" --candidate "$CANDIDATE" \
+  --max-recall-loss "$MAX_RECALL_LOSS" \
+  --max-fpr-increase-per-100m "$MAX_FPR_INCREASE" \
+  --max-candidate-fpr-per-100m "$MAX_CANDIDATE_FPR"
+```
+
+For a new run, build `scan-confirm-defaults` in the Scan repository with
+`cargo build --release --bin scan-confirm-defaults`. Score the frozen roster
+with the native scorer:
+
+```sh
+make azoth-score-confirmation DB="$DB" \
+  AZOTH_FROZEN_CONFIRMATION=frozen.json AZOTH_STAGED_BUNDLE="$CANDIDATE" \
+  AZOTH_INCUMBENT_DIR="$INCUMBENT" AZOTH_DEFAULT_CONFIRMATION=confirmation.json
+```
+
+The scoring command reconstructs reports from one read-only Hopper
+snapshot and sends each report to both models. Scan applies each bundle's
+own default using its model-only prediction path. The manifest records
+hashes of the exact report stream and scoring binary. Review the sampling
+and report coverage before using the results as release evidence.
+`AZOTH_INCUMBENT_DIR` can point to a preserved copy without changing the
+deployment destination. Publication still checks the confirmation against
+the actual deployed incumbent, so a stale comparison cannot ship a release.
+
+For an incumbent in the old probability cut format, the new Scan binary
+intentionally refuses to load it. Build the same `src/bin/confirm_defaults.rs`
+entry point in a separate checkout of the Scan revision that supports the
+incumbent, and set `AZOTH_CONFIRMATION_INCUMBENT_SCORER` to that binary.
+Keep `AZOTH_CONFIRMATION_SCORER` on the new runtime for the candidate. Both
+executables then receive exactly the same report stream and the manifest
+records both executable hashes. Do not convert the incumbent's policy as
+part of confirmation.
+
+To reuse already scored cohorts, supply a table per bundle with
+`row_ids`, `labels`, `file_types`, `route_names`, a `logits` matrix
+shaped as routes × rows, and scalar `bundle_sha256` identifying the
+bundle used to score it. The preparer requires a continuous curve in
+both bundles. It aligns the rows and replays each default through the
+same curve evaluator used for Scan parity:
+
+```sh
+python scripts/azoth_default_confirmation.py --prepare frozen.json \
+  --incumbent "$INCUMBENT" --candidate "$CANDIDATE" \
+  --incumbent-scores incumbent.npz --candidate-scores candidate.npz \
+  --output confirmation.json
+```
+
+The JSON manifest uses schema `azoth.default_confirmation.v1`. Its fields
+are `schema`, `incumbent_bundle_sha256`, `candidate_bundle_sha256`, `cohort`
+(path relative to the manifest), `cohort_sha256`, `max_recall_loss` (recall
+fraction), `max_fpr_increase_per_100m`, and `max_candidate_fpr_per_100m`.
+The gate checks hashes and unique row identities. The cohort producer is
+responsible for independence, population sampling, and scoring at the
+frozen cuts.
+
+Pass the manifest as `AZOTH_DEFAULT_CONFIRMATION=/path/to/manifest.json`
+when validating or publishing. A supplied manifest must pass. Workflows
+that produce fresh confirmation evidence can set
+`AZOTH_REQUIRE_DEFAULT_CONFIRMATION=1` to reject publication with an
+incumbent and no manifest. Set both flags once the evidence path is ready.
 
 ## Background: why today's levels are not honest
 
@@ -140,9 +256,9 @@ The prototype exposed two limits at the strict end:
 2. **Recall collapses there anyway:** ~5% at 1 per 10M on today's models. Improving it is a modelling
    task, starting with reviewing the top-scoring benign files (some are probably mislabelled).
 
-L0 = L1's decision plus the **known-FP sweep**: after test is evaluated and its numbers recorded, raise
-each L0 cut just above every known benign file (dev and test) that still fires. Published L0 numbers are
-pre-sweep.
+FPR 0 uses the same fitted rate curve as FPR 1, evaluated at 0.5 per 100 million.
+Report fitted and observed rates separately. Use the **known-FP sweep** to list benign files still firing
+at that cut for diagnostic review. A cut changed after seeing test results needs fresh confirmation data.
 
 ### Example: what the cutoffs look like
 
@@ -174,9 +290,8 @@ within a few steps of float32 resolution near 1 (0.06 ppm), which is the saturat
   validate, publish): reads `route_policies.json`, writes the shifted decision for every level, records each
   level's δ, family, estimated rate and basis.
 - **Defaults:** the ladder chooses the default from recall and writes it to `config.json`
-  `default_severity_level`; the validator and Scan refuse a leveled bundle without it. Release notes: anyone
-  passing `-l 25` explicitly gets a far stricter setting than today (per 100M, about 1 in 4 million);
-  today's default behaviour is about L7000.
+  `default_severity_level`; the validator and Scan refuse a leveled bundle without it. Omit the selector or
+  use `-5` to follow the recommendation. Use `--fpr 25` only to pin that exact budget.
 - **Default guard:** the ladder's dev estimate at the default must be within 0.8-1.25 times its label (a sanity
   bound; see Goals and release rule for the independent check that replaces it).
 - **Regression gate:** tail band L100/L250/L500/L1000 per 100M, guards L2500/L10000, and matched
@@ -193,16 +308,30 @@ within a few steps of float32 resolution near 1 (0.06 ppm), which is the saturat
 
 1. **Prototype (done):** cross-fitted curve, out-of-fold pool, population weighting, frontier, measured
    rates of the shipped bundle (log below).
-2. **Whole-system measurement.** Trait floor: measured, then excluded from scope (log, 2026-12-07). Still to
+2. **Whole-system measurement.** Trait floor: measured, then excluded from the model-only FPR claim
+   (log, 2026-12-07). The stored-report floor diagnostic now replays the served curve at FPR 0 and the
+   model default, without prototype shifts. Still to
    measure, by running Scan on benign packages from the test partition (needs read access to the sample
    store): the archive's worst-member roll-up and adopted dependency verdicts, which the model evaluation
    does not see. Report per-file rates and per-package rates by package size (npm median 12,
    mean 89, p99 ~1,000 members). Per-package rates are published alongside the per-file level, not
    folded into it.
+
+   Use `scripts/level_package_fp.py --roster benign.sha256 --full baseline-full.ndjson
+   --baseline baseline.ndjson --with-dependencies followed.ndjson --output package-fp.json` to summarize
+   the captures. Freeze the roster, package bytes, Scan build, traits, bundle and corpus source first.
+   Capture all three on the same inputs at the model default, with full analysis (`--mode slow`) and
+   no refresh (`--no-update`). Use `--follow=none` for both baseline captures and `--follow=dependencies`
+   for the followed compact capture, leaving the other settings unchanged. The full baseline must use
+   `--format json-full --all-members`. Keep unavailable and skipped packages visible as coverage gaps.
+   The paired result measures the net effect of following dependencies, including adopted opinions when
+   enabled. It does not attribute the effect to adoption alone, which needs separately identified adoption
+   evidence. The per-member denominator includes only directly observed verdicts, not omitted or rolled-up
+   member verdicts. Neither rate changes the model's per-file FPR target.
 3. **Implementation** of the ladder, defaults, guard, gate and README changes, with tests for nesting,
    distinct levels, the L0 sweep and the guard.
 4. **One confirmation on test** for the frozen ladder. Accept if the default level's test rate is at or below
-   its label within its 95% interval, its test recall is at least 80% (the floor), L0 has the fewest test FPs,
+   its label within its 95% interval, its test recall is at least 77% (the floor), L0 has the fewest test FPs,
    and levels are ordered. Test is used once; changing the ladder after reading it needs fresh confirmation
    data.
 4b. **Downsampling experiment** (can the rate be predicted for sparse file types?). Take well-sampled file types,
@@ -212,6 +341,13 @@ within a few steps of float32 resolution near 1 (0.06 ppm), which is the saturat
    the worst misses by name. Run on the OOF scores first (no rescore needed; offered, not yet approved), then
    repeat on the retrained production models.
 5. **One nightly, the reviewed deploy, LEVELS.md and release notes.**
+
+   After approval to retrain, run `NIGHTLY_FRESH=1 NIGHTLY_CANDIDATE_ONLY=1 make nightly`. It preserves
+   the validated runtime candidate under `out/models/azoth-last-built/bundle`, without deploying,
+   committing or pushing the bundle. Freeze and confirm against that exact candidate before another
+   build replaces it. Publication is separate: `make azoth-deploy-last-built` runs the release checks
+   and mirrors it when they pass. Apply the reviewed migration override and independent-confirmation
+   options where called for above. The training-only go-ahead is not a publication approval.
 
 Later, as the gold standard: Scan on a random sample of the 296M `unknown` files with flags reviewed. That
 is the only measurement free of label bias and file-type re-weighting.
@@ -262,7 +398,8 @@ maintainability and precision, since Scan has to change for float32 anyway.
    - Scan computes a file's level directly, in O(1), instead of sweeping a grid. A file is hostile at `-l L`
      when its level is at or below L.
    - Levels are strictly ordered: every integer level is its own cut.
-   - L0 is the margin `δ(L1) + L0_MARGIN`, plus the known-FP sweep.
+   - The zero marker uses the path coordinate at 0.5 false positives per 100 million. The positive knots
+     still start at 1.
 4. **The curve is smooth and strictly decreasing.**
    - Start from the population-weighted held-out benign survival `S(δ)` (cross-fitted dev, scaled (K−1)/K).
    - Where `S` rests on at least 50 held-out events: a monotone fit of `log S` against δ, then PCHIP.
@@ -402,18 +539,28 @@ Continuous levels in logit space:
 - [x] **Per 100M** (2026-12-07): `ladder.PER` 1e8; ladder fields `target_per_100M`, `saturated_rate_per_100M`,
       semantics `population_rate_per_100M_v1`; tail band L100/L250/L500/L1000, guards L2500/L10000, contract
       2 (metric keys `recall_at_<L>_per_100M`); gate levels, triage band and README defaults restated.
-- [x] **Default from recall:** `choose_default` in `scripts/azoth_level_ladder.py` (goal 0.84, floor 0.80,
-      `--default-level` for a reviewed override); report carries `default_choice`.
+- [x] **Default from recall:** `choose_default` in `scripts/azoth_level_ladder.py`: goal 0.84, then stricter
+      steps that pay 10% fewer false positives per recall point, floor 0.77 (`--recall-goal`,
+      `--trade-per-point`, `--recall-floor`, `--default-level` for a reviewed override); report carries
+      `default_choice` with every step.
 - [x] **The bundle owns its default:** Scan refuses a leveled bundle without `default_severity_level`; the
       library `Analyzer` uses the bundle's default; bloom-claim levels use their own `CONVICTED_LEVEL` (hopper
-      contract). Collimator validator check: added and tested.
+      contract). Collimator validates the name and range. The release gate compares only legacy fallback
+      constants, and its runtime smoke test verifies Scan writes the staged recommendation without the active FPR.
 - [x] Gate's default-level check is relative (0.8-1.25 times the label) and refuses a ladder report not per 100M.
 - [x] `_fit_tail` keeps the negative-shape likelihood (it used the exponential one for every negative shape, so
       the reported unconstrained shape was wrong); test added.
-- [ ] Independent observed-rate check replacing the circular gate (see Goals and release rule).
-- [ ] `azoth_route_policy_eval` serving-equivalent: curve and fallback for every row, malware-free file types
-      counted (today skipped at `:501`), operating points recorded without a policy (`:526`), curve identity in
-      the report.
+- [x] Independent paired default gate for a supplied frozen cohort.
+- [x] Freeze the roster and budgets, align two logit score tables, and replay both defaults for confirmation.
+- [x] Score a supplied frozen roster against both bundles using Scan's model decisions on the same reports.
+- [x] Sample a prospective labelled Hopper cohort by label beyond an explicitly established exposure cutoff.
+- [x] Rank experiment seeds and paired Autocollie candidates at the next quieter FPR, guarding incumbent recall.
+- [ ] Choose the prospective label collection and sample sizes for routine releases, then require confirmation.
+- [x] Per-filetype and global policy reports, dev replay, and release budget checks evaluate the served curve
+      for every row, including fallback and malware-free slices. The report records the exact model default
+      and curve identity, and the publish gate checks identity, coverage, and comparable FPR units.
+- [x] Bundle documentation includes the exact model default, observed test coverage at each reported FPR,
+      and the uncovered slice's break-even rate. It distinguishes that estimate from corpus-mix counts.
 - [ ] Downsampling experiment (validation 4b).
 - [ ] **Rescore and confirm.**
   - [ ] Fresh nightly (with the user's go-ahead).
@@ -421,28 +568,24 @@ Continuous levels in logit space:
   - [ ] One test confirmation.
   - [ ] Publish gate with the reviewed override.
 - [ ] **Docs and release.**
-  - [ ] LEVELS.md (continuous levels, logit decisions).
-  - [ ] Scan release notes (continuous levels, default L100, `-l 25` now strict).
+  - [x] LEVELS.md (continuous FPR, logit decisions, and gate behavior).
+  - [x] Unreleased Scan notes (continuous FPR, model-specific default, and CLI presets).
   - [ ] Publish under the new model number only.
 
 Still open from earlier steps:
 
 - [ ] Whole-system measurement on benign packages: needs read access to the sample store.
 - [ ] Conservative routing or exclusion for the ~2.9% of the population without dev data.
-- [ ] The L0 known-FP sweep.
+- [ ] List known benign hits at FPR 0 for diagnostic review. The ensemble triage reporter now supports the
+      served curve at `--scope ensemble --kind false-positives --level 0` with no `--no-cutoff` flag.
 - [ ] Review the triage-population list (mp3 dominates the top 100).
 - [ ] Later: one calibrated combiner per filetype producing `t` directly, screened in autocollie on the tail
       band.
 
 ## Open questions
 
-- What counts as "significantly" fewer false positives for going below the 84% recall goal (user to set).
 - Re-centre the tail band and gate levels near the recall-chosen default (today's band is the per-10M band
   restated: stricter than the default).
-- Hopper hard-codes `CriticalLevel = 25` and places its corroboration floors relative to it; with a
-  recall-chosen default near L4000-5000 those floors convict at the default. Decide with hopper.
-- Scan's suspicious band (100x the active level, capped at the grid's maximum) covers the whole grid once the
-  default passes ~L250; whether that band still means anything at a loose default.
 
 - Conservative routing or exclusion for the 2.9% of the population with no test data.
 - Equal per-filetype rates as a later refinement (needs borrowing strength from file groups; plain per-filetype
@@ -674,3 +817,8 @@ Still open from earlier steps:
   3.5pp of recall). L1000 62.1%, L2500 78.6%, L10000 88.1%. Measured from L2250 up; the tail fit below. Tail
   shape unconstrained −0.06 (floored at 0). Population coverage 97.3%. Validator passes. Dev recall here is
   the conservative dev figure; the retrain replaces all of it.
+- 2026-12-07, "significantly" set (user): 1 recall point for 10% fewer false positives, down to 5 points below
+  the goal. Implemented as a stepwise walk from the 84% level (see Goals and release rule). On the dry run's
+  numbers: L5000 -> L4000 cuts 20% for 1.4pt (14%/pt, take), L4000 -> L3000 25% for 2.1pt (12%/pt, take);
+  L3000 -> L2500 fails the trade (16% for 2.3pt, 7%/pt). Default: **L3000, 80.9% dev recall**. Floor then
+  set to 77% (user); the dry-run default is unchanged, since the trade, not the floor, stops the walk.

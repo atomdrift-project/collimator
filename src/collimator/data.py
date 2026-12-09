@@ -1490,6 +1490,12 @@ def _plan(group: list[int], scanned: set[int], tree: dict) -> tuple[set[int], di
     return {r for r in group if r in scanned}, {r: tree[r] for r in group if r in tree}
 
 
+def _trim_member_cache(cache: dict[int, _FileRow], limit: int) -> None:
+    # Keep some decoded members for the next group without retaining entire archives.
+    for stale in list(itertools.islice(cache, max(0, len(cache) - limit // 2))):
+        del cache[stale]
+
+
 def _report_batches(
     conn: Any, ids: list[int], evaluation_labels: dict[int, int] | None = None,
 ) -> Iterator[tuple[list[int], dict[int, dict[str, Any]]]]:
@@ -1497,16 +1503,69 @@ def _report_batches(
     cache: dict[int, _FileRow] = {}
     for group, plan in _fetch_groups(conn, ids, limit):
         reports = _reports(conn, group, evaluation_labels, cache=cache, plan=plan)
-        # Keep some decoded members for the next group without retaining entire archives.
-        for stale in list(itertools.islice(cache, max(0, len(cache) - limit // 2))):
-            del cache[stale]
+        _trim_member_cache(cache, limit)
         yield group, reports
         del reports
+
+
+def iter_cleave_result_batches(
+    dsn: Path | str, ids: list[int], *, evaluation_labels: dict[int, int] | None = None,
+    stats: dict[str, int] | None = None, ordered: bool = False,
+    release_connection: bool = False,
+) -> Iterator[tuple[list[int], dict[int, dict[str, Any]]]]:
+    """Yield bounded ``(row_ids, reports_map)`` chunks.
+
+    Each chunk rebuilds about ``COLLIMATOR_FETCH_MAX_FILES`` member files or fewer
+    (a single archive larger than the limit forms its own chunk) and is released
+    before the next chunk is fetched. Drop references to the yielded dict before
+    advancing the iterator.
+
+    When ``release_connection`` is True, the DB connection is closed before each
+    chunk is yielded so workers do not hold idle-in-transaction Postgres slots
+    during CPU-bound feature extraction (each chunk still runs inside its own
+    repeatable-read transaction).
+    """
+    pending = list(dict.fromkeys(ids)) if ordered else sorted(set(ids))
+    if not pending:
+        return
+    stats = stats if stats is not None else {}
+    stats.update(rows=0, files=0)
+    if not release_connection:
+        with _connect(dsn, repeatable_read=True) as conn:
+            for group, result in _report_batches(conn, pending, evaluation_labels):
+                stats["rows"] += len(result)
+                stats["files"] += sum(len(item["cleave_result"]["files"]) for item in result.values())
+                yield group, result
+                del result
+        return
+
+    limit = _fetch_file_limit()
+    cache: dict[int, _FileRow] = {}
+    with _connect(dsn, repeatable_read=True) as conn:
+        planned = list(_fetch_groups(conn, pending, limit))
+        if not planned:
+            return
+        first_group, first_plan = planned[0]
+        first_result = _reports(conn, first_group, evaluation_labels, cache=cache, plan=first_plan)
+    _trim_member_cache(cache, limit)
+    stats["rows"] += len(first_result)
+    stats["files"] += sum(len(item["cleave_result"]["files"]) for item in first_result.values())
+    yield first_group, first_result
+    del first_result
+    for group, plan in planned[1:]:
+        with _connect(dsn, repeatable_read=True) as conn:
+            result = _reports(conn, group, evaluation_labels, cache=cache, plan=plan)
+        _trim_member_cache(cache, limit)
+        stats["rows"] += len(result)
+        stats["files"] += sum(len(item["cleave_result"]["files"]) for item in result.values())
+        yield group, result
+        del result
 
 
 def iter_cleave_results(
     dsn: Path | str, ids: list[int], *, evaluation_labels: dict[int, int] | None = None,
     stats: dict[str, int] | None = None, ordered: bool = False,
+    release_connection: bool = False,
 ) -> Iterator[tuple[int, dict[str, Any]]]:
     """Yield ``(row_id, item)`` as `fetch_cleave_results` would return them.
 
@@ -1517,19 +1576,14 @@ def iter_cleave_results(
     report are skipped. ``stats``, if given, receives ``rows`` and ``files``
     totals as it runs.
     """
-    pending = list(dict.fromkeys(ids)) if ordered else sorted(set(ids))
-    if not pending:
-        return
-    stats = stats if stats is not None else {}
-    stats.update(rows=0, files=0)
-    with _connect(dsn, repeatable_read=True) as conn:
-        for group, result in _report_batches(conn, pending, evaluation_labels):
-            stats["rows"] += len(result)
-            stats["files"] += sum(len(item["cleave_result"]["files"]) for item in result.values())
-            for rid in group:
-                if rid in result:
-                    yield rid, result[rid]
-            del result
+    for group, result in iter_cleave_result_batches(
+        dsn, ids, evaluation_labels=evaluation_labels, stats=stats, ordered=ordered,
+        release_connection=release_connection,
+    ):
+        for rid in group:
+            if rid in result:
+                yield rid, result[rid]
+        del result
 
 
 def _with_reports(conn: Any, rows: Iterable[CorpusRow]) -> Iterator[Sample]:

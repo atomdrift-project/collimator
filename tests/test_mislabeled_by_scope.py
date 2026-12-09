@@ -37,7 +37,7 @@ def _log_odds_policy(value):
 
 def run_report(tmp_path, monkeypatch, *, levels, scores, labels, kind="false-positives",
                scope="ensemble", requested=25, no_cutoff=False, fallback=.99, dtype=np.float32,
-               filetypes=None, selected_filetypes=None):
+               filetypes=None, selected_filetypes=None, curve_config=None):
     """Scores and cuts are given as probabilities and stored as log-odds, as the pipeline writes them."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     names = list(scores)
@@ -52,11 +52,13 @@ def run_report(tmp_path, monkeypatch, *, levels, scores, labels, kind="false-pos
     }}))
     (tmp_path / "config.json").write_text(json.dumps({"cut_space": "logit", "levels": [
         {"level": 0, "hostile": {"thresholds": {"general": _cut(fallback)}}},
-    ]}))
+    ], **(curve_config or {})}))
     argv = ["mislabeled_by_scope.py", "--score-table", str(tmp_path / "score_table.npz"),
             "--route-policies", str(tmp_path / "route_policies.json"), "--scope", scope,
-            "--kind", kind, "--level", str(requested), "--db", "",
+            "--kind", kind, "--db", "",
             "--output", str(tmp_path / "report.json")]
+    if requested is not None:
+        argv.extend(["--level", str(requested)])
     if no_cutoff:
         argv.append("--no-cutoff")
     if selected_filetypes is not None:
@@ -64,6 +66,21 @@ def run_report(tmp_path, monkeypatch, *, levels, scores, labels, kind="false-pos
     monkeypatch.setattr(sys, "argv", argv)
     triage.main()
     return json.loads((tmp_path / "report.json").read_text())
+
+
+@pytest.mark.parametrize("requested,level,expected", [(None, 333, [1, 2]), (0, 0, [1])])
+def test_curve_known_fp_sweep_uses_actual_firing_marker(tmp_path, monkeypatch, requested, level, expected):
+    config = {"default_severity_level": 333, "level_curve": {
+        "per": 100_000_000, "a_last": 0, "a_max": 2, "l0_t": 3,
+        "knots": [[1, 2], [1000, -1]], "fallback": {"l0": 0, "sweep": 0},
+    }}
+    result = run_report(tmp_path, monkeypatch, levels=[],
+                        scores={"general": [.01, .01, .01], "filegroups/archive": [.99, .82, .2]},
+                        labels=[0, 0, 0], requested=requested, curve_config=config)
+    assert result["level"] == level
+    assert [row["row_id"] for row in result["false_positives"]] == expected
+    assert result["false_positives"][0]["first_level"] == 0
+    assert result["false_positives"][0]["routes"] == []
 
 
 @pytest.mark.parametrize("kind,label,scores,key", [

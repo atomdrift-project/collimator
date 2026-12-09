@@ -169,3 +169,20 @@ def test_multi_spec_worker_keeps_a_bounded_number_of_specs(reports, tmp_path, mo
     jobs = tuple((name, str(paths[name]), specs[name].total_features) for name in ("a", "b", "ab"))
     _collect_multi(path, [(rows, jobs)], 1)
     assert len(features._worker_spec_cache) == 2
+
+
+def test_metadata_extraction_pool_recycle_replaces_worker_processes(reports):
+    path, rows = reports
+    spec = features.FeatureSpec(presence_vocab=["a"], feature_names=["present:a"], total_features=1)
+    expected, _ = collect(path, rows, spec, 1)
+    with features.MetadataExtractionPool(2) as pool:
+        first, first_stats = collect(path, rows, spec, 2, pool)
+        first_pids = {stat["worker_pid"] for stat in first_stats}
+        pool.recycle()
+        second, second_stats = collect(path, rows, spec, 2, pool)
+        second_pids = {stat["worker_pid"] for stat in second_stats}
+        assert first == expected
+        assert second == expected
+        assert first_pids and second_pids
+        assert first_pids.isdisjoint(second_pids)
+    assert pool.pool is None

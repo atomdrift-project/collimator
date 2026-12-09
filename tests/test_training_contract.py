@@ -20,6 +20,26 @@ from collimator.autocollie_selection import evaluation_cohort
 from collimator.demo import add_sample, create_schema, set_report
 
 
+def test_paired_scoring_checks_frozen_fpr_and_identical_candidate_rows(tmp_path, monkeypatch):
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"level_semantics": "population_rate_per_100M_v1",
+                                  "default_severity_level": 3000}))
+    scores = tmp_path / "candidate.npz"
+    np.savez(scores, row_ids=[20, 10], probs=[.8, .3], operating_fprs=[3000, 2700])
+    args = SimpleNamespace(candidate_scores=scores, db=None, deploy_root=tmp_path)
+    monkeypatch.setattr(baseline, "_fetch_labels", lambda _, ids: (ids == 20).astype(int))
+    paired = baseline._paired_tail_band(args, np.array([10, 20]), np.array([.2, .7]))
+    assert paired["rows"] == 2
+    assert paired["operating_objective"] == {
+        "incumbent_fpr": 3000, "target_fpr": 2700, "resolved": False,
+    }
+    assert "identical" in baseline._paired_tail_band(args, np.array([20]), np.array([.7]))["error"]
+    config.write_text(json.dumps({"level_semantics": "population_rate_per_100M_v1",
+                                  "default_severity_level": 2700}))
+    assert "frozen" in baseline._paired_tail_band(
+        args, np.array([10, 20]), np.array([.2, .7]))["error"]
+
+
 @pytest.fixture(autouse=True)
 def clear_feature_config():
     features.feature_config_from_env.cache_clear()

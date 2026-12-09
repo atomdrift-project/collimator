@@ -186,9 +186,14 @@ def test_experiment_replays_exact_nonconsecutive_ensemble_members(tmp_path, monk
     monkeypatch.setenv('COLLIMATOR_ENSEMBLE_SEEDS', '42,44')
     monkeypatch.setenv('COLLIMATOR_NUM_THREADS', '1')
     monkeypatch.delenv('AZOTH_CHECKPOINT_DIR', raising=False)
+    monkeypatch.setenv("COLLIMATOR_AZOTH_INCUMBENT_DIR", str(tmp_path))
+    (tmp_path / "config.json").write_text(
+        '{"level_semantics":"population_rate_per_100M_v1","default_severity_level":3000}'
+    )
     db=tmp_path/'demo.db'
     create_demo_db(db,n_benign=80,n_malware=80,seed=7)
-    result=experiment.run_experiment(db,train_samples=80,max_test_samples=30,
+    output = tmp_path / "output"
+    result=experiment.run_experiment(db,output_dir=output,train_samples=80,max_test_samples=30,
         n_workers=1,n_folds=0,n_estimators=3,early_stopping_rounds=0,
         min_child_samples=2,min_child_weight=.001,learner='azoth',device='cpu',
         seed_search_k=3,save_all_seeds=False)
@@ -196,6 +201,12 @@ def test_experiment_replays_exact_nonconsecutive_ensemble_members(tmp_path, monk
     assert result['experiment_spec']['ensemble_seeds']==[42,44]
     assert result['ensemble_seeds']==[42,44]
     assert result['n_seed_models_shipped']==2
+    assert result["experiment_spec"]["operating_objective"] == {
+        "incumbent_fpr": 3000, "target_fpr": 2700,
+    }
+    assert result["sampled_test_metrics"]["operating_objective"]["resolved"] is False
+    with np.load(output / "runs" / f"{result['experiment_key']}_holdout_scores.npz") as scores:
+        assert scores["operating_fprs"].tolist() == [3000, 2700]
 
 
 @pytest.mark.parametrize("nightly", [False, True])

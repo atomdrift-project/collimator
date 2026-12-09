@@ -27,7 +27,7 @@ def main() -> int:
     args = parser.parse_args()
 
     env = os.environ.copy()
-    env["SCAN_MODELS_DIR"] = str(args.models_dir)
+    env["SCAN_MODELS_DIR"] = str(args.models_dir.resolve())
     env["SCAN_NO_UPDATE"] = "1"
     # Ask for the full per-file result (newline-delimited JSON: a header, then one
     # record per file) and read route scores from its `ml.mods[].rte`.
@@ -83,6 +83,17 @@ def main() -> int:
     skipped = [s for s in (ml.get("skip") or []) if isinstance(s, dict)]
 
     errors: list[str] = []
+    config_path = args.models_dir / "config.json"
+    if config_path.is_file():
+        expected = json.loads(config_path.read_text()).get("default_severity_level")
+        if expected is not None:
+            header = records[0] if records else {}
+            stamp = header.get("scan", {}) if isinstance(header, dict) and header.get("v") == 8 else {}
+            actual = stamp.get("default_fpr")
+            if type(actual) is not int or actual != expected:
+                errors.append(f"runtime default_fpr={actual!r} does not match the staged recommendation {expected!r}")
+            if "effective_fpr" in stamp or "level" in stamp:
+                errors.append("full JSON carries a caller-specific FPR or legacy active level")
     if "dropping specialist" in logs.lower():
         errors.append("scan dropped at least one specialist")
     for model in args.required_model:

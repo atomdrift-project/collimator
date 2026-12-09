@@ -186,3 +186,32 @@ def test_a_job_extracts_under_its_own_feature_settings_and_restores_them(monkeyp
     with features._job_feature_env(None):
         assert features.feature_config_from_env() == before
     features.feature_config_from_env.cache_clear()
+
+
+def test_prefetched_unit_rows_overlaps_next_scan_while_preserving_order(scorer):
+    import threading
+
+    second_started = threading.Event()
+    release_second = threading.Event()
+
+    def fake_fetch(_db, file_types, _max_id):
+        ft = file_types[0]
+        if ft == "t2":
+            second_started.set()
+            assert release_second.wait(timeout=5)
+        return [(ft,)]
+
+    scorer["_fetch_route_rows"] = fake_fetch
+    units = [(("t1",), ("r1",)), (("t2",), ("r2",)), (("t3",), ("r3",))]
+    seen = []
+    for index, fts, routes, rows in scorer["_iter_prefetched_unit_rows"](units, "db", 0, ahead=2):
+        seen.append((index, fts, routes, rows))
+        if index == 0:
+            # While unit 0 is being scored, unit 1 must already be fetching in the background.
+            assert second_started.wait(timeout=5)
+            release_second.set()
+    assert seen == [
+        (0, ("t1",), ("r1",), [("t1",)]),
+        (1, ("t2",), ("r2",), [("t2",)]),
+        (2, ("t3",), ("r3",), [("t3",)]),
+    ]

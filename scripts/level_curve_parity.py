@@ -34,30 +34,6 @@ from collimator import data, ladder, policy  # noqa: E402
 LEVELS = (0, 1, 10, 100, 250, 1000, 2500, 10000)  # per 100M
 
 
-def row_levels(table: dict, config: dict, policies: dict, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Each row's path coordinate and real level (NaN: flagged at no level)."""
-    curve = config["level_curve"]
-    routes = [str(r) for r in table["route_names"]]
-    t = np.full(len(rows), -np.inf)
-    fts = table["file_types"][rows]
-    for ft in np.unique(fts):
-        pick = np.flatnonzero(fts == ft)
-        idx = rows[pick]
-        scores = {name: table[policy.SCORE_KEY][j][idx] for j, name in enumerate(routes)}
-        route = policies["routes"].get(f"filetypes/{ft}", {})
-        if policy.routing_levels(scores, config, policies, str(ft)) is route.get("levels"):
-            base = route["ladder_base"]
-            l0, sweep = base["l0"], base["sweep"]
-        else:
-            cut = curve["fallback"]
-            l0 = {"thresholds": {name: cut["l0"] for name in scores}} if cut["l0"] is not None else {}
-            sweep = {"thresholds": {name: cut["sweep"] for name in scores}} if cut["sweep"] is not None else {}
-        m0 = policy.margin(scores, l0, len(idx))
-        m25 = policy.margin(scores, sweep, len(idx))
-        t[pick] = ladder.path_coordinate(m0, m25, curve["a_last"])
-    return t, ladder.level_of(t, curve["l0_t"], curve["knots"])
-
-
 def _score_table(args, config: dict) -> Path:
     """The bundle's score table: given, carried, or the one config.json names (checked against its hash)."""
     if args.score_table:
@@ -104,7 +80,7 @@ def main() -> int:
     buckets = table["sha_bucket"]
     dev = np.flatnonzero((buckets >= data.TEST_BUCKET_MAX) & (buckets < data.DEV_BUCKET_MAX))
 
-    t, _ = row_levels(table, config, policies, dev)
+    t, _ = ladder.row_levels(table, config, policies, dev)
     labels = table["labels"][dev]
     benign, malware = np.flatnonzero(labels == 0), np.flatnonzero(labels == 1)
     chosen = set(benign[np.argsort(-t[benign], kind="stable")[: args.top_benign]].tolist())
@@ -117,7 +93,7 @@ def main() -> int:
     chosen.update(rng.choice(len(dev), size=min(args.random, len(dev)), replace=False).tolist())
     rows = dev[np.array(sorted(chosen))]
 
-    t, level = row_levels(table, config, policies, rows)
+    t, level = ladder.row_levels(table, config, policies, rows)
     routes = [str(r) for r in table["route_names"]]
     cases = []
     for k, row in enumerate(rows):

@@ -244,15 +244,20 @@ def _paired_tail_band(args, row_ids: np.ndarray, deployed: np.ndarray) -> dict[s
     """Candidate minus deployed on the rows both scored, labelled with current labels."""
     with np.load(args.candidate_scores, allow_pickle=False) as data:
         cand_ids, cand_probs = data["row_ids"].astype(np.int64), data["probs"]
+        operating = tuple(int(x) for x in data["operating_fprs"]) if "operating_fprs" in data else None
+    if cand_ids.size == 0:
+        return {"error": "candidate holdout is empty"}
     order = np.argsort(cand_ids)
     cand_ids, cand_probs = cand_ids[order], cand_probs[order]
     pos = np.searchsorted(cand_ids, row_ids)
     found = (pos < cand_ids.size) & (cand_ids[np.minimum(pos, cand_ids.size - 1)] == row_ids)
     labels = _fetch_labels(args.db, row_ids)
     keep = found & (labels >= 0)
-    if not keep.any():
-        return {"error": "no rows in common with the candidate's holdout"}
-    out = _tail.paired_bootstrap(labels[keep], cand_probs[pos[keep]], deployed[keep])
+    if not keep.size or not keep.all() or cand_ids.size != row_ids.size:
+        return {"error": "candidate scores do not cover the identical labeled holdout"}
+    if operating is not None and _tail.operating_levels(args.deploy_root / "config.json") != operating:
+        return {"error": "paired baseline does not match the candidate's frozen incumbent FPR"}
+    out = _tail.paired_bootstrap(labels[keep], cand_probs[pos[keep]], deployed[keep], operating=operating)
     out.update(rows=int(keep.sum()), rows_missing_from_candidate=int((~found).sum()))
     return out
 

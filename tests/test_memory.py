@@ -95,6 +95,25 @@ def test_kernel_floor_pauses_workers_even_when_arc_is_large(memory_files, monkey
     assert features.clamp_workers_to_available_ram(24, allow_zero=True) == 0
 
 
+def test_kernel_floor_tapers_headroom_smoothly_near_minimum(memory_files, monkeypatch):
+    monkeypatch.delenv("COLLIMATOR_MEM_CEILING_GB", raising=False)
+    monkeypatch.setenv("COLLIMATOR_MEM_MIN_AVAILABLE_GB", "12")
+    memory_files["/proc/spl/kstat/zfs/arcstats"] = (
+        f"name type data\nsize 4 {20 * 2**30}\nc_min 4 {8 * 2**30}\n"
+    )
+    samples = []
+    for avail_gib in (11.9, 12.0, 12.1, 15.0, 18.0, 24.0):
+        memory_files["/proc/meminfo"] = (
+            f"MemTotal: {251 * 2**20} kB\nMemAvailable: {int(avail_gib * 2**20)} kB\n"
+        )
+        samples.append(features.ram_headroom_gb(2))
+    assert samples[0] == 0.0 and samples[1] == 0.0
+    # Crossing 12 GiB by 0.1 GiB must not jump straight to ~22 GiB of ARC headroom.
+    assert 0.0 < samples[2] < 0.5
+    assert samples[2] < samples[3] < samples[4] < samples[5]
+    assert samples[5] == pytest.approx(24.0 + 12.0 - 2.0, abs=0.05)
+
+
 @pytest.mark.parametrize("meminfo", [
     FileNotFoundError(), PermissionError(), "", "MemTotal: 1024 kB\n",
     "MemAvailable: 1024 kB\n", "MemTotal: 1024 kB\nMemAvailable: invalid kB\n",

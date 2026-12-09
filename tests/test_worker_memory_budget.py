@@ -236,3 +236,155 @@ def test_extraction_pool_recycles_workers(monkeypatch):
     with features._extract_pool(2, spec=object()):
         pass
     assert seen["max_tasks_per_child"] == features._EXTRACT_TASKS_PER_WORKER
+
+
+def test_recovery_from_throttling_ramps_gradually_instead_of_stampeding(monkeypatch, budget_env):
+    headroom = {"gb": 0.0}
+    monkeypatch.delenv("COLLIMATOR_FIT_RESOURCE_DIR", raising=False)
+    monkeypatch.setattr(features, "ram_headroom_gb", lambda reserve: headroom["gb"])
+    budget = features._extraction_budget(48)
+
+    # Start throttled at 0, then headroom jumps to cover all 48 workers at once.
+    assert budget(running=0) == 0
+    headroom["gb"] = 200.0
+    ramp = [budget(running=0) for _ in range(7)]
+    assert ramp == [4, 8, 12, 18, 27, 40, 48]
+
+    # Memory pressure still cuts immediately (no ramp-down delay).
+    headroom["gb"] = 0.0
+    assert budget(running=48) == 0
+
+    # Fresh unit with ample RAM still starts at full concurrency on the initial tick.
+    headroom["gb"] = 200.0
+    fresh = features._extraction_budget(48)
+    assert fresh(running=0) == 48
+
+
+def test_throttled_pool_recycles_idle_workers_and_ramps_fresh_pool(monkeypatch, budget_env):
+    """When idle workers pin RAM at ~0 admission, drain, replace the pool, and ramp cleanly."""
+    clock = 0.0
+    headroom = 0.0  # trapped by bloated idle workers
+    monkeypatch.delenv("COLLIMATOR_FIT_RESOURCE_DIR", raising=False)
+    monkeypatch.setattr(features.time, "monotonic", lambda: clock)
+    monkeypatch.setattr(features, "ram_headroom_gb", lambda reserve: headroom)
+    monkeypatch.setattr(features, "_POOL_RECYCLE_WAIT_SECONDS", 20.0)
+    monkeypatch.setattr(features, "_POOL_RECYCLE_COOLDOWN_SECONDS", 120.0)
+    monkeypatch.setattr(features, "_POOL_RECYCLE_MIN_IDLE_GB", 8.0)
+
+    class TrackedPool(ManualPool):
+        def __init__(self, pids):
+            super().__init__()
+            self._processes = {pid: object() for pid in pids}
+
+    old_pool = TrackedPool(range(100, 116))  # 16 bloated workers
+    fresh_pool = TrackedPool([])             # 0 processes until lazy spawn
+    recycled_pools = []
+
+    def fake_anon_gb(pid):
+        return 2.0 if pid in old_pool._processes else 0.5
+
+    monkeypatch.setattr(features, "_worker_anon_gb", fake_anon_gb)
+
+    def recycle_pool():
+        nonlocal headroom
+        recycled_pools.append(True)
+        headroom = 100.0  # shutting down 16x2 GiB bloated workers freed RAM
+        return fresh_pool
+
+    active_pool = {"pool": old_pool}
+    tick = 0
+
+    def wait(pending, *, timeout, return_when):
+        nonlocal clock, tick
+        tick += 1
+        # First two ticks: stay throttled with no task finishing so wait timer expires.
+        if not recycled_pools and tick <= 2:
+            clock += features._WORKER_BUDGET_REFRESH_SECONDS
+            return set(), pending
+        # Drain in-flight task(s) on whichever pool owns them.
+        if any(f in pending for f, _, _ in old_pool.submitted):
+            return old_pool.complete_one(pending)
+        # On the fresh pool, advance clock once to observe ramp from 4 -> 8.
+        clock += features._WORKER_BUDGET_REFRESH_SECONDS
+        return fresh_pool.complete_one(pending)
+
+    monkeypatch.setattr(features, "wait", wait)
+    results = list(features._memory_budgeted_unordered_iter(
+        active_pool["pool"], abs, range(-20, 0), n_workers=16, recycle_pool=recycle_pool,
+    ))
+    assert sorted(results) == list(range(1, 21))
+    assert len(recycled_pools) == 1
+    assert len(old_pool.submitted) < 20
+    assert len(fresh_pool.submitted) > 0
+    assert len(old_pool.submitted) + len(fresh_pool.submitted) == 20
+
+
+def test_transient_throttle_does_not_recycle_pool(monkeypatch, budget_env):
+    """A single throttled tick shorter than _POOL_RECYCLE_WAIT_SECONDS must not recycle."""
+    clock = 0.0
+    headroom = 0.0
+    monkeypatch.delenv("COLLIMATOR_FIT_RESOURCE_DIR", raising=False)
+    monkeypatch.setattr(features.time, "monotonic", lambda: clock)
+    monkeypatch.setattr(features, "ram_headroom_gb", lambda reserve: headroom)
+    monkeypatch.setattr(features, "_POOL_RECYCLE_WAIT_SECONDS", 30.0)
+    monkeypatch.setattr(features, "_worker_anon_gb", lambda pid: 2.0)
+
+    pool = ManualPool()
+    pool._processes = {pid: object() for pid in range(16)}
+    recycled = []
+    calls = 0
+
+    def wait(pending, *, timeout, return_when):
+        nonlocal clock, headroom, calls
+        calls += 1
+        clock += features._WORKER_BUDGET_REFRESH_SECONDS
+        if calls == 1:
+            headroom = 100.0  # recovers after 10s (< 30s wait)
+            return set(), pending
+        return pool.complete_one(pending)
+
+    monkeypatch.setattr(features, "wait", wait)
+    results = list(features._memory_budgeted_unordered_iter(
+        pool, abs, range(-8, 0), n_workers=16,
+        recycle_pool=lambda: (recycled.append(1) or pool),
+    ))
+    assert sorted(results) == list(range(1, 9))
+    assert recycled == []
+
+
+def test_metadata_pool_recycles_between_passes_only_when_bloated_and_tight(monkeypatch, budget_env):
+    monkeypatch.delenv("COLLIMATOR_FIT_RESOURCE_DIR", raising=False)
+    pool_box = features.MetadataExtractionPool(16)
+    fake_pool = ManualPool()
+    fake_pool._processes = {pid: object() for pid in range(16)}
+    pool_box.pool = fake_pool
+    recycled = []
+    monkeypatch.setattr(pool_box, "recycle", lambda: recycled.append(True))
+    monkeypatch.setattr(features, "_worker_anon_gb", lambda pid: 2.0)  # 32 GiB total
+
+    # Ample headroom covers all 16 workers -> keep warm pool.
+    monkeypatch.setattr(features, "ram_headroom_gb", lambda reserve: 100.0)
+    assert pool_box.maybe_recycle_if_bloated() is False
+    assert recycled == []
+
+    # Tight headroom (would start throttled) + 32 GiB held -> recycle between passes.
+    monkeypatch.setattr(features, "ram_headroom_gb", lambda reserve: 4.0)
+    assert pool_box.maybe_recycle_if_bloated() is True
+    assert recycled == [True]
+
+
+def test_trim_worker_heap_only_runs_gc_above_threshold(monkeypatch):
+    gc_calls = []
+    trim_calls = []
+    monkeypatch.setattr(features.gc, "collect", lambda: gc_calls.append(1))
+    monkeypatch.setattr(features, "_LIBC_MALLOC_TRIM", lambda pad: trim_calls.append(pad))
+
+    monkeypatch.setattr(features, "_worker_anon_gb", lambda pid: 0.25)
+    features._trim_worker_heap()
+    assert gc_calls == []
+    assert trim_calls == [0]
+
+    monkeypatch.setattr(features, "_worker_anon_gb", lambda pid: 1.50)
+    features._trim_worker_heap()
+    assert gc_calls == [1]
+    assert trim_calls == [0, 0]

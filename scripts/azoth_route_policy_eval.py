@@ -26,6 +26,7 @@ so the cases worth fixing first surface at the top.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import sys
@@ -38,7 +39,7 @@ _SRC = Path(__file__).resolve().parent.parent / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-from collimator import data, policy, thresholds  # noqa: E402
+from collimator import data, ladder, policy, thresholds  # noqa: E402
 
 
 def _route_probs_dense(scores: np.ndarray, route_idx: int) -> np.ndarray:
@@ -269,6 +270,7 @@ def _write_markdown(path: Path, payload: dict[str, Any]) -> None:
         f"- Partition: `{payload['partition']}`",
         f"- Score table: `{payload['score_table']}`",
         f"- Route policies: `{payload['route_policies']}`",
+        f"- Decision rule: `{payload['decision_rule']}`",
         f"- Rows in partition: {payload['rows']} "
         f"({payload['malware']} malware, {payload['benign']} benign)",
         "",
@@ -439,6 +441,11 @@ def main() -> int:
         default="test",
         help="Eval partition. test = locked headline slice (default).",
     )
+    parser.add_argument("--config", type=Path, help="Bundle config.json, beside the route policies by default.")
+    parser.add_argument(
+        "--level", type=int, action="append", default=[],
+        help="Additional integer budget per 100M to evaluate on the served curve. Repeatable.",
+    )
     parser.add_argument(
         "--fp-budget",
         type=int,
@@ -479,6 +486,33 @@ def main() -> int:
 
     with open(args.route_policies) as f:
         route_policies = json.load(f)
+    if any(not 0 <= level <= 65535 for level in args.level):
+        parser.error("--level must be between 0 and 65535")
+    config_path = args.config or args.route_policies.with_name("config.json")
+    config_bytes = config_path.read_bytes() if args.config or config_path.is_file() else None
+    config = json.loads(config_bytes) if config_bytes is not None else {}
+    curve_levels = None
+    evaluated_levels = ()
+    default_level = config.get("default_severity_level")
+    if config.get("level_curve"):
+        if type(default_level) is not int or not 0 <= default_level <= ladder.WIRE_MAX_LEVEL:
+            raise ValueError("curve bundle is missing a valid default_severity_level")
+        rows = np.flatnonzero(partition_mask)
+        curve_levels = np.full(len(partition_mask), np.nan)
+        _, real_levels = ladder.row_levels(
+            {"route_names": route_names, "file_types": file_types_all, policy.SCORE_KEY: scores},
+            config, route_policies, rows,
+        )
+        curve_levels[rows] = ladder.wire_levels(real_levels)
+        grid = {int(item["level"]) for item in config.get("levels", [])}
+        max_fpr = ladder.bundle_max_fpr(config)
+        preset_fprs = {
+            ladder.resolve_preset_fpr(preset, default_level, max_fpr)
+            for preset in ladder.PRESET_LEVELS
+        }
+        evaluated_levels = tuple(sorted(grid | preset_fprs | {0, 1, 10, 25, 50, 100, 250, 500, 1000, 2500, 10000,
+                                                              default_level, *args.level}))
+        curve_bases = ladder.curve_bases(route_policies)
     policies_by_filetype: dict[str, dict[str, Any]] = {}
     for route_name, route_payload in route_policies.get("routes", {}).items():
         if route_payload.get("filetype"):
@@ -497,9 +531,6 @@ def main() -> int:
         labels_slice = labels_all[slice_mask]
         n_mal_slice = int(np.sum(labels_slice == 1))
         n_ben_slice = int(np.sum(labels_slice == 0))
-        if n_mal_slice == 0:
-            # Skip slices with no malware in this partition; recall is undefined.
-            continue
         file_group = ""
         # Same row's file_group is constant across the slice; pick the first.
         groups_in_slice = set(file_groups_all[slice_mask].tolist()) - {""}
@@ -516,14 +547,31 @@ def main() -> int:
             slice_mask,
             policy_payload,
         )
-        if not probs_by_route:
+        if not probs_by_route and curve_levels is None:
             continue
-        slice_metrics = _slice_metrics(probs_by_route, labels_slice, fp_budgets=fp_budgets)
+        slice_metrics = (
+            _slice_metrics(probs_by_route, labels_slice, fp_budgets=fp_budgets)
+            if probs_by_route else {"routes": {}}
+        )
 
         # Deployed OR-rule operating points, by (level, severity).
         deployed_or_by_level: dict[tuple[int, str], dict[str, Any]] = {}
         deployed_or_summary: dict[str, Any] | None = None
-        if policy_payload:
+        if curve_levels is not None:
+            levels = curve_levels[slice_mask]
+            source = "filetype_base" if ladder.curve_base_for(curve_bases, file_type) is not None else "general_fallback"
+            for level_no in evaluated_levels:
+                hit = levels <= level_no
+                tp = int(np.count_nonzero(hit & (labels_slice == 1)))
+                fp = int(np.count_nonzero(hit & (labels_slice == 0)))
+                deployed_or_by_level[(level_no, "hostile")] = {
+                    "tp": tp, "fp": fp,
+                    "recall": tp / n_mal_slice if n_mal_slice else math.nan,
+                    "active_routes": list(probs_by_route),
+                    "decision_source": source,
+                }
+            deployed_or_summary = deployed_or_by_level.get((default_level, "hostile"))
+        elif policy_payload:
             for level in policy_payload.get("levels", []):
                 level_no = int(level["level"])
                 for severity in ("hostile",):
@@ -558,12 +606,17 @@ def main() -> int:
         "partition": args.partition,
         "score_table": str(args.score_table),
         "route_policies": str(args.route_policies),
+        "decision_rule": "served_curve" if curve_levels is not None else "saved_policy_sweep",
         "rows": n_rows,
         "malware": n_mal,
         "benign": n_ben,
         "fp_budgets": list(fp_budgets),
         "filetypes": per_filetype,
     }
+    if curve_levels is not None:
+        payload["bundle_config_sha256"] = hashlib.sha256(config_bytes).hexdigest()
+        payload["served_curve_sha256"] = ladder.curve_identity(config, route_policies)
+        payload["default_level"] = default_level
 
     # JSON keys must be strings — flatten (level, severity) tuples.
     def _flatten(obj: Any) -> Any:

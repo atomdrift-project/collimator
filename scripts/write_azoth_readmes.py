@@ -19,11 +19,10 @@ _SCRIPTS = Path(__file__).resolve().parent
 if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
 
-from collimator import bundle  # noqa: E402  — late import after sys.path patch
+from collimator import bundle, data, ladder as ladder_mod, policy  # noqa: E402  — late import after sys.path patch
 from collimator.thresholds import (  # noqa: E402
     DEFAULT_SEVERITY_LEVEL,
     _CHART_LEVELS_PER_100M,
-    default_recall_per_100M_field,
 )
 from azoth_calibrate_ensemble import _clopper_pearson_fp_per_million_upper  # noqa: E402
 
@@ -56,6 +55,10 @@ _LEVEL_CONTRACT_NOTE = (
 # grid so the README prose tracks the grid instead of hardcoding an
 # endpoint (the grid runs from the strictest L0 to the loosest tail level).
 _LEVEL_RANGE_LABEL = f"L{RECALL_CURVE_LEVELS[0]}..L{RECALL_CURVE_LEVELS[-1]}"
+
+
+def _chart_levels() -> tuple[int, ...]:
+    return tuple(sorted({*RECALL_CURVE_LEVELS, DEFAULT_RECALL_LEVEL}))
 
 # Stroke colors for SVG recall curves. Kept in one place so per-filetype and
 # top-level charts stay visually consistent.
@@ -163,7 +166,7 @@ def _render_recall_svg(
     plot_w = width - margin_left - margin_right
     plot_h = height - margin_top - margin_bottom
 
-    levels = list(levels if levels is not None else RECALL_CURVE_LEVELS)
+    levels = list(levels if levels is not None else _chart_levels())
     n_levels = len(levels)
     palette = {**_CURVE_COLORS, **(colors or {})}
     dashed = dashed or set()
@@ -240,7 +243,7 @@ def _render_recall_svg(
         )
         parts.append(
             f'<text class="deploy-label" x="{x_def + 4:.1f}" y="{margin_top + 12}" '
-            f'text-anchor="start">deploy L{DEFAULT_RECALL_LEVEL}</text>'
+            f'text-anchor="start">reported {_DEFAULT_LEVEL_LABEL}</text>'
         )
     for mark_level, mark_label in (markers or {}).items():
         if mark_level not in levels:
@@ -369,7 +372,7 @@ def _extract_recall_curve(block: dict[str, Any] | None) -> list[tuple[int, float
     to break the line. Returns one tuple per level in the deploy grid."""
     out: list[tuple[int, float]] = []
     src = block or {}
-    for lvl in RECALL_CURVE_LEVELS:
+    for lvl in _chart_levels():
         raw = src.get(f"recall_at_{lvl}_per_100M")
         try:
             value = float(raw) if raw is not None else float("nan")
@@ -394,7 +397,7 @@ def _corpus_weighted_ensemble_curve(
     reflects classifier quality, not container-shape scoring."""
     out: list[tuple[int, float]] = []
     ft_dict = (metrics or {}).get("filetypes", {}) or {}
-    for lvl in RECALL_CURVE_LEVELS:
+    for lvl in _chart_levels():
         numer = 0.0
         denom = 0.0
         for ft, entry in ft_dict.items():
@@ -487,18 +490,8 @@ def _load_per_filetype_metrics(root: Path) -> dict[str, Any]:
 
 
 def _warn_if_operating_level_unresolved(metrics: dict[str, Any]) -> None:
-    """Loudly flag metrics that can't populate the headline recall column.
-
-    The bundle README headlines ``Recall @ L{DEFAULT_SEVERITY_LEVEL}``, read
-    from ``per_filetype_metrics.json``. If that metrics file was computed on
-    an older grid (e.g. a pre-L25 bundle, or one whose carry-forward reused
-    stale per-filetype entries), the field is absent and the whole column
-    renders as em dashes — silently. In the real deploy pipeline
-    compute_routed_metrics always runs before this script, so this only trips
-    on an out-of-band README regen against a stale metrics file; recompute the
-    metrics (``make azoth-deploy`` / ``azoth-validate``) to fix it.
-    """
-    field = default_recall_per_100M_field()
+    """Flag stale per-filetype metrics that lack the displayed recall point."""
+    field = _operating_recall_field()
     ft_dict = (metrics or {}).get("filetypes", {}) or {}
     resolved = any(
         isinstance((entry or {}).get("ensemble"), dict)
@@ -511,8 +504,7 @@ def _warn_if_operating_level_unresolved(metrics: dict[str, Any]) -> None:
         print(
             f"WARNING: per_filetype_metrics.json carries no {field} for any "
             f"filetype — the 'Recall @ {_DEFAULT_LEVEL_LABEL}' column will be "
-            f"blank. The metrics predate the current L{DEFAULT_SEVERITY_LEVEL} "
-            f"grid; recompute them (make azoth-deploy / azoth-validate) before "
+            "blank. Recompute the metrics (make azoth-validate) before "
             f"regenerating READMEs.",
             file=sys.stderr,
         )
@@ -622,7 +614,7 @@ def _headline_filetypes(
     def sort_key(item: tuple[str, dict[str, Any]]) -> tuple[float, float, str]:
         ft, entry = item
         ens = entry.get("ensemble") or {}
-        r3 = ens.get(default_recall_per_100M_field())
+        r3 = ens.get(_operating_recall_field())
         pr = ens.get("pr_auc")
         if not isinstance(r3, (int, float)) or (isinstance(r3, float) and math.isnan(r3)):
             r3 = 0.0
@@ -721,7 +713,7 @@ def _ensemble_table(
         ens_pr = ens.get("pr_auc")
         ens_roc = ens.get("roc_auc")
         ens_f1 = ens.get("f1")
-        ens_recall = ens.get(default_recall_per_100M_field())
+        ens_recall = ens.get(_operating_recall_field())
         if ens_pr is None and ens_roc is None:
             pr_str = roc_str = f1_str = recall_str = "—"
             ember_str = "—"
@@ -1203,7 +1195,7 @@ def _write_route(root: Path, path: Path) -> None:
                 f"| {_metric_cell(ens_metrics.get('pr_auc'), None, None, include_ci=False)} | "
                 f"{_metric_cell(ens_metrics.get('roc_auc'), None, None, include_ci=False)} | "
                 f"{_metric_cell(ens_metrics.get('f1'), None, None, include_ci=False)} | "
-                f"{_metric_cell(ens_metrics.get(default_recall_per_100M_field()), None, None, include_ci=False, as_percent=True)} | "
+                f"{_metric_cell(ens_metrics.get(_operating_recall_field()), None, None, include_ci=False, as_percent=True)} | "
                 f"{_num(ens_metrics.get('brier'), 4)} |"
             ),
             "",
@@ -1222,7 +1214,7 @@ def _write_route(root: Path, path: Path) -> None:
                 f"| {_metric_cell(spec_metrics.get('pr_auc'), None, None, include_ci=False)} | "
                 f"{_metric_cell(spec_metrics.get('roc_auc'), None, None, include_ci=False)} | "
                 f"{_metric_cell(spec_metrics.get('f1'), None, None, include_ci=False)} | "
-                f"{_metric_cell(spec_metrics.get(default_recall_per_100M_field()), None, None, include_ci=False, as_percent=True)} | "
+                f"{_metric_cell(spec_metrics.get(_operating_recall_field()), None, None, include_ci=False, as_percent=True)} | "
                 f"{_num(spec_metrics.get('brier'), 4)} | {ember_str} |"
             ),
             "",
@@ -1254,7 +1246,7 @@ def _write_route(root: Path, path: Path) -> None:
                 "`1 + (L - 1) * N / 100_000_000` for N benigns. See the "
                 "[shared level definition](https://github.com/atomdrift-project/collimator/blob/main/LEVELS.md). "
                 "The vertical dashed line marks the "
-                f"{_DEFAULT_LEVEL_LABEL} deploy operating point.",
+                f"{_DEFAULT_LEVEL_LABEL} reported operating point.",
                 "",
             ])
     else:
@@ -1333,7 +1325,7 @@ def _bundle_recall_curve_section(metrics: dict[str, Any], root: Path | None = No
         # Defensive fallback: render inline if no root was passed (legacy
         # callers). Codeberg will strip the inline SVG, but the README will
         # at least be valid markdown.
-        svg = _render_recall_svg(curves, title="Corpus recall by FP level")
+        svg = _render_recall_svg(curves, title="Corpus recall by FPR")
         if not svg:
             return []
         img_tag = svg
@@ -1342,26 +1334,19 @@ def _bundle_recall_curve_section(metrics: dict[str, Any], root: Path | None = No
             root,
             "recall_curve.svg",
             curves,
-            title="Corpus recall by FP level",
-            alt_text="Corpus-weighted recall by FP level (pool-adjusted)",
+            title="Corpus recall by FPR",
+            alt_text="Corpus-weighted recall by FPR",
         )
         if not img_tag:
             return []
     return [
-        "## Recall by FP level (pool-adjusted)",
+        "## Recall by FPR",
         "",
         img_tag,
         "",
-        "The corpus-weighted ensemble curve weights each filetype's "
-        "ensemble recall by the number of labeled files in that filetype, "
-        "answering: \"If I draw a random file from the labeled corpus, "
-        "what fraction of malware do we catch at this FP budget?\" The "
-        "general curve is the single-model baseline on the full evaluated "
-        "dataset. filetypes/elf is shown for comparison — a single strong "
-        "route that resolves across levels, so the corpus-weighted line "
-        "(dominated by large, near-flat routes like pe) can be read against "
-        f"it. The vertical dashed line marks the {_DEFAULT_LEVEL_LABEL} "
-        f"deploy operating point.",
+        "Corpus-weighted ensemble recall alongside the `general` single-model "
+        "baseline and `filetypes/elf`. The dashed line marks "
+        f"**{_DEFAULT_LEVEL_LABEL}**.",
         "",
     ]
 
@@ -1369,8 +1354,8 @@ def _bundle_recall_curve_section(metrics: dict[str, Any], root: Path | None = No
 
 _DEPLOYED_DEFAULT_PHRASE = _DEFAULT_LEVEL_PHRASE  # what Scan runs at; differs from the legacy metric's level under the ladder
 
-# Levels set by scripts/azoth_level_ladder.py: L is false positives per 10 million files (LEVEL_PLAN.md).
-LADDER_README_LEVELS = (0, 1, 10, 25, 50, 100, 250, 1000, 2500)
+# A subset of the ladder report, with the bundle default always shown separately.
+LADDER_README_LEVELS = (0, 1, 10, 25, 50, 100, 250, 500, 1000, 2500, 10000)
 
 
 def _ladder(root: Path) -> dict[str, Any] | None:
@@ -1383,14 +1368,28 @@ def _ladder(root: Path) -> dict[str, Any] | None:
         return None
 
 
-def _use_ladder_labels(ladder: dict[str, Any]) -> None:
-    """Under the ladder the legacy per-filetype metric keeps its old name, so say which is which."""
-    global _DEFAULT_LEVEL_LABEL, _DEFAULT_LEVEL_PHRASE, _DEPLOYED_DEFAULT_PHRASE
-    default, per = int(ladder.get("default_level") or 0), int(ladder.get("per") or 100_000_000)
-    _DEPLOYED_DEFAULT_PHRASE = f"L{default} (about {default:,} false positives per {per:,} files)"
-    _DEFAULT_LEVEL_LABEL = f"legacy L{DEFAULT_SEVERITY_LEVEL}"
-    _DEFAULT_LEVEL_PHRASE = (f"legacy L{DEFAULT_SEVERITY_LEVEL} (the pre-ladder per-100M budget metric; "
-                             f"see False-positive levels)")
+def _operating_recall_field() -> str:
+    return f"recall_at_{DEFAULT_RECALL_LEVEL}_per_100M"
+
+
+def _fpr_phrase(level: int, per: int) -> str:
+    target = f"{level:,}" if level else "0.5"
+    return f"FPR {level} (targeting {target} false positives per {per:,} benign files)"
+
+
+def _use_ladder_labels(ladder: dict[str, Any], metrics: dict[str, Any]) -> None:
+    """Distinguish the reported operating point from the served default, if needed."""
+    global _DEFAULT_LEVEL_LABEL, _DEFAULT_LEVEL_PHRASE, _DEPLOYED_DEFAULT_PHRASE, DEFAULT_RECALL_LEVEL
+    default, per = int(ladder["default_level"]), int(ladder["per"])
+    _DEPLOYED_DEFAULT_PHRASE = _fpr_phrase(default, per)
+    if metrics.get("decision_rule") == "served_curve":
+        DEFAULT_RECALL_LEVEL = int(metrics["operating_level"])
+        _DEFAULT_LEVEL_LABEL = f"FPR {DEFAULT_RECALL_LEVEL}"
+        _DEFAULT_LEVEL_PHRASE = _fpr_phrase(DEFAULT_RECALL_LEVEL, per)
+    else:
+        DEFAULT_RECALL_LEVEL = DEFAULT_SEVERITY_LEVEL
+        _DEFAULT_LEVEL_LABEL = f"legacy L{DEFAULT_SEVERITY_LEVEL}"
+        _DEFAULT_LEVEL_PHRASE = f"{_DEFAULT_LEVEL_LABEL} (pre-curve metric)"
 
 
 def _poisson_interval(k: int) -> tuple[float, float]:
@@ -1411,22 +1410,28 @@ def _tail_events(ladder: dict[str, Any]) -> str:
     return f"{int(events):,}" if events else "strictest"
 
 
-def _ladder_section(root: Path, ladder: dict[str, Any], eval_data: dict[str, Any]) -> list[str]:
+def _ladder_section(
+    root: Path,
+    ladder: dict[str, Any],
+    eval_data: dict[str, Any],
+    *,
+    heading: str = "## Calibration diagnostics",
+) -> list[str]:
     per = int(ladder.get("per") or 100_000_000)
     rungs = {int(r["level"]): r for r in ladder.get("rungs") or []}
     filetypes = eval_data.get("filetypes") or {}
     benign = int(eval_data.get("benign") or sum(int(e.get("benign") or 0) for e in filetypes.values()))
     malware = int(eval_data.get("malware") or sum(int(e.get("malware") or 0) for e in filetypes.values()))
-    default = int(ladder.get("default_level") or 100)
+    default = int(ladder["default_level"])
+    coverage = float(ladder.get("population_coverage") or 0)
     lines = [
-        "## False-positive levels",
+        heading,
         "",
-        f"A level is a false-positive rate: **L{default}** means about {default} benign files flagged per "
-        f"{per:,} scanned (1 in {per // max(default, 1):,}), across the file population. L{default} is the "
-        "default. Levels are continuous: each file gets one real level from a smooth curve fitted on dev held "
+        f"The recommended operating point is **{_fpr_phrase(default, per)}**. The FPR cuts are continuous: "
+        "each file gets one real level from a smooth curve fitted on dev held "
         "out from the policy fit, so any level between the rows below is meaningful and neighbouring levels "
         "differ. The curve is weighted by each file type's share of the population "
-        f"({100 * float(ladder.get('population_coverage') or 0):.1f}% of it is measurable; the rest is not "
+        f"({coverage:.1%} of it is measurable on dev; the rest is not "
         "covered by the estimate). The table gives the target, the fitted dev rate at the level's cut beside "
         "the raw held-out count it smooths, and what the locked test partition measures for the frozen "
         "decision. Rates are per file, from the model's "
@@ -1434,37 +1439,48 @@ def _ladder_section(root: Path, ladder: dict[str, Any], eval_data: dict[str, Any
         "is, so packages with many files are flagged more often than one file.",
         "",
         f"| Level | Target per {per // 1_000_000}M | Dev fit | Dev raw (events) | Basis | Test per "
-        f"{per // 1_000_000}M, population-weighted | Test FP | Test per {per // 1_000_000}M, corpus mix "
+        f"{per // 1_000_000}M, covered types | Test coverage | Uncovered rate to reach target | Test FP | Test per {per // 1_000_000}M, corpus mix "
         "(95% interval) | Test recall |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     weights = ladder.get("weights") or {}
-    for level in LADDER_README_LEVELS:
+    for level in sorted({*LADDER_README_LEVELS, default}):
         rung = rungs.get(level)
         rows = [r for r in ((e.get("deployed_or_by_level") or {}).get(f"L{level}_hostile")
                             for e in filetypes.values()) if r]
-        if rung is None or not rows or not benign:
+        if (rung is None or not rows or not benign or
+            (eval_data.get("decision_rule") == "served_curve" and len(rows) != len(filetypes))):
             continue
         fp = sum(int(r.get("fp") or 0) for r in rows)
         tp = sum(int(r.get("tp") or 0) for r in rows)
         lo, hi = _poisson_interval(fp)
-        target = "zero known" if level == 0 else f"{level:,}"
-        weighted = 0.0
+        target_rate = rung.get("target_per_100M", rung.get("target_per_10M", level))
+        target = f"{target_rate:,g}" if target_rate else "zero known"
+        contribution = covered = 0.0
         for ft, weight in weights.items():
             e = filetypes.get(ft) or {}
             r = (e.get("deployed_or_by_level") or {}).get(f"L{level}_hostile")
             if r and e.get("benign"):
-                weighted += float(weight) * int(r.get("fp") or 0) / int(e["benign"])
-        weighted_cell = f"{per * weighted:,.0f}" if weights else "n/a"
+                share = coverage * float(weight)  # weights were normalized to the dev-covered types
+                covered += share
+                contribution += per * share * int(r.get("fp") or 0) / int(e["benign"])
+        weighted_cell = f"{contribution / covered:,.2f}" if covered else "n/a"
+        headroom = "—"
+        if 0 < covered < 1 - 1e-12:
+            headroom = ("already over" if contribution > target_rate else
+                        f"{(target_rate - contribution) / (1 - covered):,.2f}")
         lines.append(
             f"| L{level} | {target} | {float(rung.get('rate') or 0):,.1f} | {_raw_cell(rung)} | "
-            f"{rung.get('basis')} | {weighted_cell} | {fp:,} | "
+            f"{rung.get('basis')} | {weighted_cell} | {covered:.1%} | {headroom} | {fp:,} | "
             f"{per * fp / benign:,.0f} ({per * lo / benign:,.0f}-{per * hi / benign:,.0f}) | "
             f"{_pct(tp / malware if malware else None)} |")
     lines += [
         "",
-        "The population-weighted test rate is what a level targets; the corpus-mix rate is the plain count "
-        "over the test partition, whose file-type mix differs from the population's.",
+        "The weighted test rate is conditional on the population share measurable on dev and represented "
+        "by benign rows at that FPR on test. The uncovered rate column shows how high that remaining "
+        f"share's rate (per {per:,} benign files) could be before the whole-population target is used up. "
+        "It is a sensitivity calculation, not a claim about the missing types. The corpus-mix rate is the "
+        "plain count over the test partition, whose file-type mix differs from the population's.",
         "",
         "Basis: *measured* is the smoothed held-out dev curve; *tail* is the strict end, a generalized Pareto "
         f"fit to the {_tail_events(ladder)} strictest held-out events, never lighter than exponential, so it "
@@ -1475,18 +1491,364 @@ def _ladder_section(root: Path, ladder: dict[str, Any], eval_data: dict[str, Any
     ]
     return lines
 
+
+def _served_curve_eval_counts(
+    root: Path,
+    config: dict[str, Any],
+    eval_data: dict[str, Any],
+    fprs: list[int],
+) -> tuple[dict[int, dict[str, Any]], dict[str, Any], int, int]:
+    """Return locked-test (tp, fp, by_filetype) for requested FPR levels.
+
+    Uses ``route_policy_eval_oof.json`` whenever an FPR is already present across
+    all filetypes, and falls back to evaluating ``score_table.npz`` directly on
+    the locked test partition for any missing FPRs (e.g. preset FPRs on a bundle
+    whose eval report predates preset evaluation).
+    """
+    filetypes: dict[str, Any] = dict(eval_data.get("filetypes") or {})
+    benign = int(eval_data.get("benign") or sum(int(e.get("benign") or 0) for e in filetypes.values()))
+    malware = int(eval_data.get("malware") or sum(int(e.get("malware") or 0) for e in filetypes.values()))
+
+    counts_by_fpr: dict[int, dict[str, Any]] = {}
+    missing: list[int] = []
+    for fpr in sorted(set(int(x) for x in fprs)):
+        key = f"L{fpr}_hostile"
+        if filetypes:
+            entries = {
+                ft: (e.get("deployed_or_by_level") or {}).get(key)
+                for ft, e in filetypes.items()
+            }
+            if all(v is not None for v in entries.values()):
+                counts_by_fpr[fpr] = {
+                    "fp": sum(int(v.get("fp") or 0) for v in entries.values()),
+                    "tp": sum(int(v.get("tp") or 0) for v in entries.values()),
+                    "by_filetype": {
+                        ft: {"fp": int(v.get("fp") or 0), "tp": int(v.get("tp") or 0)}
+                        for ft, v in entries.items()
+                    },
+                }
+                continue
+        missing.append(fpr)
+
+    score_table_path = root / "score_table.npz"
+    route_policies_path = root / "route_policies.json"
+    if (
+        missing
+        and config.get("level_curve")
+        and score_table_path.is_file()
+        and route_policies_path.is_file()
+    ):
+        import numpy as np  # noqa: PLC0415
+
+        with np.load(score_table_path, allow_pickle=False) as table:
+            if "sha_bucket" in table:
+                buckets = np.asarray(table["sha_bucket"])
+                test_mask = buckets < data.TEST_BUCKET_MAX
+                test_rows = np.flatnonzero(test_mask)
+                if len(test_rows) > 0:
+                    route_names = [str(v) for v in table["route_names"]]
+                    file_types_all = np.asarray([str(v) for v in table["file_types"]])
+                    labels_all = np.asarray(table["labels"])
+                    logits = policy.table_logits(table)
+                    with open(route_policies_path) as f:
+                        route_policies = json.load(f)
+                    _, real_levels = ladder_mod.row_levels(
+                        {
+                            "route_names": route_names,
+                            "file_types": file_types_all,
+                            policy.SCORE_KEY: logits,
+                        },
+                        config,
+                        route_policies,
+                        test_rows,
+                    )
+                    wire = ladder_mod.wire_levels(real_levels)
+                    test_labels = labels_all[test_rows]
+                    test_fts = file_types_all[test_rows]
+                    is_mal = test_labels == 1
+                    is_ben = test_labels == 0
+                    if not filetypes:
+                        benign = int(np.count_nonzero(is_ben))
+                        malware = int(np.count_nonzero(is_mal))
+                        for ft in np.unique(test_fts):
+                            m = test_fts == ft
+                            filetypes[str(ft)] = {
+                                "benign": int(np.count_nonzero(m & is_ben)),
+                                "malware": int(np.count_nonzero(m & is_mal)),
+                            }
+                    ft_masks = {str(ft): (test_fts == ft) for ft in np.unique(test_fts)}
+                    for fpr in missing:
+                        hit = wire <= fpr
+                        hit_mal = hit & is_mal
+                        hit_ben = hit & is_ben
+                        by_ft = {
+                            ft: {
+                                "tp": int(np.count_nonzero(hit_mal & m)),
+                                "fp": int(np.count_nonzero(hit_ben & m)),
+                            }
+                            for ft, m in ft_masks.items()
+                        }
+                        counts_by_fpr[fpr] = {
+                            "tp": int(np.count_nonzero(hit_mal)),
+                            "fp": int(np.count_nonzero(hit_ben)),
+                            "by_filetype": by_ft,
+                        }
+
+    return counts_by_fpr, filetypes, benign, malware
+
+
+def _summarize_fpr_row(
+    counts: dict[str, Any] | None,
+    *,
+    benign: int,
+    malware: int,
+    filetypes: dict[str, Any],
+    weights: dict[str, float],
+    coverage: float,
+    per: int,
+) -> tuple[str, str, str, str, float]:
+    """Return (recall, weighted_fp_per_100M, corpus_fp_per_100M_ci, fp_count, covered_share)."""
+    if counts is None or not benign:
+        return "n/a", "n/a", "n/a", "n/a", 0.0
+    fp = int(counts["fp"])
+    tp = int(counts["tp"])
+    lo, hi = _poisson_interval(fp)
+    by_ft = counts.get("by_filetype") or {}
+    contribution = covered = 0.0
+    for ft, weight in weights.items():
+        ft_entry = filetypes.get(ft) or {}
+        ft_ben = int(ft_entry.get("benign") or 0)
+        r = by_ft.get(ft)
+        if r is not None and ft_ben > 0:
+            share = coverage * float(weight)
+            covered += share
+            contribution += per * share * int(r.get("fp") or 0) / ft_ben
+    weighted_cell = f"{contribution / covered:,.2f}" if covered else "n/a"
+    corpus_cell = f"{per * fp / benign:,.0f} ({per * lo / benign:,.0f}-{per * hi / benign:,.0f})"
+    recall_cell = _pct(tp / malware if malware else None)
+    return recall_cell, weighted_cell, corpus_cell, f"{fp:,}", covered
+
+
+def _write_levels_doc(root: Path) -> bool:
+    """Write LEVELS.md detailing the 0-9 preset levels and exact FPR reference.
+
+    Returns True when LEVELS.md is written (served-curve bundles), False for
+    legacy pre-curve bundles.
+    """
+    config_path = root / "config.json"
+    if not config_path.is_file():
+        return False
+    with open(config_path) as f:
+        config = json.load(f)
+    ladder = _ladder(root)
+    if not ladder and not config.get("level_curve"):
+        return False
+
+    eval_data = _load_deployed_eval(root)
+    per = int((ladder or {}).get("per") or (config.get("level_curve") or {}).get("per") or ladder_mod.PER)
+    per_m = per // 1_000_000
+    raw_default = (ladder or {}).get("default_level")
+    if raw_default is None:
+        raw_default = config.get("default_severity_level", 0)
+    default_fpr = int(raw_default)
+    max_fpr = ladder_mod.bundle_max_fpr(config)
+    coverage = float((ladder or {}).get("population_coverage") or 0.0)
+    weights = (ladder or {}).get("weights") or {}
+
+    presets = [
+        (preset, ladder_mod.resolve_preset_fpr(preset, default_fpr, max_fpr))
+        for preset in ladder_mod.PRESET_LEVELS
+    ]
+    ref_fprs = sorted(fpr for fpr in {*LADDER_README_LEVELS, default_fpr} if fpr <= max_fpr)
+    needed_fprs = sorted({eff for _, eff in presets} | set(ref_fprs))
+
+    counts_by_fpr, filetypes, benign, malware = _served_curve_eval_counts(
+        root, config, eval_data, needed_fprs,
+    )
+    n_eval = benign + malware
+    test_covered_shares: list[float] = []
+
+    preset_rows: list[str] = []
+    for preset, eff_fpr in presets:
+        recall_cell, weighted_cell, corpus_cell, fp_cell, covered = _summarize_fpr_row(
+            counts_by_fpr.get(eff_fpr),
+            benign=benign,
+            malware=malware,
+            filetypes=filetypes,
+            weights=weights,
+            coverage=coverage,
+            per=per,
+        )
+        if covered > 0:
+            test_covered_shares.append(covered)
+        is_default = preset == ladder_mod.PRESET_DEFAULT_LEVEL
+        level_cell = f"**L{preset} (default)**" if is_default else f"L{preset}"
+        cli_cell = (
+            f"`-{preset}` / `level={preset}` (or omit)"
+            if is_default else f"`-{preset}` / `level={preset}`"
+        )
+        eff_cell = "`0` (0.5 target)" if eff_fpr == 0 else f"`{eff_fpr:,}`"
+        preset_rows.append(
+            f"| {level_cell} | {cli_cell} | {eff_cell} | {recall_cell} | "
+            f"{weighted_cell} | {corpus_cell} | {fp_cell} |"
+        )
+
+    ref_rows: list[str] = []
+    for fpr in ref_fprs:
+        recall_cell, weighted_cell, corpus_cell, fp_cell, covered = _summarize_fpr_row(
+            counts_by_fpr.get(fpr),
+            benign=benign,
+            malware=malware,
+            filetypes=filetypes,
+            weights=weights,
+            coverage=coverage,
+            per=per,
+        )
+        if covered > 0:
+            test_covered_shares.append(covered)
+        fpr_label = f"**{fpr:,} (L5 default)**" if fpr == default_fpr else f"{fpr:,}"
+        target_cell = "0.5" if fpr == 0 else f"{fpr:,}"
+        ref_rows.append(
+            f"| {fpr_label} | `--fpr {fpr}` / `fpr={fpr}` | {target_cell} | {recall_cell} | "
+            f"{weighted_cell} | {corpus_cell} | {fp_cell} |"
+        )
+
+    test_cov = max(test_covered_shares) if test_covered_shares else 0.0
+    default_target_text = "0.5" if default_fpr == 0 else f"{default_fpr:,}"
+
+    lines = [
+        "# Levels and False-Positive Budgets",
+        "",
+        "Azoth exposes two ways to pick an operating point:",
+        "",
+        f"- **Level (`L0`–`L9`):** relative gzip-style presets (`scan -0`..`-9`, API `level=0..9`) "
+        f"scaled around this bundle's recommended default, **L5** (`FPR {default_fpr:,}`, targeting "
+        f"{default_target_text} false positives per {per:,} benign files). Each step moves ±20% of the "
+        "default budget (`round(default_fpr * level / 5)`, floored at 1 when the default is positive); "
+        "`L0` selects `FPR 0` (targeting 0.5 per 100M).",
+        f"- **FPR (`--fpr N` / `fpr=N`):** an exact false-positive budget (`0`–`{int(ladder_mod.WIRE_MAX_LEVEL):,}`, "
+        f"calibrated continuously up to `FPR {max_fpr:,}` on this bundle), expressed as false positives "
+        f"per **{per_m}M benign files**.",
+        "",
+        f"## Preset levels (L0–L9)",
+        "",
+        f"Locked test partition: {_int(n_eval)} rows ({_int(malware)} malware, {_int(benign)} benign). "
+        "Lower levels are stricter; higher levels are looser.",
+        "",
+        f"| Level | CLI / API | Effective FPR (per {per_m}M) | Test recall | "
+        f"Test FP / {per_m}M (covered pop) | Test FP / {per_m}M (corpus mix, 95% CI) | Test FP |",
+        "|---|---|---|---|---|---|---|",
+        *preset_rows,
+        "",
+        "## Exact FPR reference (`--fpr N`)",
+        "",
+        "The underlying calibration curve is continuous: any integer `--fpr` between `0` and "
+        f"`{int(ladder_mod.WIRE_MAX_LEVEL):,}` is accepted (above `FPR {max_fpr:,}` no additional "
+        "model firings occur). Use the table below to choose an approximate per-100M budget directly.",
+        "",
+        f"| FPR | CLI / API | Target / {per_m}M | Test recall | "
+        f"Test FP / {per_m}M (covered pop) | Test FP / {per_m}M (corpus mix, 95% CI) | Test FP |",
+        "|---|---|---|---|---|---|---|",
+        *ref_rows,
+        "",
+        "## Notes",
+        "",
+        "- **Model decision only:** rates measure the Azoth model's decision per file and do not include "
+        "rule-based trait escalation in Scan. An archive is flagged when any member is flagged, so "
+        "multi-file packages flag more often than single files.",
+        f"- **Covered population vs. corpus mix:** the population-weighted test rate covers "
+        f"{test_cov:.1%} of the benign population (dev coverage: {coverage:.1%}); the corpus-mix rate is "
+        "the plain count on the locked test partition, whose file-type mix differs from the population.",
+        "- **Calibration target, not a guarantee:** an FPR budget is fit on held-out dev data. Below "
+        "about FPR 10 the locked test partition sees too few false positives to confirm a rate directly.",
+        "- See [README.md](README.md) for per-filetype performance and bundle layout.",
+    ]
+    if ladder and ladder.get("rungs"):
+        lines += ["", *_ladder_section(root, ladder, eval_data, heading="## Calibration diagnostics")]
+    _write(root / "LEVELS.md", "\n".join(lines) + "\n")
+    return True
+
+
+def _operating_points_summary(
+    root: Path,
+    config: dict[str, Any],
+    ladder: dict[str, Any] | None,
+    eval_data: dict[str, Any],
+) -> list[str]:
+    """Concise Operating points section for README.md (details live in LEVELS.md)."""
+    per = int((ladder or {}).get("per") or (config.get("level_curve") or {}).get("per") or ladder_mod.PER)
+    per_m = per // 1_000_000
+    raw_default = (ladder or {}).get("default_level")
+    if raw_default is None:
+        raw_default = config.get("default_severity_level", 0)
+    default_fpr = int(raw_default)
+
+    choice = (ladder or {}).get("default_choice") or {}
+    floor_v = choice.get("floor")
+    goal_v = choice.get("goal")
+    if floor_v is not None and goal_v is not None:
+        band = f"{round(float(floor_v) * 100)}–{round(float(goal_v) * 100)}% recall"
+        lead = (
+            "Azoth serves multiple operating points, tuned for the lowest "
+            f"false-positive rate that yields {band}."
+        )
+    elif goal_v is not None:
+        lead = (
+            "Azoth serves multiple operating points, tuned for the lowest "
+            f"false-positive rate that yields {round(float(goal_v) * 100)}% recall."
+        )
+    else:
+        lead = "Azoth serves multiple operating points along a continuous false-positive curve."
+
+    counts_by_fpr, filetypes, benign, malware = _served_curve_eval_counts(
+        root, config, eval_data, [default_fpr],
+    )
+    recall_cell, weighted_cell, _, _, _ = _summarize_fpr_row(
+        counts_by_fpr.get(default_fpr),
+        benign=benign,
+        malware=malware,
+        filetypes=filetypes,
+        weights=(ladder or {}).get("weights") or {},
+        coverage=float((ladder or {}).get("population_coverage") or 0.0),
+        per=per,
+    )
+    obs_parts: list[str] = []
+    if recall_cell != "n/a":
+        obs_parts.append(f"**{recall_cell} recall**")
+    if weighted_cell != "n/a":
+        weighted_val = float(weighted_cell.replace(",", ""))
+        weighted_str = f"{weighted_val:,.0f}" if weighted_val >= 10 else f"{weighted_val:,.2f}"
+        obs_parts.append(f"{weighted_str}/{per_m}M observed across covered file types")
+    obs = f" ({', '.join(obs_parts)} on locked test)" if obs_parts else ""
+    if default_fpr > 0:
+        rec = f"We recommend **{default_fpr:,}/{per_m}M** (**L5**) as the default false-positive rate{obs}."
+    else:
+        rec = f"We recommend **FPR 0** (**L5**, targeting 0.5/{per_m}M) as the default{obs}."
+
+    return [
+        "## Operating points",
+        "",
+        f"{lead} {rec}",
+        "",
+        "Select an operating point with a relative preset (`-0`..`-9` / `level=0..9`, default `-5`) "
+        f"or an exact budget (`--fpr N` / `fpr=N`, per {per_m}M benign files). "
+        "For the full `L0`–`L9` table, `--fpr` reference, and calibration diagnostics, see [LEVELS.md](LEVELS.md).",
+        "",
+    ]
+
+
 def _write_bundle(root: Path) -> None:
-    """Bundle README. Lead paragraph, performance table (linked to per-route
-    cards), operating points, provenance, limits, sources. No imperatives,
-    no marketing, no "see also". Pike voice."""
+    """Bundle README. Concise lead, operating points, layout, per-filetype table,
+    recall curve, provenance, limits, sources."""
     with open(root / "config.json") as f:
         config = json.load(f)
     metrics = _load_per_filetype_metrics(root)
-    _warn_if_operating_level_unresolved(metrics)
     eval_data = _load_deployed_eval(root)
     ladder = _ladder(root)
+    is_curve = bool(ladder or config.get("level_curve"))
     if ladder:
-        _use_ladder_labels(ladder)
+        _use_ladder_labels(ladder, metrics)
+    _warn_if_operating_level_unresolved(metrics)
     n_eval = eval_data.get("rows") or metrics.get("n_rows_evaluated", 0)
     fit_rows = _int(config.get("fit_rows") or config.get("rows"))
     fit_part = config.get("fit_partition") or "dev"
@@ -1498,101 +1860,68 @@ def _write_bundle(root: Path) -> None:
         1 for m in (config.get("models") or [])
         if str(m.get("route") or "").startswith("filegroups/")
     )
+    format_list = (
+        f"PE, ELF, JavaScript, PDF, and {n_filetype - 4} more"
+        if n_filetype > 4 else f"{n_filetype} formats"
+    )
     lines = [
         "# Azoth",
         "",
-        "Static malware detection by routed ensemble. A general LightGBM "
-        "model scores every file. Per-filetype specialists score files "
-        f"in their domain — PE, ELF, JavaScript, PDF, and {n_filetype - 4} "
-        "more. A file is flagged when any route's score crosses its "
-        "operating-point threshold.",
+        "Static malware detection by routed LightGBM ensemble. A general model "
+        f"scores every file; {n_filetype} per-filetype and {n_filegroup} filegroup "
+        f"specialists score files in their domain ({format_list}). A file is "
+        "flagged when its combined score crosses the active operating point.",
         "",
-        "The point of routing is that the evidence differs by format. A "
-        "PE's section table is signal. A PDF's stream dictionary is "
-        "signal. A shell script's token distribution is signal. One "
-        "generalist trained over all of them learns averages; a "
-        "specialist trained on one of them learns the format.",
+        "Evidence differs by format: a PE's section table, a PDF's stream "
+        "dictionary, a shell script's token distribution. A generalist learns "
+        "averages across formats; a specialist learns the format itself.",
         "",
-        f"Thresholds were fit on a {fit_rows}-row "
-        f"{fit_part} partition (12.5% of the labeled corpus). The "
-        f"numbers in this README come from a locked {_int(n_eval)}-row "
-        "test partition, disjoint from training and calibration. The "
-        "bundle is loaded at scan time by "
-        "[Atomdrift Scan](https://github.com/atomdrift-project/scan). EMBER 2024 "
-        "reference: Joyce et al., *KDD'25*.",
+        "Loaded at scan time by [Atomdrift Scan](https://github.com/atomdrift-project/scan). "
+        f"Thresholds are fit on a {fit_rows}-row {fit_part} split (12.5% of the "
+        f"labeled corpus); every number below comes from a disjoint {_int(n_eval)}-row "
+        "locked test split.",
         "",
-        "## Use",
-        "",
-        "Input is a JSON report produced by `cleave`. Output is one "
-        "verdict — `benign` or `hostile` — qualified by a severity level "
-        f"{_LEVEL_RANGE_LABEL}. Scan reads the hostile threshold at the chosen level "
-        "(consumers can label anything firing above the configured critical "
-        "level as suspicious if they want a softer tier); the deployed "
-        f"default is {_DEPLOYED_DEFAULT_PHRASE}. Lower levels tighten the "
-        "operating point; higher levels loosen it.",
-        "",
-        *(_ladder_section(root, ladder, eval_data) if ladder else [
-            "## False-positive levels",
-            "",
-            "For N benign files, L0 allows zero observed calibration FPs; positive L "
-            "has a continuous allowance `1 + (L - 1) * N / 100_000_000`, rounded down "
-            "for an integer count budget. L1 allows one FP; L25 adds an estimated "
-            "24 FP/100M beyond that initial FP. Components share the final filetype "
-            "decision allowance. These are calibration targets, not guaranteed future "
-            "rates; interpolated or extrapolated estimates and uncertainty are separate "
-            "from observed counts. See the "
-            "[shared level definition](https://github.com/atomdrift-project/collimator/blob/main/LEVELS.md).",
-            "",
-            "Only detection regressions at L0 through L25 (inclusive) can block model "
-            "acceptance. Higher levels remain reportable. Calibration allowances apply "
-            "at every level; empirical test FP overruns do not block installation by default.",
-            "",
-        ]),
+        *(
+            _operating_points_summary(root, config, ladder, eval_data)
+            if is_curve else [
+                "## Operating points",
+                "",
+                f"Output is `benign` or `hostile` at severity level {_LEVEL_RANGE_LABEL}; "
+                f"default is {_DEPLOYED_DEFAULT_PHRASE}. Lower levels tighten the operating "
+                "point; higher levels loosen it. See the "
+                "[shared level definition](https://github.com/atomdrift-project/collimator/blob/main/LEVELS.md).",
+                "",
+            ]
+        ),
         "## Bundle layout",
         "",
-        "`config.json` records the deployed thresholds. Each route lives "
-        f"in its own subdirectory: `general/`, one of {n_filegroup} "
-        f"`filegroups/<name>/`, or one of {n_filetype} "
-        "`filetypes/<name>/`. A route directory carries a "
-        "`models/seed_*.onnx` ensemble (LightGBM trees exported to ONNX, one "
-        "file per training seed) and `feature_spec.json` (the features those "
-        "models expect). Scores are the models' raw probabilities — there is "
-        "no separate probability calibrator.",
+        "Input is a JSON report from `cleave`; output is `benign` or `hostile`. "
+        "`config.json` holds the served curve and thresholds. Routes live under "
+        f"`general/`, `filegroups/<name>/` ({n_filegroup}), and "
+        f"`filetypes/<name>/` ({n_filetype}), each with ONNX tree ensembles "
+        "(`models/seed_*.onnx`) and `feature_spec.json`. Scores are raw LightGBM "
+        "probabilities.",
         "",
-        "Further reading: [ENSEMBLE_MODEL.md](ENSEMBLE_MODEL.md) for "
-        "routing details, [GENERALIST_MODEL.md](GENERALIST_MODEL.md) for "
-        "the single-model baseline. License: Apache 2.0.",
+        "Docs: "
+        + ("[LEVELS.md](LEVELS.md) · " if is_curve else "")
+        + "[ENSEMBLE_MODEL.md](ENSEMBLE_MODEL.md) · "
+        "[GENERALIST_MODEL.md](GENERALIST_MODEL.md). License: Apache 2.0.",
         "",
-        "## Per-filetype Ensemble Performance",
+        "## Per-filetype performance",
         "",
-        "Each row reports the frozen routing policy on the locked test partition. "
-        "PR AUC and ROC AUC rank signed policy margins; F1 and recall measure "
-        f"actual decisions at {_DEFAULT_LEVEL_PHRASE}. Observed false-positive "
-        "rates can differ from the dev calibration target.",
-        "",
-        "A filetype appears here when it has at least 25 malware and "
-        "25 benign in the test slice, or at least 100 of each across "
-        "the full labeled corpus. Pure archive wrappers (zip, tar, "
-        "gz, …), `data`, and `unknown` are excluded — their score "
-        "reflects the container's shape, not the classifier's quality.",
-        "",
-        "**Selection and reporting.** Models train on train; thresholds and routing "
-        "policies are selected on dev using the exported production ensembles. "
-        "Test measures those saved decisions. An ensemble can perform worse "
-        "than a specialist on test; the report preserves that result.",
+        f"Frozen routing policies on locked test at **{_DEFAULT_LEVEL_LABEL}**"
+        + (" (L5 default)" if is_curve else "")
+        + f". PR AUC and ROC AUC rank {'served curve coordinates' if is_curve else 'signed policy margins'}. "
+        "Lists filetypes with ≥25 malware and ≥25 benign on test (or ≥100 each overall), "
+        "excluding pure archive wrappers, `data`, and `unknown`. An ensemble can trail a "
+        "specialist on test; results are reported verbatim.",
         "",
         *_ensemble_table(
             metrics, eval_data, _headline_filetypes(metrics, config, eval_data),
             link_routes=True, root=root,
         ),
         "",
-        "PR AUC summarizes recall against precision across operating "
-        f"points. Recall@{_DEFAULT_LEVEL_LABEL} is the selection-budget headline; for "
-        f"filetypes whose calibration slice cannot resolve {_DEFAULT_LEVEL_PHRASE} "
-        "empirically, that level shares an operating point with its neighbours "
-        "(its measured ceiling). EMBER 2024 deltas are reported "
-        "where Joyce et al. publish per-filetype numbers (Table 5, "
-        "All files → X).",
+        "EMBER 2024 deltas compare against Joyce et al., *KDD'25* (Table 5, All files → X).",
         "",
         *_bundle_recall_curve_section(metrics, root=root),
         "## Provenance",
@@ -1604,9 +1933,16 @@ def _write_bundle(root: Path) -> None:
         "",
         "## Limits",
         "",
-        "- The level is a pool-adjusted calibration target. Interpolation or extrapolation does not guarantee the future FP rate; more representative benign data improves rate estimation.",
-        "- The split is content-deduplicated by `canonical_sha256`, not family-aware. Campaign-level generalization may be overstated.",
-        "- Deployment distribution may differ from the training corpus.",
+        *(
+            [
+                "- FPR budgets are dev calibration targets, not guaranteed production rates, and reflect model decisions alone (excluding Scan's rule-based traits).",
+            ]
+            if is_curve else [
+                "- The level is a pool-adjusted calibration target. Interpolation or extrapolation does not guarantee the future FP rate; more representative benign data improves rate estimation.",
+            ]
+        ),
+        "- Splits are content-deduplicated by `canonical_sha256`, not family-aware; campaign generalization may be overstated.",
+        "- Production file-type distributions may differ from the training corpus.",
         "",
         "## Sources",
         "",
@@ -1629,6 +1965,23 @@ def _write_bundle(root: Path) -> None:
 def _write_ensemble_card(root: Path) -> None:
     """ENSEMBLE_MODEL.md — explains how routing works and what policy
     forms can fire. The bundle README has the per-filetype numbers."""
+    curve = bool(_ladder(root))
+    levels = [
+        "## False-positive rates",
+        "",
+        "Scan compares a file's first firing marker on the served curve with the requested FPR. "
+        "The budget targets false positives per 100 million benign files. FPR 0 targets 0.5 per 100 million.",
+        "",
+        f"Default: {_DEPLOYED_DEFAULT_PHRASE}. See [LEVELS.md](LEVELS.md) for preset levels, exact FPR reference, and calibration diagnostics.",
+    ] if curve else [
+        f"## Severity levels ({_LEVEL_RANGE_LABEL})",
+        "",
+        "For N benign files, L0 allows zero observed calibration FPs; positive L has a continuous "
+        "allowance `1 + (L - 1) * N / 100_000_000`, rounded down. Scan reads per-level thresholds "
+        "from `route_policies.json` and assigns severity per file.",
+        "",
+        f"Default: {_DEPLOYED_DEFAULT_PHRASE}.",
+    ]
     lines = [
         "# Azoth — Routed Ensemble",
         "",
@@ -1636,13 +1989,13 @@ def _write_ensemble_card(root: Path) -> None:
         "",
         "1. `cleave` identifies the file's format — `elf`, `pe`, `pdf`, "
         "`javascript`, and so on.",
-        "2. `route_policies.json` answers: given that format and a "
-        "severity level L0..L20, which routes are allowed, and at what "
-        "calibrated thresholds?",
+        ("2. `route_policies.json` identifies the base decisions for that format and the routes they use."
+         if curve else "2. `route_policies.json` identifies its routes and thresholds at each severity level."),
         "3. Each allowed route scores the file with its own model and "
         "feature spec.",
-        "4. If any allowed route's score crosses its threshold, the "
-        "file is flagged at that severity.",
+        ("4. Scan evaluates the base decisions (or general fallback) and maps the resulting coordinate "
+         "to the first firing FPR using `config.json`." if curve else
+         "4. Scan evaluates the saved route policy and assigns the first severity level that fires."),
         "",
         "A route is one of: the general model, a filegroup specialist "
         "(`filegroups/<name>`), or a filetype specialist "
@@ -1682,23 +2035,7 @@ def _write_ensemble_card(root: Path) -> None:
         "- `no_policy` — no configuration meets the shared FP allowance at this "
         "level; the route does not fire at this severity.",
         "",
-        f"## Severity levels ({_LEVEL_RANGE_LABEL})",
-        "",
-        "L0 allows zero observed calibration FPs. For N benign files, positive L "
-        "has continuous allowance `1 + (L - 1) * N / 100_000_000`, rounded down "
-        "for a count budget. L1 allows one FP; L25 adds an estimated 24 FP/100M. "
-        "General, group, and specialist models share the final decision allowance. "
-        "Interpolation or extrapolation does not guarantee live-traffic rates. "
-        "See the [shared level definition](https://github.com/atomdrift-project/collimator/blob/main/LEVELS.md).",
-        "",
-        "Litmus reads the per-level thresholds from "
-        "`route_policies.json` and assigns severity per file.",
-        "",
-        f"Default deploy level: {_DEPLOYED_DEFAULT_PHRASE} (Scan loads the hostile threshold at "
-        "that level; any suspicious band is derived consumer-side). Per-route "
-        "thresholds and observed FP/100M live in "
-        "[route_policies.md](route_policies.md) and each "
-        "`filetypes/<name>/README.md`.",
+        *levels,
     ]
     _write(root / "ENSEMBLE_MODEL.md", "\n".join(lines))
 
@@ -1776,6 +2113,7 @@ def main() -> int:
     args = parser.parse_args()
     root = args.azoth_root
     _write_bundle(root)
+    _write_levels_doc(root)
     _write_ensemble_card(root)
     _write_generalist_card(root)
     _write_general(root)

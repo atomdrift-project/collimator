@@ -22,6 +22,7 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 import shutil
 import subprocess
 import sys
@@ -37,36 +38,57 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from collimator import data, ladder, model_bounds, policy, thresholds  # noqa: E402
 
-# The default level is the strictest grid level whose cross-fitted dev recall meets the goal; the floor is
-# reported, and going below the goal is a reviewed choice (user, 2026-12-07: aim for 84%, accept down to 80%
-# only for a significantly lower false-positive rate). Test confirms; it never chooses.
+# The default level (user, 2026-12-07): start at the strictest grid level whose cross-fitted dev recall reaches
+# RECALL_GOAL, then step to stricter levels while each step pays for itself: every point of recall given up must
+# cut the false-positive rate by at least TRADE_PER_POINT ("I'd trade 1% of recall to reduce false-positives by
+# 10%"), never below RECALL_FLOOR (77%, user). Steps are judged one grid level at a time on the fitted rates, in
+# log rate so they compound; the walk stops at the first step that does not pay, keeping the recall. Test
+# confirms; it never chooses.
 RECALL_GOAL = 0.84
-RECALL_FLOOR = 0.80
+RECALL_FLOOR = 0.77
+TRADE_PER_POINT = 0.10
 
 
-def choose_default(rungs: list[ladder.Rung], goal: float, floor: float, override: int | None = None) -> dict:
-    """The default level and the evidence for it: the strictest rung meeting ``goal``, and the strictest
-    meeting ``floor`` with its fitted rate relative to the goal's (lower is quieter)."""
+def choose_default(rungs: list[ladder.Rung], goal: float = RECALL_GOAL, floor: float = RECALL_FLOOR,
+                   trade: float = TRADE_PER_POINT, override: int | None = None) -> dict:
+    """The default level and the evidence for it: where the goal is met, and each stricter step weighed."""
     ordered = sorted((r for r in rungs if r.level > 0), key=lambda r: r.level)
     if not ordered:
         raise ValueError("the ladder has no positive levels")
-
-    def strictest(target: float) -> ladder.Rung | None:
-        return next((r for r in ordered if r.recall >= target), None)
-
-    at_goal, at_floor = strictest(goal), strictest(floor)
+    at_goal = next((r for r in ordered if r.recall >= goal), None)
     chosen = at_goal or ordered[-1]
-    out = {"goal": goal, "floor_recall": floor, "level": chosen.level, "recall": chosen.recall,
-           "rate": chosen.rate, "reason": f"strictest level with dev recall >= {100 * goal:.0f}%" if at_goal
-           else f"no level reaches {100 * goal:.0f}% dev recall: the loosest level"}
-    if at_floor is not None:
-        out["floor"] = {"level": at_floor.level, "recall": at_floor.recall, "rate": at_floor.rate,
-                        "rate_ratio": at_floor.rate / chosen.rate if chosen.rate > 0 else float("nan")}
+    need_per_point = -math.log1p(-trade)  # log-rate cut each recall point must buy
+    steps, stop = [], "no stricter level"
+    for stricter in reversed(ordered[:ordered.index(chosen)] if at_goal else []):
+        if stricter.recall < floor:
+            stop = f"L{stricter.level} is below the {100 * floor:.0f}% recall floor"
+            break
+        if chosen.rate <= 0 or stricter.rate <= 0:
+            stop = f"L{stricter.level} has no fitted rate"
+            break
+        points = 100 * (chosen.recall - stricter.recall)
+        cut = math.log(chosen.rate / stricter.rate)
+        pays = cut >= need_per_point * max(points, 0.0)
+        steps.append({"from": chosen.level, "to": stricter.level, "recall_points": points,
+                      "fp_cut": -math.expm1(-cut), "fp_cut_per_point": -math.expm1(-cut / points) if points > 0
+                      else None, "pays": pays})
+        if not pays:
+            stop = f"L{chosen.level} -> L{stricter.level} cuts less than {100 * trade:.0f}% per recall point"
+            break
+        chosen = stricter
+    reason = (f"from L{at_goal.level} ({100 * goal:.0f}% recall) stepped stricter while each recall point bought "
+              f">= {100 * trade:.0f}% fewer false positives; stopped: {stop}" if at_goal else
+              f"no level reaches {100 * goal:.0f}% dev recall: the loosest level")
+    out = {"goal": goal, "floor": floor, "trade_per_point": trade,
+           "goal_level": at_goal.level if at_goal else None, "steps": steps,
+           "level": chosen.level, "recall": chosen.recall, "rate": chosen.rate, "reason": reason}
     if override is not None:
         rung = next((r for r in ordered if r.level == override), None)
         out.update(level=override, recall=rung.recall if rung else None, rate=rung.rate if rung else None,
                    reason=f"reviewed override (--default-level {override})")
     return out
+
+
 SEVERITY = "hostile"
 
 
@@ -234,8 +256,8 @@ def apply(policies: dict, config: dict, rungs: list[ladder.Rung], upper: dict[st
                 continue
             slot = item.setdefault(SEVERITY, {})
             slot["best"] = rung_decision(rung, d0, d25)
-            slot["target_per_100M"] = rung.level
-            slot["target_per_million"] = rung.level / 100
+            slot["target_per_100M"] = rung.target_rate
+            slot["target_per_million"] = rung.target_rate / 100
             slot.pop("budget", None)
     c0 = next(item for item in config["levels"] if int(item["level"]) == 0)[SEVERITY]["thresholds"]
     c25 = next(item for item in config["levels"] if int(item["level"]) == 25)[SEVERITY]["thresholds"]
@@ -249,8 +271,8 @@ def apply(policies: dict, config: dict, rungs: list[ladder.Rung], upper: dict[st
         item[SEVERITY]["thresholds"] = {
             route: None if t is not None and route in upper and upper[route] < t else t
             for route, t in cuts.items()}
-        item[SEVERITY]["target_per_100M"] = rung.level
-        item[SEVERITY]["target_per_million"] = rung.level / 100
+        item[SEVERITY]["target_per_100M"] = rung.target_rate
+        item[SEVERITY]["target_per_million"] = rung.target_rate / 100
 
 
 CURVE_SCHEMA = ladder.CURVE_SCHEMA
@@ -277,7 +299,7 @@ def level_curve(policies: dict, config: dict, curve: ladder.Curve) -> dict:
     fallback = {"l0": usable.get(0), "sweep": min((c for lv, c in usable.items() if lv <= 25), default=None)}
     return {
         "schema": CURVE_SCHEMA, "per": ladder.PER, "a_last": curve.a_last, "a_max": ladder.A_MAX,
-        "l0_t": curve.t_at(ladder.MIN_LEVEL) + ladder.L0_MARGIN,
+        "l0_t": curve.l0_t, "l0_target_per_100M": ladder.L0_TARGET_RATE,
         "knots": [[level, t] for level, t in curve.knots()],
         "fallback": fallback,
         "tail": {"u": curve.tail.u, "rate_u": curve.tail.rate_u, "scale": curve.tail.scale,
@@ -288,27 +310,27 @@ def level_curve(policies: dict, config: dict, curve: ladder.Curve) -> dict:
 
 
 def dev_metrics(policies: dict, config: dict, table: dict) -> None:
-    """Swept (Scan's union over levels <= L) dev metrics of each filetype's new grid, production scores."""
-    routes = [str(r) for r in table["route_names"]]
+    """Observed dev metrics of the served curve, not of its compatibility grid."""
     buckets = table["sha_bucket"]
     dev = np.flatnonzero((buckets >= data.TEST_BUCKET_MAX) & (buckets < data.DEV_BUCKET_MAX))
+    _, real_levels = ladder.row_levels(table, config, policies, dev)
+    markers = ladder.wire_levels(real_levels)
     fts = table["file_types"][dev]
     for ft in np.unique(fts):
         entry = policies["routes"].get(f"filetypes/{ft}")
         if not entry:
             continue
-        idx = dev[fts == ft]
+        mask = fts == ft
+        idx = dev[mask]
         labels = table["labels"][idx]
-        scores = {name: table[policy.SCORE_KEY][j][idx] for j, name in enumerate(routes)}
-        fired = np.zeros(len(idx), dtype=bool)
         for item in sorted(entry.get("levels") or [], key=lambda x: int(x["level"])):
             best = (item.get(SEVERITY) or {}).get("best") or {}
-            fired |= policy.margin(scores, best, len(idx)) >= 0
+            fired = markers[mask] <= int(item["level"])
             tp, fp = int((fired & (labels == 1)).sum()), int((fired & (labels == 0)).sum())
             mal, ben = int((labels == 1).sum()), int((labels == 0).sum())
             best.update(tp=tp, fp=fp, fn=mal - tp, tn=ben - fp, recall=tp / mal if mal else 0.0,
                         precision=tp / (tp + fp) if tp + fp else 1.0, fpr=fp / ben if ben else 0.0,
-                        fp_per_100M=1e8 * fp / ben if ben else 0.0, decision_rule="saved_policy_sweep")
+                        fp_per_100M=1e8 * fp / ben if ben else 0.0, decision_rule="served_curve")
 
 
 def main() -> int:
@@ -327,6 +349,8 @@ def main() -> int:
                         help="override the recall-goal default with a reviewed grid level")
     parser.add_argument("--recall-goal", type=float, default=RECALL_GOAL)
     parser.add_argument("--recall-floor", type=float, default=RECALL_FLOOR)
+    parser.add_argument("--trade-per-point", type=float, default=TRADE_PER_POINT,
+                        help="fraction of false positives each recall point given up must remove")
     parser.add_argument("--held-out", type=Path, default=None,
                         help="cache of the cross-fitted margins: read when present, else written "
                              "(for reruns on the same bundle; never shared across bundles)")
@@ -359,7 +383,8 @@ def main() -> int:
                                        for name in ("labels", "m0", "m25")})
     rungs, curve = ladder.choose_ladder(held, mix, grid, scale=(args.folds - 1) / args.folds)
     curve_block = level_curve(policies, config, curve)
-    choice = choose_default(rungs, args.recall_goal, args.recall_floor, args.default_level)
+    choice = choose_default(rungs, args.recall_goal, args.recall_floor, args.trade_per_point,
+                            args.default_level)
     default = choice["level"]
 
     upper = {}
@@ -371,12 +396,15 @@ def main() -> int:
         if bounds is not None:
             upper[route] = float(bounds[1])
     apply(policies, config, rungs, upper)
+    config["default_severity_level"] = default
+    config["level_semantics"] = "population_rate_per_100M_v1"
+    config["level_curve"] = curve_block
     dev_metrics(policies, config, table)
     report = {
         "schema": "azoth.level_ladder.v2", "per": ladder.PER, "folds": args.folds,
         "default_level": default, "population_coverage": curve.coverage,
         "population_sampled_files": int(sum(mix.values())), "a_last": curve.a_last,
-        "rungs": [vars(r) for r in rungs],
+        "rungs": [{**vars(r), "target_per_100M": r.target_rate} for r in rungs],
         "tail": curve_block["tail"],
         "saturated_rate_per_100M": curve.saturated_rate, "saturated_events": curve.saturated_events,
         "default_choice": choice,
@@ -384,9 +412,6 @@ def main() -> int:
     }
     policies["budget_semantics"] = "population_rate_per_100M_v1"
     policies["level_ladder"] = report
-    config["default_severity_level"] = default
-    config["level_semantics"] = "population_rate_per_100M_v1"
-    config["level_curve"] = curve_block
     _write_json(root / "route_policies.json", policies)
     _write_json(root / "config.json", config)
     _write_json(root / "level_ladder.json", report)
@@ -394,11 +419,10 @@ def main() -> int:
     print(f"\npopulation coverage {100 * curve.coverage:.1f}%; default L{default} ({choice['reason']}); tail shape "
           f"{curve.tail.shape:.3f} (unconstrained {curve.tail.shape_unconstrained:+.3f}); "
           f"{curve.saturated_events} saturated benign files ({curve.saturated_rate:.1f} per 100M at every level)")
-    floor = choice.get("floor")
-    if floor and floor["level"] != default:
-        print(f"recall floor {100 * args.recall_floor:.0f}% reached at L{floor['level']} "
-              f"({100 * floor['recall']:.1f}% recall, {floor['rate_ratio']:.2f}x the default's fitted rate): "
-              "a reviewed choice (--default-level), never automatic")
+    for s in choice["steps"]:
+        per = f"{100 * s['fp_cut_per_point']:.0f}%/pt" if s["fp_cut_per_point"] is not None else "free"
+        print(f"  L{s['from']} -> L{s['to']}: recall -{s['recall_points']:.1f}pt, false positives "
+              f"-{100 * s['fp_cut']:.0f}% ({per}) {'take' if s['pays'] else 'stop'}")
     print(f"{'level':>7} {'phase':>5} {'shift':>7} {'fit/100M':>9} {'raw/100M':>9} {'events':>6} {'recall':>7}  basis")
     for r in rungs:
         print(f"L{r.level:<6} {r.phase:>5} {r.delta:>+7.2f} {r.rate:>9.1f} {r.raw_rate:>9.1f} {r.events:>6} "

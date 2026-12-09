@@ -307,8 +307,8 @@ def test_scoring_stages_run_one_after_the_other_with_the_whole_budget(shell_env,
     # Side by side, their idle pool workers starved each other of memory (2026-12-05).
     assert lines.index("end azoth-oof-merge-general") < lines.index("start azoth-oof-route-scores")
     calls = {line.split()[0]: line.split()[1:] for line in args.read_text().splitlines()}
-    assert "WORKERS=48" in calls["azoth-oof-merge-general"]
-    assert "WORKERS=48" in calls["azoth-oof-route-scores"]
+    assert "WORKERS=64" in calls["azoth-oof-merge-general"]
+    assert "WORKERS=64" in calls["azoth-oof-route-scores"]
     assert "COLLIMATOR_SPLIT_WORKERS_BY_SHARES=1" not in calls["azoth-oof-route-scores"]
 
 
@@ -324,10 +324,10 @@ def test_route_scoring_gets_the_rest_of_the_scoring_budget(shell_env, tmp_path):
     result = run_pipeline(env)
     assert result.returncode == 0, result.stdout + result.stderr
     calls = {line.split()[0]: line.split()[1:] for line in args.read_text().splitlines()}
-    # WORKERS=48: stage 3 keeps its half. Stage 6 gets a pool of the whole budget and splits
-    # it by the live share count, so it has all 48 once stage 3 releases its share.
+    # WORKERS=48: stage 3 keeps its half. Stage 6 gets a pool of the whole scoring budget
+    # (64) and splits it by the live share count, taking all 64 once stage 3 finishes.
     assert "WORKERS=24" in calls["azoth-oof-merge-general"]
-    assert "WORKERS=48" in calls["azoth-oof-route-scores"]
+    assert "WORKERS=64" in calls["azoth-oof-route-scores"]
     assert "COLLIMATOR_SPLIT_WORKERS_BY_SHARES=1" in calls["azoth-oof-route-scores"]
 
 
@@ -347,6 +347,35 @@ def test_publication_runs_gates_without_corpus_checksum(shell_env, tmp_path, val
     assert result.returncode == 0, result.stdout + result.stderr
     target = "azoth-validate" if validate_only else "azoth-deploy"
     assert events.read_text().splitlines() == [f"start {target}", f"end {target}"]
+
+
+def test_stage_only_preserves_exact_candidate_without_touching_deploy(tmp_path):
+    candidate, deploy, saved = (tmp_path / name for name in ("candidate", "deploy", "saved"))
+    candidate.mkdir()
+    deploy.mkdir()
+    config = '{"default_severity_level": 333}\n'
+    (candidate / "config.json").write_text(config)
+    (deploy / "config.json").write_text("incumbent\n")
+    for name in ("route_diagnostics", "slice_metrics", "route_policies", "global_policy_metrics"):
+        (candidate / f"{name}.md").write_text("report\n")
+    stage = tmp_path / "stage"
+    stage.write_text('''#!/bin/bash
+case "$1" in
+  scripts/stage_azoth_runtime_bundle.py) cp "$2/config.json" "$3/config.json" ;;
+  scripts/validate_azoth_bundle.py) test -f "$2/config.json" ;;
+  *) echo "unexpected deployment step: $1"; exit 90 ;;
+esac
+''')
+    stage.chmod(0o755)
+    result = subprocess.run(
+        ["make", "-o", "venv", "azoth-ship-bundle", "AZOTH_STAGE_ONLY=1", f"PYTHON={stage}",
+         f"AZOTH_ROOT={candidate}", f"AZOTH_DEPLOY_DIR={deploy}", f"AZOTH_LAST_BUILT_DIR={saved}"],
+        cwd=ROOT, text=True, capture_output=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "deployment and release checks not run" in result.stdout
+    assert (saved / "bundle/config.json").read_text() == config
+    assert (deploy / "config.json").read_text() == "incumbent\n"
 
 
 def test_publication_calibrates_with_the_whole_box(shell_env, tmp_path):
@@ -509,6 +538,20 @@ def test_nightly_logger_protection_and_snapshot_gate(shell_env, tmp_path, snapsh
         assert refused.returncode != 0 and "would reuse old labels" in refused.stdout
         assert events.read_text().splitlines().count("start azoth-publish-train") == 3
         env.pop("TEST_PRUNE_RC")
+
+        # A successful candidate build must neither commit nor push anything.
+        git = bindir / "git"
+        git.write_text('#!/bin/bash\necho git-called >> "$TEST_EVENTS"\nexit 87\n')
+        git.chmod(0o755)
+        env.pop("TEST_FAIL_TARGET")
+        env.update(NIGHTLY_CANDIDATE_ONLY="1", TEST_MAKE_ARGS=str(tmp_path / "args"))
+        candidate = subprocess.run(
+            ["bash", str(scripts / "nightly.sh"), "train"], cwd=sandbox, env=env,
+            text=True, capture_output=True, timeout=10,
+        )
+        assert candidate.returncode == 0, candidate.stdout + candidate.stderr
+        assert "azoth-publish-train AZOTH_STAGE_ONLY=1" in (tmp_path / "args").read_text()
+        assert "git-called" not in events.read_text()
 
         # Scope setup happens before any training or lock acquisition.
         scope = bindir / "systemd-run"

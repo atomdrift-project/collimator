@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Report saved Azoth policies on the locked test partition.
 
-F1 and recall measure the decisions deployed by scan. AP/AUC rank raw route
-probabilities or signed ensemble policy margins. This script fits nothing.
+F1 and recall measure the decisions deployed by Scan. AP/AUC rank raw route
+probabilities, served curve coordinates, or legacy policy margins. Fits nothing.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ def compute_per_filetype_metrics_honest(
     score_table_path: Path,
     route_policies_path: Path,
     *,
-    level: int = DEFAULT_SEVERITY_LEVEL,
+    level: int | None = None,
     severity: str = "hostile",
     with_ci: bool = True,
     **legacy_options,
@@ -34,6 +34,8 @@ def compute_per_filetype_metrics_honest(
         raise ValueError("headline reporting requires the locked test partition")
     config = json.loads((route_policies_path.parent / "config.json").read_text())
     policies = json.loads(route_policies_path.read_text())
+    if level is None:
+        level = int(config.get("default_severity_level", DEFAULT_SEVERITY_LEVEL))
     with np.load(score_table_path) as table:
         return policy.report(table, config, policies, level=level, severity=severity, with_ci=with_ci)
 
@@ -45,7 +47,7 @@ compute_per_filetype_metrics = compute_per_filetype_metrics_honest
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--azoth-root", type=Path, default=Path("out/models/azoth"))
-    parser.add_argument("--level", type=int, default=DEFAULT_SEVERITY_LEVEL)
+    parser.add_argument("--level", type=int, help="Exact FPR to report (defaults to the bundle's recommendation)")
     parser.add_argument("--severity", default="hostile", choices=["hostile"])
     parser.add_argument("--no-ci", action="store_true", help="Omit binomial recall intervals")
     parser.add_argument("--log-level", default="INFO")

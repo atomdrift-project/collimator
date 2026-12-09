@@ -1,6 +1,6 @@
 """Honest severity levels: a smooth population-rate curve along one ladder path (LEVEL_PLAN.md).
 
-A level ``L > 0`` targets ``L`` false positives per 10 million benign files across the file population.
+A level ``L > 0`` targets ``L`` false positives per 100 million benign files across the file population.
 Policy search fits two policy families per filetype on dev: the L0 entry and the L0..L25 sweep of
 ``route_policies.json``. The ladder is one path through them, strict to loose:
 
@@ -33,7 +33,9 @@ PER = 100_000_000  # a level is a count of false positives per this many benign 
 A_MAX = 8.0
 B_MIN = -9.0
 MIN_BENIGN = 1_000  # filetypes with fewer held-out benign files are not weighted (reported as uncovered)
-L0_MARGIN = 0.5  # L0 sits this much stricter than L1
+L0_TARGET_RATE = 0.5  # false positives per PER at the zero wire marker
+PRESET_LEVELS: tuple[int, ...] = tuple(range(10))
+PRESET_DEFAULT_LEVEL = 5
 
 
 def logit(p) -> np.ndarray:
@@ -145,12 +147,16 @@ class Rung:
     t: float = 0.0  # the point on the path coordinate
     raw_rate: float = float("nan")  # the unsmoothed held-out estimate at the point
 
+    @property
+    def target_rate(self) -> float:
+        return L0_TARGET_RATE if self.level == 0 else float(self.level)
+
 
 # --- Continuous levels: one path coordinate, one smooth curve (LEVEL_PLAN.md, continuous levels) -------------
 
 TAIL_EVENTS = 40  # the Pareto tail takes over above the point with this many held-out benign events
 KNOTS_PER_DECADE = 50  # curve knots: every 0.02 in log10(level)
-MIN_LEVEL = 1.0  # the curve starts at L1; L0 sits L0_MARGIN stricter
+MIN_LEVEL = 1.0  # the serialized knots start at L1; L0 has its own cut
 WIRE_MAX_LEVEL = 65535.0  # Scan's integer level marker is a u16; knots stop here
 CURVE_SCHEMA = "azoth.level_curve.v1"  # config.json level_curve; Scan's model/curve.rs reads this schema
 # Feature spec version a curve bundle ships with: Scan refuses specs newer than it knows, so older Scans never
@@ -222,7 +228,120 @@ def t_of(level: float, l0_t: float, knots) -> float:
     return float(np.interp(math.log10(max(level, MIN_LEVEL)), levels, knot_t))
 
 
-def path_coordinate(m0: np.ndarray, m25: np.ndarray, a_last: float) -> np.ndarray:
+def wire_levels(real_levels: np.ndarray) -> np.ndarray:
+    """Scan's ceil-and-clamp marker, with NaN still meaning never fires."""
+    return np.clip(np.ceil(real_levels), 0, WIRE_MAX_LEVEL)
+
+
+def bundle_max_fpr(config: Mapping) -> int:
+    """Largest calibrated FPR marker supported by ``config`` (at most ``WIRE_MAX_LEVEL``)."""
+    cap = int(WIRE_MAX_LEVEL)
+    knots = (config.get("level_curve") or {}).get("knots") or ()
+    if knots:
+        hi = float(knots[-1][0])
+        if math.isfinite(hi) and hi >= 0:
+            return min(cap, int(math.floor(hi + 1e-9)))
+    levels = [int(item["level"]) for item in (config.get("levels") or ()) if "level" in item]
+    if levels:
+        return min(cap, max(0, max(levels)))
+    return cap
+
+
+def resolve_preset_fpr(level: int, default_fpr: int, max_fpr: int = int(WIRE_MAX_LEVEL)) -> int:
+    """Resolve a gzip-style preset ``level`` (0..9) to an exact FPR budget per 100M benign files.
+
+    Matches LEVEL_PLAN_CLI.md:
+      - L0 selects FPR 0 (the fitted 0.5 per 100M cut).
+      - L1..L9 step by 20% of ``default_fpr`` using integer rounding ``(default_fpr * level + 2) // 5``,
+        floored at 1 whenever ``default_fpr > 0`` so rounding never selects L0, and capped at ``max_fpr``.
+      - When ``default_fpr == 0``, all presets resolve to 0.
+    """
+    if isinstance(level, bool) or not isinstance(level, int) or not 0 <= level <= 9:
+        raise ValueError(f"preset level must be an integer 0..9, got {level!r}")
+    if isinstance(default_fpr, bool) or not isinstance(default_fpr, int) or default_fpr < 0:
+        raise ValueError(f"default_fpr must be a non-negative integer, got {default_fpr!r}")
+    if isinstance(max_fpr, bool) or not isinstance(max_fpr, int) or max_fpr < 0:
+        raise ValueError(f"max_fpr must be a non-negative integer, got {max_fpr!r}")
+    if level == 0 or default_fpr == 0:
+        return 0
+    return min(max_fpr, max(1, (default_fpr * level + 2) // 5))
+
+
+# Scan's policy lookup tries exact and compression-stripped keys before
+# consulting filefacts for the archive container of these specialty types.
+# Keep the non-identity mappings in sync with filefacts/src/fileid/file_type.rs.
+_CONTAINERS = {
+    **dict.fromkeys("jar go_module crx xpi whl apk_android composer conda egg nupkg ipa vsix odf".split(), "zip"),
+    **dict.fromkeys("gem apk_alpine npm crate hex pub cran cpan hackage pkg_freebsd pkg_arch python_sdist oci_image xbps gentoo_binpkg".split(), "tar"),
+    "deb": "ar",
+    "iso": "iso9660",
+    "pkg_macos": "xar",
+    **dict.fromkeys("tar.gz tar.bz2 tar.xz tar.zst".split(), "tar"),
+}
+
+
+def curve_bases(policies: dict) -> dict:
+    """The bases Scan loads, excluding filetypes without a usable hostile grid."""
+    bases = {}
+    for key, route in policies.get("routes", {}).items():
+        filetype = route.get("filetype") or key.removeprefix("filetypes/")
+        decisions = [(entry.get("hostile") or {}).get("best") or {} for entry in route.get("levels", [])]
+        if not any(d.get("blend") or d.get("conjunctions") or any(
+            cut is not None for cut in (d.get("thresholds") or {}).values()
+        ) for d in decisions):
+            continue
+        if route.get("ladder_base") is None:
+            raise ValueError(f"{filetype}: usable grid has no ladder_base")
+        bases[filetype] = route["ladder_base"]
+    return bases
+
+
+def curve_base_for(bases: dict, filetype: str) -> dict | None:
+    from collimator.data import normalize_archive_filetype
+
+    normalized = normalize_archive_filetype(filetype)
+    for key in (filetype, normalized, _CONTAINERS.get(filetype.strip())):
+        if key in bases:
+            return bases[key]
+    return None
+
+
+def curve_identity(config: dict, policies: dict) -> str:
+    """Identify the served calibration, independent of report formatting or search candidates."""
+    contract = {"curve": config["level_curve"], "bases": curve_bases(policies),
+                "default_fpr": config["default_severity_level"]}
+    return hashlib.sha256(json.dumps(contract, sort_keys=True, separators=(",", ":"),
+                                     allow_nan=False).encode()).hexdigest()
+
+
+def row_levels(table: dict, config: dict, policies: dict, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Each row's path coordinate and real level (NaN: flagged at no level)."""
+    from collimator import policy
+
+    curve = config["level_curve"]
+    bases = curve_bases(policies)
+    routes = [str(r) for r in table["route_names"]]
+    logits = policy.table_logits(table)
+    t = np.full(len(rows), -np.inf)
+    fts = table["file_types"][rows]
+    for ft in np.unique(fts):
+        pick = np.flatnonzero(fts == ft)
+        idx = rows[pick]
+        scores = {name: logits[j, idx] for j, name in enumerate(routes)}
+        base = curve_base_for(bases, str(ft))
+        if base is not None:
+            l0, sweep = base["l0"], base["sweep"]
+        else:
+            cut = curve["fallback"]
+            l0 = {"thresholds": {name: cut["l0"] for name in scores}} if cut["l0"] is not None else {}
+            sweep = {"thresholds": {name: cut["sweep"] for name in scores}} if cut["sweep"] is not None else {}
+        m0 = policy.margin(scores, l0, len(idx))
+        m25 = policy.margin(scores, sweep, len(idx))
+        t[pick] = path_coordinate(m0, m25, curve["a_last"], a_max=curve["a_max"])
+    return t, level_of(t, curve["l0_t"], curve["knots"])
+
+
+def path_coordinate(m0: np.ndarray, m25: np.ndarray, a_last: float, *, a_max: float = A_MAX) -> np.ndarray:
     """Each file's position on the ladder path: the largest shift at which it is still flagged.
 
     Phase 1 is the L0 family shifted by ``a``: a file is flagged while ``a <= m0``, so ``t = m0`` when
@@ -233,7 +352,7 @@ def path_coordinate(m0: np.ndarray, m25: np.ndarray, a_last: float) -> np.ndarra
     """
     m0 = np.asarray(m0, dtype=np.float64)
     m25 = np.asarray(m25, dtype=np.float64)
-    phase2 = a_last - (A_MAX - np.minimum(m25, A_MAX))
+    phase2 = a_last - (a_max - np.minimum(m25, a_max))
     return np.where(m0 >= a_last, m0, phase2)
 
 
@@ -326,6 +445,11 @@ class Curve:
             return float(self.measured_t[-1])
         return float(np.interp(math.log(level), np.log(self.measured_rate), self.measured_t))
 
+    @property
+    def l0_t(self) -> float:
+        """The cut encoded by the zero marker, at half the L1 target rate."""
+        return self.t_at(L0_TARGET_RATE)
+
     def raw(self, t: float) -> tuple[float, int]:
         """The unsmoothed held-out estimate at ``t``: (rate, events)."""
         k = int(np.searchsorted(-self.benign_t, -t, side="right"))
@@ -413,7 +537,7 @@ def choose_ladder(held: Mapping[str, HeldOut], mix: Mapping[str, float], grid: I
                   scale: float, a_last: float = 0.0) -> tuple[list[Rung], Curve]:
     """One rung per grid level, read off the smooth curve. Returns the rungs (strict to loose) and the curve.
 
-    Levels looser than the loosest measured point share it; L0 sits L0_MARGIN stricter than L1.
+    Levels looser than the loosest measured point share it. L0 targets half the L1 rate.
     """
     curve = fit_curve(held, mix, scale=scale, a_last=a_last)
     knots = curve.knots()
@@ -428,7 +552,9 @@ def choose_ladder(held: Mapping[str, HeldOut], mix: Mapping[str, float], grid: I
         rungs.append(Rung(level, phase, delta, curve.rate(t), events, curve.recall(t),
                           "tail" if t > curve.tail.u else "measured", t, raw_rate))
     if 0 in {int(x) for x in grid}:
-        t0 = curve.t_at(MIN_LEVEL) + L0_MARGIN
+        t0 = curve.l0_t
+        phase, delta = phase_delta(t0, a_last)
         raw_rate, events = curve.raw(t0)
-        rungs.insert(0, Rung(0, 1, t0, 0.0, events, curve.recall(t0), "tail", t0, raw_rate))
+        rungs.insert(0, Rung(0, phase, delta, curve.rate(t0), events, curve.recall(t0),
+                            "tail" if t0 > curve.tail.u else "measured", t0, raw_rate))
     return rungs, curve

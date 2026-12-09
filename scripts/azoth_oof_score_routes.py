@@ -34,6 +34,8 @@ notes for why this is the foundation rather than another single fix.
 from __future__ import annotations
 
 import argparse
+import collections
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import json
 import logging
@@ -498,6 +500,43 @@ def _load_part(path: Path) -> dict[str, np.ndarray]:
     return part
 
 
+def _iter_prefetched_unit_rows(
+    units: list[tuple[tuple[str, ...], tuple[str, ...]]],
+    db_path: Path | str,
+    max_id: int,
+    *,
+    ahead: int = 2,
+) -> Iterable[tuple[int, tuple[str, ...], tuple[str, ...], list[tuple[int, str, str, int, int, str]]]]:
+    """Yield ``(index, file_types, unit_routes, rows)`` while prefetching upcoming corpus passes.
+
+    Uses a single background thread (at most one extra DB connection and ``ahead``
+    queued metadata lists) so slow corpus metadata scans overlap with worker scoring
+    instead of idling the entire extraction pool between units.
+    """
+    if not units:
+        return
+    if ahead <= 0 or len(units) == 1:
+        for index, (file_types, unit_routes) in enumerate(units):
+            yield index, file_types, unit_routes, _fetch_route_rows(db_path, list(file_types), max_id)
+        return
+    depth = min(ahead + 1, len(units))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        queue: collections.deque = collections.deque()
+        next_submit = 0
+        while next_submit < depth:
+            fts, routes = units[next_submit]
+            queue.append((next_submit, fts, routes, pool.submit(_fetch_route_rows, db_path, list(fts), max_id)))
+            next_submit += 1
+        while queue:
+            index, fts, routes, future = queue.popleft()
+            rows = future.result()
+            if next_submit < len(units):
+                n_fts, n_routes = units[next_submit]
+                queue.append((next_submit, n_fts, n_routes, pool.submit(_fetch_route_rows, db_path, list(n_fts), max_id)))
+                next_submit += 1
+            yield index, fts, routes, rows
+
+
 def _score_units_with_shared_decode(
     args: argparse.Namespace,
     units: list[tuple[tuple[str, ...], tuple[str, ...]]],
@@ -519,8 +558,7 @@ def _score_units_with_shared_decode(
     shutil.rmtree(parts_dir, ignore_errors=True)
     parts_by_route: dict[str, list[Path]] = {route: [] for route in common}
     started = time.monotonic()
-    for index, (file_types, unit_routes) in enumerate(units):
-        rows = _fetch_route_rows(args.db, list(file_types), args.max_id)
+    for index, file_types, unit_routes, rows in _iter_prefetched_unit_rows(units, args.db, args.max_id):
         if not rows:
             LOG.warning("unit %d: no rows match file_types=%s (routes %s)", index, file_types, unit_routes)
             continue

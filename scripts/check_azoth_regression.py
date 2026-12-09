@@ -7,16 +7,15 @@ locked test partition — and pools it across every filetype:
 
     recall(L) = sum(tp at L) / malware      fp(L) = sum(fp at L)
 
-The judged levels (``--levels``) are the tail band, L10/L25/L50/L100 false
-positives per 10 million files (LEVEL_PLAN.md, ``collimator.tail``): the same
-objective training and autocollie optimize. L100 is the default. L0, L1 and L5,
-extrapolated and nearly silent on test, are too noisy to judge. The rule:
+The judged FPRs (``--levels``) are 100/250/500/1000 false positives per 100
+million files, the same tail band training and Autocollie optimize. The bundle
+chooses its own default. The strictest settings are too noisy to judge. The rule:
 
   * better:   at least one band level's recall rises by more than
               ``--min-gain`` (0.1pp), or all rise by at least 0.02pp
               with a combined rise of at least 0.06pp, and
   * no worse: no band level falls by more than ``--max-loss`` (0.2pp), and
-              neither guard level (``--guards``, L250 and L1000) does, and
+              neither guard level (``--guards``, 2500 and 10000) does, and
   * honest:   FPs at each band and guard level stay within noise of the
               deployed bundle's, so recall was not bought with false positives,
               and the ladder's dev estimate at the default level sits within
@@ -107,6 +106,13 @@ def _pool(report: dict, level: int) -> Pooled | None:
     rows = [r for r in (_row(e, level) for e in filetypes.values()) if r]
     if not rows:
         return None
+    if report.get("decision_rule") == "served_curve":
+        # A missing slice must not contribute its denominator without its hits.
+        if len(rows) != len(filetypes) or any(
+            sum(int(e.get(label, 0)) for e in filetypes.values()) != report.get(label)
+            for label in ("malware", "benign")
+        ):
+            return None
     malware = report.get("malware") or sum(e.get("malware", 0) or 0 for e in filetypes.values())
     benign = report.get("benign") or sum(e.get("benign", 0) or 0 for e in filetypes.values())
     return Pooled(
@@ -115,6 +121,26 @@ def _pool(report: dict, level: int) -> Pooled | None:
         malware=int(malware),
         benign=int(benign),
     )
+
+
+def _check_curve_report(root: Path, report: dict) -> int | None:
+    """Refuse a stale or grid-based report for a bundle that serves a curve."""
+    from collimator import ladder
+
+    config = _load(root / "config.json")
+    curve = config.get("level_curve")
+    if not curve:
+        if report.get("decision_rule") == "served_curve":
+            raise ValueError(f"{root}: report claims a served curve but bundle has none")
+        return None
+    if report.get("decision_rule") != "served_curve" or report.get("default_level") != config.get("default_severity_level"):
+        raise ValueError(f"{root}: missing evaluation of the served FPR curve and default")
+    if report.get("partition") != "test":
+        raise ValueError(f"{root}: served FPR curve report is not from the locked test partition")
+    expected = ladder.curve_identity(config, _load(root / "route_policies.json"))
+    if report.get("served_curve_sha256") != expected:
+        raise ValueError(f"{root}: evaluation does not match the bundle's served FPR curve and base policies")
+    return int(curve["per"])
 
 
 def _grid(report: dict) -> list[tuple[int, int]]:
@@ -306,6 +332,14 @@ def main(argv: list[str] | None = None) -> int:
         "--default-range", default=f"{DEFAULT_RANGE[0]:g},{DEFAULT_RANGE[1]:g}",
         help="Allowed dev estimate at the ladder's default level, as a fraction of its label (level_ladder.json).",
     )
+    parser.add_argument(
+        "--default-confirmation", type=Path,
+        help="Manifest for a fresh cohort scored at the frozen candidate and incumbent defaults.",
+    )
+    parser.add_argument(
+        "--require-default-confirmation", action="store_true",
+        help="Require independent default confirmation once an incumbent bundle exists.",
+    )
     args = parser.parse_args(argv)
     try:
         levels = tuple(int(x) for x in args.levels.split(",") if x.strip())
@@ -316,6 +350,21 @@ def main(argv: list[str] | None = None) -> int:
     if not levels:
         parser.error("--levels names no level")
 
+    if args.default_confirmation:
+        from azoth_default_confirmation import confirm
+
+        try:
+            result = confirm(args.default_confirmation, args.staged, args.deployed)
+        except (KeyError, TypeError, ValueError, OSError) as error:
+            print(f"invalid default confirmation: {error}", file=sys.stderr)
+            return 2
+        print(f"default confirmation: {json.dumps(result, sort_keys=True)}")
+        if result["status"] != "pass":
+            return 1
+    elif args.require_default_confirmation and (args.deployed / "config.json").is_file():
+        print("publish gate: missing --default-confirmation for the deployed incumbent", file=sys.stderr)
+        return 2
+
     if os.environ.get("AZOTH_ALLOW_REGRESSION", "").strip().lower() in {"1", "true", "yes"}:
         print("AZOTH_ALLOW_REGRESSION set; skipping publish gate")
         return 0
@@ -324,6 +373,15 @@ def main(argv: list[str] | None = None) -> int:
     deployed = _load(args.deployed / EVAL_FILE)
     if not staged:
         print(f"error: staged bundle has no {EVAL_FILE} at {args.staged}", file=sys.stderr)
+        return 2
+    try:
+        staged_per = _check_curve_report(args.staged, staged)
+        if deployed:
+            deployed_per = _check_curve_report(args.deployed, deployed)
+            if staged_per != deployed_per:
+                raise ValueError("staged and deployed FPRs are not on the same scale; a reviewed transition is required")
+    except (ValueError, KeyError, TypeError) as error:
+        print(f"publish gate: {error}", file=sys.stderr)
         return 2
     if not deployed:
         print(f"publish gate: no {EVAL_FILE} at {args.deployed}; nothing to compare against, passing")
@@ -336,6 +394,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: staged eval has no L{level}_hostile rows", file=sys.stderr)
             return 2
         if d is None:
+            if deployed_per is not None:
+                print(f"error: deployed served curve has incomplete L{level}_hostile rows", file=sys.stderr)
+                return 2
             print(f"publish gate: deployed eval has no L{level}_hostile rows (older grid); passing")
             return 0
         pooled[level] = (s, d)
@@ -343,6 +404,9 @@ def main(argv: list[str] | None = None) -> int:
     for level in guards:
         s, d = _pool(staged, level), _pool(deployed, level)
         if s is None or d is None:
+            if staged_per is not None:
+                print(f"error: served curve guard L{level} is incomplete", file=sys.stderr)
+                return 2
             print(f"publish gate: guard L{level} missing from the {'staged' if s is None else 'deployed'} eval; "
                   "not judged")
             continue

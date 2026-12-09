@@ -16,8 +16,7 @@ Scopes (apply identically to FP and FN). ``--scope`` accepts a
 comma-separated list; rows are deduped by row_id across scopes and the
 ``scopes`` field on each output row lists which scopes flagged it.
 
-  ensemble    — the deployed cumulative policy, including blends and
-                the general-threshold fallback when no usable grid exists.
+  ensemble    — the served FPR curve, or the cumulative policy on older bundles.
   specialists — restrict the OR to routes whose name starts with
                 ``filetypes/``.
   filegroups  — restrict the OR to routes whose name starts with
@@ -63,6 +62,7 @@ _SRC = Path(__file__).resolve().parent.parent / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 from collimator import policy as frozen_policy  # noqa: E402
+from collimator import ladder  # noqa: E402
 from collimator.logodds import expit  # noqa: E402
 from collimator.thresholds import DEFAULT_SEVERITY_LEVEL  # noqa: E402
 
@@ -273,13 +273,7 @@ def main() -> None:
     p.add_argument(
         "--level",
         type=int,
-        default=DEFAULT_SEVERITY_LEVEL,
-        help=(
-            f"Shared pool-adjusted severity level (default {DEFAULT_SEVERITY_LEVEL}). "
-            "L0 allows zero observed calibration FPs; positive L allows "
-            "1 + (L - 1) * N / 100,000,000 for N benign files, rounded down "
-            "for integer counts. Evaluate saved decisions at or below this level."
-        ),
+        help="Exact FPR for a curve bundle, or legacy level. Defaults to the bundle's recommendation when available.",
     )
     p.add_argument(
         "--severity",
@@ -330,7 +324,7 @@ def main() -> None:
     )
     p.add_argument(
         "--band", default="100,250,500,1000",
-        help="Levels whose population false-positive rate --rank population ranks by (default 10,25,50,100).",
+        help="FPRs whose population false-positive rate --rank population ranks by (default 100,250,500,1000).",
     )
     p.add_argument("--output", required=True, type=Path)
     p.add_argument(
@@ -339,8 +333,6 @@ def main() -> None:
         help="Hopper DSN to resolve row_id → sha256/path (default $DB).",
     )
     args = p.parse_args()
-    if args.level < 0:
-        p.error("--level must be nonnegative")
     band: tuple[int, ...] = ()
     if args.rank == "population":
         if args.kind != "false-positives":
@@ -397,13 +389,27 @@ def main() -> None:
         route["levels"] = _policy_levels(route.get("levels") or [])
     config_path = args.config or args.score_table.parent / "config.json"
     config: dict[str, Any] = {}
-    if any(canon == "ensemble" for _, canon, _ in scope_specs):
-        if not config_path.is_file():
-            raise SystemExit(
-                f"ensemble scope requires the bundle config: {config_path}; supply --config"
-            )
+    has_ensemble = any(canon == "ensemble" for _, canon, _ in scope_specs)
+    if config_path.is_file():
         config = json.loads(config_path.read_text())
         config["levels"] = _policy_levels(config.get("levels") or [])
+    elif has_ensemble:
+        raise SystemExit(f"ensemble scope requires the bundle config: {config_path}; supply --config")
+    if args.level is None:
+        args.level = (config.get("default_severity_level") if config.get("level_curve") else
+                      config.get("default_severity_level", DEFAULT_SEVERITY_LEVEL))
+    if type(args.level) is not int or not 0 <= args.level <= ladder.WIRE_MAX_LEVEL:
+        p.error("--level must be between 0 and 65535")
+    curve = config.get("level_curve") if has_ensemble else None
+    if curve:
+        target_rows = np.flatnonzero(labels == target_label)
+        coordinate, real_levels = ladder.row_levels(
+            {"route_names": route_names, "file_types": file_types, "logits": scores}, config, policy, target_rows,
+        )
+        curve_margin = np.full(len(labels), -np.inf)
+        curve_margin[target_rows] = coordinate - ladder.t_of(args.level, curve["l0_t"], curve["knots"])
+        curve_first = np.full(len(labels), np.nan)
+        curve_first[target_rows] = ladder.wire_levels(real_levels)
     per_ft = _per_filetype_thresholds(policy, args.level, args.severity)
     global_min = _global_min_thresholds(per_ft)
     r_idx = _route_index(route_names)
@@ -431,7 +437,7 @@ def main() -> None:
         benign_counts = dict(zip(*np.unique(file_types[labels == 0], return_counts=True), strict=True))
         for ft in unique_fts:
             n = int(benign_counts.get(ft, 0))
-            # One benign file's share of the population false-positive rate, per 10 million files.
+            # One benign file's share of the population false-positive rate per 100 million files.
             weight_per_100m[str(ft)] = 1e8 * float(mix.get(str(ft), 0)) / total / n if n else 0.0
 
     for raw_scope, canon_scope, explicit_route in scope_specs:
@@ -458,7 +464,12 @@ def main() -> None:
             # margin per row: the largest log-odds margin over contributing routes, in f64, as the
             # ensemble scope and Scan decide (``policy.margin``). NaN scores (route didn't run / not
             # applicable to this filetype) contribute neither a hit nor a deficit.
-            if canon_scope == "ensemble":
+            uses_curve = canon_scope == "ensemble" and bool(curve)
+            if uses_curve:
+                margins = curve_margin[ft_row_indices]
+                first_level = curve_first[ft_row_indices]
+                any_finite = np.isfinite(margins)
+            elif canon_scope == "ensemble":
                 local = {name: scores[index, ft_row_indices] for name, index in r_idx.items()}
                 levels = frozen_policy.routing_levels(
                     local, config, policy, ft_str, severity=args.severity,
@@ -487,6 +498,9 @@ def main() -> None:
             # that happen to cross a fixed operating point.
             if no_cutoff:
                 hit = any_finite
+            elif uses_curve:
+                fires = first_level <= args.level
+                hit = fires if is_fp else any_finite & ~fires
             elif is_fp:
                 hit = margins >= 0
             else:
@@ -497,18 +511,19 @@ def main() -> None:
                 row_i = int(ft_row_indices[pos])
                 margin = float(margins[pos])
                 row_trigs: list[tuple[str, float, float]] = []
-                if canon_scope == "ensemble":
+                # A curve coordinate is not a component logit or cut.
+                if canon_scope == "ensemble" and not uses_curve:
                     row_trigs.append((
                         str(headline_names[pos]), float(headline_scores[pos]),
                         float(headline_cuts[pos]),
                     ))
-                elif is_fp and not no_cutoff:
+                elif canon_scope != "ensemble" and is_fp and not no_cutoff:
                     for ridx, route_name, t in contributing:
                         s = float(scores[ridx, row_i])
                         if np.isfinite(s) and frozen_policy.margin(
                                 {route_name: np.array([s])}, {"thresholds": {route_name: t}}, 1)[0] >= 0:
                             row_trigs.append((route_name, s, t))
-                else:
+                elif canon_scope != "ensemble":
                     # FN, or no_cutoff FP: record every contributing route so
                     # the headline reflects the max-score route even when no
                     # route crossed its threshold.
@@ -518,8 +533,8 @@ def main() -> None:
                             row_trigs.append((route_name, s, t))
                 entry = agg.get(row_i)
                 if canon_scope == "ensemble":
-                    fired_at = int(first_level[pos])
-                    fired_at = fired_at if fired_at != np.iinfo(np.int64).max else -1
+                    marker = first_level[pos]
+                    fired_at = int(marker) if marker <= ladder.WIRE_MAX_LEVEL else -1
                 if entry is None:
                     agg[row_i] = {
                         "margin": margin,
@@ -614,7 +629,7 @@ def main() -> None:
             "current_label": current_label,
             "hopper_skip": hopper_skip,
             "filetype": str(file_types[row_i]),
-            "probability": float(expit(headline[1])) if headline else 0.0,  # display
+            "probability": float(expit(headline[1])) if headline else (None if curve else 0.0),
             "logit": headline[1] if headline else None,
             "margin": margin,
             "scope": args.scope,
@@ -639,7 +654,8 @@ def main() -> None:
         "route_policies": str(args.route_policies),
         "config": str(config_path) if config else None,
         "decision_semantics": {
-            "ensemble": "cumulative saved policies, including blends and serving fallback",
+            "ensemble": ("served curve, with margin in ladder coordinates" if curve else
+                         "cumulative saved policies, including blends and serving fallback"),
             "component_scopes": (
                 "cumulative per-route OR diagnostics; saved OR surrogates for blends"
             ),

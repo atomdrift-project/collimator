@@ -40,8 +40,9 @@
 # loop until preempted), NIGHTLY_ALLOW_REGRESSION=1 (bypass the deploy
 # regression gate), NIGHTLY_WORKERS (default 48 train / 24 sweep; caps DB-fetch
 # parallelism — see the WORKERS export below), NIGHTLY_MEM_CEILING_GB (default
-# 152; admission ceiling), NIGHTLY_OOM_SCORE_ADJ (default 0), NIGHTLY_FRESH=1
+# 140; admission ceiling), NIGHTLY_OOM_SCORE_ADJ (default 0), NIGHTLY_FRESH=1
 # (new snapshot, and drop caches that could repeat earlier labels),
+# NIGHTLY_CANDIDATE_ONLY=1 (preserve a validated bundle without deploying or pushing),
 # NIGHTLY_ELASTIC_WORKERS=1 (let extraction pools grow; off by default).
 # AZOTH_SINGLE_MIN_AVAILABLE_GB=96 / AZOTH_PARALLEL_MIN_AVAILABLE_GB=144
 # reserve host RAM before starting; AZOTH_MEMORY_WAIT_SECONDS=21600 bounds
@@ -213,17 +214,18 @@ fi
 # Keep a small allowance for further host growth; callers can override it.
 export COLLIMATOR_MEM_RESERVE_GB="${COLLIMATOR_MEM_RESERVE_GB:-2}"
 echo "nightly($mode): host memory reserve $COLLIMATOR_MEM_RESERVE_GB GiB"
-# The train ceiling sits 4 GiB under the unit's MemoryHigh (156G): above it the
-# kernel reclaims from the run instead of the run declining to start work. The
-# box ran out of memory on 2026-12-05 with higher limits beside other heavy work.
-default_ceiling=$([ "$mode" = train ] && echo 152 || echo 48)
+# The train ceiling sits 16 GiB under MemoryHigh (156G) and 20 GiB under
+# MemoryMax (160G): this host runs with 0 B swap, so MemoryHigh cannot page out
+# anonymous RSS once exceeded, and 4 GiB of headroom (152G) did not absorb
+# in-flight batch bursts on 2026-12-09.
+default_ceiling=$([ "$mode" = train ] && echo 140 || echo 48)
 export COLLIMATOR_MEM_CEILING_GB="${NIGHTLY_MEM_CEILING_GB-$default_ceiling}"
 echo "nightly($mode): memory ceiling ${COLLIMATOR_MEM_CEILING_GB:-none} GB"
 # Admission stops while the kernel has less than this immediately available
-# (not counting the ZFS cache, which shrinks slowly). Workers already running keep
-# growing after admission stops: at 4 GiB the train's stop line did not prevent the
-# 2026-12-05 out-of-memory kill, so it stops with 12 GiB still free.
-default_min_available=$([ "$mode" = train ] && echo 12 || echo 4)
+# (not counting the ZFS cache, which shrinks slowly), and ram_headroom_gb tapers
+# ARC credit smoothly between 2x and 1x this floor. Stopping at 16 GiB keeps
+# host MemAvailable out of single digits while in-flight workers finish.
+default_min_available=$([ "$mode" = train ] && echo 16 || echo 4)
 export COLLIMATOR_MEM_MIN_AVAILABLE_GB="${COLLIMATOR_MEM_MIN_AVAILABLE_GB:-$default_min_available}"
 # One switch for elastic extraction pools (collimator.elastic_workers), off unless
 # NIGHTLY_ELASTIC_WORKERS=1: at full size grown pools kept their memory after being
@@ -365,25 +367,33 @@ fi
 # stage can be told apart from an idle one afterwards. Read-only; ends with this shell.
 .venv/bin/python scripts/utilization_sampler.py "${nightly_log%.log}-util.tsv" 30 $$ &
 
-echo "== azoth-publish-train (trains + gated OOF-deploy into $azoth) =="
-if make azoth-publish-train; then
-  echo "== commit + push =="
-  git -C "$azoth" add -A || exit 1
-  if git -C "$azoth" diff --cached --quiet; then
-    echo "azoth bundle unchanged — nothing to push."
-  else
-    git -C "$azoth" commit -m "nightly: azoth model update $(date +%F)" \
-      && git -C "$azoth" push origin HEAD || rc=1
+train_args=()
+if [[ ${NIGHTLY_CANDIDATE_ONLY:-0} == 1 ]]; then
+  train_args+=(AZOTH_STAGE_ONLY=1)
+fi
+if [[ ${NIGHTLY_CANDIDATE_ONLY:-0} == 1 || ${AZOTH_STAGE_ONLY:-0} == 1 || ${AZOTH_VALIDATE_ONLY:-0} == 1 ]]; then
+  echo "== azoth-publish-train (no deployment) =="
+  if ! make azoth-publish-train "${train_args[@]}"; then
+    rc=1
   fi
 else
-  rc=1
-  echo "azoth-publish-train did not deploy — retrain failed, or the regression"
-  echo "gate blocked a net-negative build (expected; nothing shipped). Full detail"
-  echo "is above, or: journalctl --user -u azoth-nightly.service -b"
-  if [ -f out/models/azoth-last-built/info ]; then
-    echo "Last staged bundle is preserved (survives the next train's clean):"
-    sed 's/^/  /' out/models/azoth-last-built/info
-    echo "Ship it anyway with: make azoth-deploy-last-built AZOTH_ALLOW_REGRESSION=1"
+  echo "== azoth-publish-train (trains + gated OOF-deploy into $azoth) =="
+  if make azoth-publish-train; then
+    echo "== commit + push =="
+    git -C "$azoth" add -A || exit 1
+    if git -C "$azoth" diff --cached --quiet; then
+      echo "azoth bundle unchanged — nothing to push."
+    else
+      git -C "$azoth" commit -m "nightly: azoth model update $(date +%F)" \
+        && git -C "$azoth" push origin HEAD || rc=1
+    fi
+  else
+    rc=1
+    echo "azoth-publish-train did not deploy. Full detail is above or in azoth-nightly.service."
+    if [ -f out/models/azoth-last-built/info ]; then
+      echo "Last staged bundle is preserved (survives the next train's clean):"
+      sed 's/^/  /' out/models/azoth-last-built/info
+    fi
   fi
 fi
 

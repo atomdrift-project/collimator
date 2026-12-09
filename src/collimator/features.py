@@ -5721,19 +5721,102 @@ class MetadataExtractionPool:
         self.pool = None
         self._manager = None
 
-    def __enter__(self):
-        if self.pool is not None:
-            raise RuntimeError("metadata extraction pool is already open")
+    def _open(self):
         # Recycled like every other extraction pool: an idle worker otherwise keeps its
         # all-time peak resident, and the budget plans every worker at the largest one.
         self._manager = _feature_worker_pool(self.n_workers, max_tasks_per_child=_extract_tasks_per_worker())
         self.pool = self._manager.__enter__()
+        return self.pool
+
+    def __enter__(self):
+        if self.pool is not None:
+            raise RuntimeError("metadata extraction pool is already open")
+        self._open()
         return self
+
+    def recycle(self):
+        """Shut down bloated or idle workers to return pinned arenas, then open a fresh pool."""
+        if self._manager is not None:
+            try:
+                self._manager.__exit__(None, None, None)
+            finally:
+                self._manager = None
+                self.pool = None
+        return self._open()
+
+    def maybe_recycle_if_bloated(self, *, min_total_gb: float = 16.0) -> bool:
+        """Recycle between passes when idle workers hold substantial RAM and headroom is tight."""
+        if self.pool is None or self.n_workers <= 1:
+            return False
+        if os.getenv("COLLIMATOR_MEM_AWARE_WORKERS", "1") == "0":
+            return False
+        pids = list(getattr(self.pool, "_processes", None) or ())
+        held = [gb for gb in map(_worker_anon_gb, pids) if gb is not None]
+        if len(held) < 4:
+            return False
+        total_gb = sum(held)
+        if total_gb < min_total_gb:
+            return False
+        mean_gb = total_gb / len(held)
+        admitted = clamp_workers_to_available_ram(
+            self.n_workers, log_budget=False, allow_zero=True,
+            running=0, per_worker_gb=mean_gb, existing_workers=len(held),
+        )
+        if admitted >= self.n_workers:
+            return False
+        log.warning(
+            "recycling persistent worker pool between passes: %d idle workers hold %.1f GiB "
+            "(budget would start at %d/%d)",
+            len(held), total_gb, admitted, self.n_workers,
+        )
+        self.recycle()
+        return True
 
     def __exit__(self, *exc):
         try:
-            return self._manager.__exit__(*exc)
+            if self._manager is not None:
+                return self._manager.__exit__(*exc)
+            return False
         finally:
+            self._manager = None
+            self.pool = None
+
+
+class _RecyclableFeaturePool:
+    """One-shot feature worker pool that can be drained and replaced under memory pressure."""
+
+    def __init__(self, n_workers: int, spec: FeatureSpec | None = None, **kwargs):
+        self._n_workers = n_workers
+        self._spec = spec
+        self._kwargs = kwargs
+        self._manager = None
+        self.pool = None
+
+    def _open(self):
+        self._manager = _feature_worker_pool(self._n_workers, self._spec, **self._kwargs)
+        self.pool = self._manager.__enter__()
+        return self.pool
+
+    def __enter__(self):
+        self._open()
+        return self
+
+    def recycle(self):
+        if self._manager is not None:
+            try:
+                self._manager.__exit__(None, None, None)
+            finally:
+                self._manager = None
+                self.pool = None
+        return self._open()
+
+    def __exit__(self, *exc):
+        try:
+            if self._manager is not None:
+                return self._manager.__exit__(*exc)
+            return False
+        finally:
+            self._manager = None
             self.pool = None
 
 
@@ -5751,9 +5834,10 @@ def _extract_persistent_metadata_worker(args):
     return result
 
 
-# Specs a worker keeps ready for multi-spec batches. A context costs 0.1-0.6 s to build
-# and under 10 MB, so a few dozen are cheap; a batch needs one per route it feeds.
-_WORKER_SPEC_SLOTS = 24
+# Specs a worker keeps ready for multi-spec batches. Each shared-decode unit
+# feeds 1-3 routes across 3 folds (3-9 specs); keeping 8 covers the active unit
+# without pinning 24 old route specs (some >200k features) in every worker.
+_WORKER_SPEC_SLOTS = 8
 _worker_spec_cache: "collections.OrderedDict[tuple[str, int, int], tuple[FeatureSpec, _ExtractContext]]" = (
     collections.OrderedDict()
 )
@@ -5806,6 +5890,33 @@ def _job_feature_env(env):
         allowed_features.cache_clear()
 
 
+def _iter_metadata_report_batches(
+    dsn: Path | str, batch_meta: list[LabeledMetadata],
+) -> Iterator[tuple[list[LabeledMetadata], dict[int, dict[str, Any]]]]:
+    """Yield ``(chunk_meta, reports_map)`` bounded by ``COLLIMATOR_FETCH_MAX_FILES``.
+
+    Preserves ``batch_meta`` order. A batch that repeats an id falls back to one
+    whole-batch lookup so every repeat is served from that lookup.
+    """
+    from . import data  # noqa: PLC0415 — deferred to avoid circular import in workers
+
+    if not batch_meta:
+        return
+    ids = [int(row[0]) for row in batch_meta]
+    if len(set(ids)) != len(ids):
+        reports_map = data.fetch_cleave_results(dsn, ids)
+        kept = [row for row in batch_meta if int(row[0]) in reports_map]
+        yield kept, reports_map
+        del reports_map
+        return
+    meta_by_id = {int(row[0]): row for row in batch_meta}
+    for group, reports_map in data.iter_cleave_result_batches(
+        dsn, ids, ordered=True, release_connection=True,
+    ):
+        yield [meta_by_id[rid] for rid in group if rid in reports_map], reports_map
+        del reports_map
+
+
 def _extract_multi_spec_db_batch_worker(args):
     """Fetch and decode one batch of rows once, then extract it under each job's spec.
 
@@ -5814,32 +5925,63 @@ def _extract_multi_spec_db_batch_worker(args):
     a job's ``feature_env`` (see ``_job_feature_env``) applies to its extraction only. Returns ``(kept_meta, results, stats)`` where
     ``results`` is a list of ``(key, rows, cols, vals, labels, extract_sec)``. Every job
     sees the same decoded reports, so a row that several routes score is read from
-    PostgreSQL and parsed once, not once per route.
+    PostgreSQL and parsed once, not once per route. Reports are streamed in bounded
+    file-count chunks (``COLLIMATOR_FETCH_MAX_FILES``) so archive-heavy batches do not
+    blow up worker RSS.
     """
-    from . import data  # noqa: PLC0415 — deferred to avoid circular import in workers
-
     dsn, batch_meta, jobs = args
     ids = [int(row[0]) for row in batch_meta]
-    fetch_started = time.monotonic()
-    reports_map = data.fetch_cleave_results(dsn, ids)
-    fetch_sec = time.monotonic() - fetch_started
-    _check_missing_cleave_rows(ids, reports_map)
-    kept_meta = [
-        (*row[:3], int(reports_map[int(row[0])]["score"]), *row[4:])
-        for row in batch_meta
-        if int(row[0]) in reports_map
-    ]
-    batch = [(reports_map[int(row[0])], int(row[4])) for row in kept_meta]
-    results = []
+    accum = []
     context_sec = 0.0
     for key, spec_path, _n_features, *settings in jobs:
-        with _job_feature_env(settings[0] if settings else None):
+        env = settings[0] if settings else None
+        with _job_feature_env(env):
             started = time.monotonic()
             spec, context = _cached_spec_context(spec_path)
             context_sec += time.monotonic() - started
-            started = time.monotonic()
-            rows, cols, vals, labels = _extract_batch_worker((0, batch, spec), context=context)
-        results.append((key, rows, cols, vals, labels, time.monotonic() - started))
+        accum.append([key, spec, context, env, [], [], [], [], 0.0])
+
+    kept_meta: list[LabeledMetadata] = []
+    found: set[int] = set()
+    fetch_sec = 0.0
+    chunks = _iter_metadata_report_batches(dsn, batch_meta)
+    while True:
+        fetch_started = time.monotonic()
+        chunk = next(chunks, None)
+        fetch_sec += time.monotonic() - fetch_started
+        if chunk is None:
+            break
+        chunk_meta, reports_map = chunk
+        if not chunk_meta:
+            del reports_map, chunk
+            continue
+        offset = len(kept_meta)
+        chunk_kept = [
+            (*row[:3], int(reports_map[int(row[0])]["score"]), *row[4:])
+            for row in chunk_meta
+        ]
+        found.update(int(row[0]) for row in chunk_kept)
+        kept_meta.extend(chunk_kept)
+        batch = [(reports_map[int(row[0])], int(row[4])) for row in chunk_kept]
+        for entry in accum:
+            _key, spec, context, env, rows, cols, vals, labels, _sec = entry
+            with _job_feature_env(env):
+                started = time.monotonic()
+                b_rows, b_cols, b_vals, b_labels = _extract_batch_worker(
+                    (offset, batch, spec), context=context,
+                )
+            rows.extend(b_rows)
+            cols.extend(b_cols)
+            vals.extend(b_vals)
+            labels.extend(b_labels)
+            entry[8] += time.monotonic() - started
+        del batch, reports_map, chunk
+
+    _check_missing_cleave_rows(ids, found)
+    results = [
+        (entry[0], entry[4], entry[5], entry[6], entry[7], entry[8])
+        for entry in accum
+    ]
     stats = {
         "rows": len(kept_meta),
         "fetch_sec": fetch_sec,
@@ -5848,6 +5990,35 @@ def _extract_multi_spec_db_batch_worker(args):
         "max_row_id": max(ids) if ids else 0,
     }
     return kept_meta, results, stats
+
+
+def _extract_multi_spec_db_csr_worker(args):
+    """Build compact CSR matrices inside the worker instead of pickling Python triplet lists.
+
+    Shifts CSR assembly off the single parent process and shrinks IPC payloads
+    (~4x smaller than pickled Python lists) on million-row scoring units.
+    """
+    _dsn, _batch_meta, jobs = args
+    widths = {job[0]: int(job[2]) for job in jobs}
+    kept_meta, results, stats = _extract_multi_spec_db_batch_worker(args)
+    csr_results = []
+    for key, rows, cols, vals, labels, extract_sec in results:
+        matrix_started = time.monotonic()
+        matrix = sp.csr_matrix(
+            (np.asarray(vals, dtype=np.float32),
+             (np.asarray(rows, dtype=np.int32), np.asarray(cols, dtype=np.int32))),
+            shape=(len(labels), widths[key]),
+        )
+        y = np.asarray(labels, dtype=np.float32)
+        csr_results.append((key, matrix, y, extract_sec, time.monotonic() - matrix_started))
+    del results
+    _trim_worker_heap()
+    return kept_meta, csr_results, stats
+
+
+def _multi_spec_batch_size(n_rows: int, nw: int) -> int:
+    """Scale batch size up to 512 on large groups while keeping >= 8 tasks/worker."""
+    return min(512, max(128, n_rows // max(8 * nw, 1)))
 
 
 def extract_labeled_metadata_multi_spec_unordered(
@@ -5872,52 +6043,49 @@ def extract_labeled_metadata_multi_spec_unordered(
         if worker_pool.pool is None:
             raise RuntimeError("metadata extraction pool is not open")
         nw = min(nw, worker_pool.n_workers)
-    eff_batch_size = batch_size if batch_size is not None and batch_size > 0 else _feature_batch_size(nw)
     max_batch_bytes = int(os.getenv("COLLIMATOR_THRESHOLD_BATCH_BYTES", str(16 * 1024 * 1024)))
-    widths: dict[Any, int] = {}
 
     def tasks() -> Iterator[tuple[Any, list[LabeledMetadata], tuple]]:
         for rows, jobs in groups:
             jobs = tuple(jobs)
-            for key, _path, n_features, *_settings in jobs:
-                widths[key] = n_features
-            for batch in _weighted_metadata_batches(rows, max_items=eff_batch_size, max_weight=max_batch_bytes):
+            group_batch = (
+                batch_size if batch_size is not None and batch_size > 0
+                else _multi_spec_batch_size(len(rows), nw)
+            )
+            for batch in _weighted_metadata_batches(rows, max_items=group_batch, max_weight=max_batch_bytes):
                 yield db_path, batch, jobs
 
     def to_matrices(result):
         kept_meta, results, stats = result
         first = True
-        for key, rows, cols, vals, labels, extract_sec in results:
-            matrix_started = time.monotonic()
-            matrix = sp.csr_matrix(
-                (np.array(vals, dtype=np.float32),
-                 (np.array(rows, dtype=np.int32), np.array(cols, dtype=np.int32))),
-                shape=(len(labels), widths[key]),
-            )
+        for key, matrix, labels, extract_sec, matrix_sec in results:
             job_stats = dict(stats)
-            job_stats.update(extract_sec=extract_sec, matrix_sec=time.monotonic() - matrix_started,
+            job_stats.update(extract_sec=extract_sec, matrix_sec=matrix_sec,
                              nnz=matrix.nnz, rows=len(labels))
             if not first:
                 job_stats["fetch_sec"] = 0.0
                 job_stats["context_sec"] = 0.0
             first = False
-            yield key, kept_meta, matrix, np.array(labels, dtype=np.float32), job_stats
+            yield key, kept_meta, matrix, labels, job_stats
 
     if worker_pool is not None:
+        worker_pool.maybe_recycle_if_bloated()
         for result in _memory_budgeted_unordered_iter(
-            worker_pool.pool, _extract_multi_spec_db_batch_worker, tasks(), n_workers=nw,
+            worker_pool.pool, _extract_multi_spec_db_csr_worker, tasks(),
+            n_workers=nw, recycle_pool=worker_pool.recycle,
         ):
             yield from to_matrices(result)
         return
     if nw > 1:
-        with _feature_worker_pool(nw, max_tasks_per_child=_EXTRACT_TASKS_PER_WORKER) as pool:
+        with _RecyclableFeaturePool(nw, max_tasks_per_child=_extract_tasks_per_worker()) as pool_box:
             for result in _memory_budgeted_unordered_iter(
-                pool, _extract_multi_spec_db_batch_worker, tasks(), n_workers=nw,
+                pool_box.pool, _extract_multi_spec_db_csr_worker, tasks(),
+                n_workers=nw, recycle_pool=pool_box.recycle,
             ):
                 yield from to_matrices(result)
         return
     for task in tasks():
-        yield from to_matrices(_extract_multi_spec_db_batch_worker(task))
+        yield from to_matrices(_extract_multi_spec_db_csr_worker(task))
 
 
 def _init_extract_worker(spec: FeatureSpec) -> None:
@@ -5943,9 +6111,40 @@ def _task_spec(spec: FeatureSpec | None) -> FeatureSpec:
 # Extraction parses reports into millions of small objects. pymalloc returns an
 # arena only once every block in it is free, and a few survivors pin most of
 # them, so an idle worker keeps its all-time peak resident (seen: 86 MB live,
-# 13 GB RSS). Recycling bounds that to the peak of its last N tasks. A task is
-# ~1s and a respawn ~1s, so 500 costs well under 1% of throughput.
-_EXTRACT_TASKS_PER_WORKER = 500
+# 13 GB RSS). Recycling bounds that to the peak of its last N tasks. With
+# adaptive batch sizing up to 512 rows on large units, 96 tasks/worker (~49k
+# rows) let 64 workers accumulate 123 GiB across npm and tar without recycling
+# (2026-12-09). 32 tasks/worker (~16k rows) keeps archive workers cycling every
+# few minutes while still averaging ~1 respawn per million-row non-archive unit.
+_EXTRACT_TASKS_PER_WORKER = 32
+
+
+_LIBC_MALLOC_TRIM: Any = ...
+_WORKER_GC_TRIM_THRESHOLD_GB = 0.75
+
+
+def _trim_worker_heap() -> None:
+    """Return freed glibc arenas to the OS after decoding large batches.
+
+    Runs ``gc.collect()`` only once worker anonymous RSS crosses
+    ``_WORKER_GC_TRIM_THRESHOLD_GB`` so fast non-archive batches do not scan
+    cached feature specs unnecessarily.
+    """
+    global _LIBC_MALLOC_TRIM
+    anon_gb = _worker_anon_gb(os.getpid())
+    if anon_gb is not None and anon_gb >= _WORKER_GC_TRIM_THRESHOLD_GB:
+        gc.collect()
+    if _LIBC_MALLOC_TRIM is ...:
+        try:
+            import ctypes
+            trim = ctypes.CDLL(None).malloc_trim
+            trim.argtypes = [ctypes.c_size_t]
+            trim.restype = ctypes.c_int
+            _LIBC_MALLOC_TRIM = trim
+        except (AttributeError, OSError):
+            _LIBC_MALLOC_TRIM = None
+    if _LIBC_MALLOC_TRIM is not None:
+        _LIBC_MALLOC_TRIM(0)
 
 
 def _vocab_reduce_workers() -> int:
@@ -5973,7 +6172,7 @@ _EXTRACT_POOL_RESTARTS = int(os.getenv("COLLIMATOR_EXTRACTION_POOL_RESTARTS", "3
 
 @contextmanager
 def _extract_pool(nw: int, spec: FeatureSpec) -> Iterator[ProcessPoolExecutor]:
-    with _feature_worker_pool(nw, spec, max_tasks_per_child=_EXTRACT_TASKS_PER_WORKER) as pool:
+    with _feature_worker_pool(nw, spec, max_tasks_per_child=_extract_tasks_per_worker()) as pool:
         yield pool
 
 
@@ -6190,12 +6389,18 @@ def ram_headroom_gb(reserve_gb: float) -> float | None:
     if available is None:
         return None
     headroom = available - reserve_gb
-    # ARC can take time to shrink. Stop launching batches when the kernel's
-    # immediately available headroom is nearly gone, even if ARC is large.
+    # ARC can take time to shrink. Taper headroom smoothly to zero as the
+    # kernel's immediately available RAM approaches the floor instead of
+    # flipping discontinuously between 0 and full ARC headroom (2026-12-09:
+    # crossing 12 GiB by 0.2 GiB jumped headroom 0 -> 21 GiB and admitted
+    # 48 workers in one tick).
     kernel_available = available_memory_gb(include_arc=False)
     minimum = float(os.getenv("COLLIMATOR_MEM_MIN_AVAILABLE_GB", "8"))
-    if kernel_available is not None and kernel_available < minimum:
-        headroom = 0.0
+    if kernel_available is not None and minimum > 0:
+        if kernel_available <= minimum:
+            headroom = 0.0
+        elif kernel_available < 2.0 * minimum:
+            headroom *= (kernel_available - minimum) / minimum
     if ceiling := os.getenv("COLLIMATOR_MEM_CEILING_GB"):
         try:
             headroom = min(headroom, float(ceiling) - _cgroup_anon_gb())
@@ -6828,16 +7033,32 @@ def _pool_workers(n_workers: int) -> int:
     return max(n_workers, elastic_workers.pool_ceiling())
 
 
-def _admitted_workers(n_workers, elastic, *, running, per_worker, held, log_budget, memory=None):
+def _ramp_admitted(admitted: int, previous: int | None) -> int:
+    """Cap single-tick growth after memory throttling so recovery cannot stampede.
+
+    Initial admission (``previous is None``) starts at full covered concurrency
+    so short units do not pay ramp latency; cuts take effect immediately.
+    """
+    if previous is None or admitted <= previous:
+        return admitted
+    return min(admitted, previous + max(4, previous // 2))
+
+
+def _admitted_workers(n_workers, elastic, *, running, per_worker, held, log_budget,
+                      memory=None, previous=None):
     """Workers to admit now: the fixed request, or the elastic budget bounded by live memory."""
     observed = (dict(growth_gb=memory.growth_gb, ledger_key=memory.key,
                      existing_workers=memory.workers, new_worker_gb=memory.typical_gb,
                      growth_by_worker=memory.growth_by_worker)
                 if memory is not None else {})
     if elastic is None:
+        settle = (
+            (lambda cap: _ramp_admitted(min(cap, n_workers), previous))
+            if previous is not None else None
+        )
         admitted = clamp_workers_to_available_ram(n_workers, log_budget=log_budget, allow_zero=True,
                                                   running=running, per_worker_gb=per_worker,
-                                                  held_per_worker_gb=held, **observed)
+                                                  held_per_worker_gb=held, settle=settle, **observed)
     else:
         # Memory is asked about the whole ceiling, so the answer is how many workers it covers now.
         admitted = clamp_workers_to_available_ram(elastic.ceiling, log_budget=False, allow_zero=True,
@@ -6863,7 +7084,8 @@ def _extraction_budget(n_workers):
         per_worker, held = memory.estimate(pool) if pool is not None else (None, 0.0)
         current = _admitted_workers(n_workers, elastic, running=running, per_worker=per_worker,
                                     held=held, log_budget=previous is None,
-                                    memory=memory if pool is not None else None)
+                                    memory=memory if pool is not None else None,
+                                    previous=previous)
         if current != previous:
             log.info('extraction worker budget: %s -> %d/%d; preserving row order '
                      '(%d running, %.2f GiB per worker)',
@@ -6875,9 +7097,22 @@ def _extraction_budget(n_workers):
     return budget
 
 
+# When admission collapses far below live worker count while idle workers pin
+# substantial anonymous RAM, draining and replacing the pool frees their
+# pymalloc/glibc arenas immediately instead of letting 1 running worker crawl
+# while dozens of idle workers hold the host below the admission floor
+# (2026-12-09: 63 idle workers pinned 123 GiB at 0/64 budget for hours).
+_POOL_RECYCLE_WAIT_SECONDS = 30.0
+_POOL_RECYCLE_COOLDOWN_SECONDS = 120.0
+_POOL_RECYCLE_MIN_IDLE_GB = 8.0
+
+
 def _bounded_unordered_iter(
     pool: ProcessPoolExecutor, fn, it: Iterable,
     *, max_inflight: int | Callable[[], int],
+    recycle_pool: Callable[[], ProcessPoolExecutor] | None = None,
+    should_recycle: Callable[[], bool] | None = None,
+    on_recycled: Callable[[ProcessPoolExecutor], None] | None = None,
 ) -> Iterator:
     """Yield completed tasks, optionally refreshing their admission budget.
 
@@ -6885,24 +7120,38 @@ def _bounded_unordered_iter(
     batch is still running. A shrinking budget drains existing work down to
     one task before submitting replacements, never to none (see
     _bounded_ordered_dynamic_iter); running batches are never cancelled.
+    When ``recycle_pool`` and ``should_recycle`` are provided and signal a
+    sustained idle-worker memory trap, in-flight tasks drain without new
+    submissions and the pool is replaced so idle workers' arenas are freed.
     """
     pending = set()
     source = iter(it)
     exhausted = False
+    draining = False
     refresh_at = 0.0
     limit = max_inflight if isinstance(max_inflight, int) else 1
     while pending or not exhausted:
-        if callable(max_inflight) and time.monotonic() >= refresh_at:
+        if not draining and callable(max_inflight) and time.monotonic() >= refresh_at:
             limit = max(0, _admission(max_inflight, len(pending), pool))
             refresh_at = time.monotonic() + _WORKER_BUDGET_REFRESH_SECONDS
-        while not exhausted and (len(pending) < limit or not pending):
+            if recycle_pool is not None and should_recycle is not None and should_recycle():
+                draining = True
+        if draining and not pending:
+            draining = False
+            if not exhausted:
+                pool = recycle_pool()
+                if on_recycled is not None:
+                    on_recycled(pool)
+                refresh_at = 0.0
+                continue
+        while not draining and not exhausted and (len(pending) < limit or not pending):
             try:
                 pending.add(pool.submit(fn, next(source)))
             except StopIteration:
                 exhausted = True
         if not pending:
             return
-        timeout = max(0.0, refresh_at - time.monotonic()) if callable(max_inflight) else None
+        timeout = max(0.0, refresh_at - time.monotonic()) if callable(max_inflight) and not draining else None
         done, _ = wait(pending, timeout=timeout, return_when=FIRST_COMPLETED)
         if done:
             future = next(iter(done))
@@ -6911,21 +7160,30 @@ def _bounded_unordered_iter(
 
 
 def _memory_budgeted_unordered_iter(pool, fn, it, *, n_workers: int,
-                                    elastic: bool = False) -> Iterator:
+                                    elastic: bool = False,
+                                    recycle_pool: Callable[[], ProcessPoolExecutor] | None = None) -> Iterator:
     """Run ``fn`` over ``it``; ``elastic`` lets the pool grow past ``n_workers`` (see elastic_workers).
 
     The pool must have been created with ``_pool_workers(n_workers)`` for growth to take effect.
+    When ``recycle_pool`` is provided, a pool trapped by its own idle workers' pinned
+    arenas is drained and replaced, then ramped smoothly from 0 so lazy spawning only
+    creates as many workers as live RAM covers.
     """
     previous = None
     memory = _ObservedWorkerMemory()
     grower = elastic_workers.ElasticBudget.maybe(n_workers) if elastic else None
+    throttled_since: float | None = None
+    last_recycled_at = float("-inf")
+    recycle_pending = False
+    recycle_stats = (0, 0, 0.0)
 
     def budget(running=0, pool=None):
-        nonlocal previous
+        nonlocal previous, throttled_since, recycle_pending, recycle_stats
         per_worker, held = memory.estimate(pool) if pool is not None else (None, 0.0)
         admitted = _admitted_workers(n_workers, grower, running=running, per_worker=per_worker,
                                      held=held, log_budget=previous is None,
-                                     memory=memory if pool is not None else None)
+                                     memory=memory if pool is not None else None,
+                                     previous=previous)
         if grower is None and os.getenv("COLLIMATOR_SPLIT_WORKERS_BY_SHARES") == "1":
             # Concurrent stages (OOF merge: general scores beside route scores) share one
             # Postgres, and throughput stops rising near 36-48 fetch workers in total, so
@@ -6940,11 +7198,57 @@ def _memory_budgeted_unordered_iter(pool, fn, it, *, n_workers: int,
                      _WORKER_BUDGET_REFRESH_SECONDS, running,
                      per_worker if per_worker is not None else memory.default_gb)
             previous = admitted
+        if recycle_pool is not None and pool is not None:
+            now = time.monotonic()
+            live = memory.workers
+            excess_idle = max(0, live - max(1, admitted))
+            idle_gb = excess_idle * held
+            severely_throttled = (
+                live >= 4
+                and admitted <= max(1, live // 4)
+                and idle_gb >= _POOL_RECYCLE_MIN_IDLE_GB
+            )
+            if severely_throttled:
+                if throttled_since is None:
+                    throttled_since = now
+                if (now - throttled_since >= _POOL_RECYCLE_WAIT_SECONDS
+                        and now - last_recycled_at >= _POOL_RECYCLE_COOLDOWN_SECONDS):
+                    recycle_pending = True
+                    recycle_stats = (admitted, live, live * held)
+            else:
+                throttled_since = None
         return admitted
+
+    def should_recycle() -> bool:
+        return recycle_pending
+
+    def on_recycled(new_pool) -> None:
+        nonlocal previous, memory, throttled_since, last_recycled_at, recycle_pending
+        admitted_old, live_old, total_gb = recycle_stats
+        prev_mean_peak = memory.mean_peak
+        log.warning(
+            "worker pool throttled (budget=%d/%d, %d live workers held %.1f GiB); "
+            "recycled pool and ramping fresh workers",
+            admitted_old, grower.ceiling if grower else n_workers, live_old, total_gb,
+        )
+        memory = _ObservedWorkerMemory()
+        if prev_mean_peak > 0.0:
+            memory.mean_peak = prev_mean_peak
+            try:
+                new_pool._collimator_mean_peak = prev_mean_peak
+            except AttributeError:
+                pass
+        previous = 0
+        throttled_since = None
+        recycle_pending = False
+        last_recycled_at = time.monotonic()
 
     # With a pool sized for future growth, queuing 2*budget tasks could spawn
     # 2*budget workers. Admit only one task per budgeted worker.
-    yield from _bounded_unordered_iter(pool, fn, it, max_inflight=budget)
+    yield from _bounded_unordered_iter(
+        pool, fn, it, max_inflight=budget,
+        recycle_pool=recycle_pool, should_recycle=should_recycle, on_recycled=on_recycled,
+    )
 
 
 def _memory_budgeted_serial_iter(fn, it) -> Iterator:
@@ -7053,7 +7357,8 @@ def _stream_rows(dsn, rows, key, found, **kwargs):
 
     ids = [key(row) for row in rows]
     if len(set(ids)) != len(ids):
-        fetched = data.fetch_cleave_results(dsn, ids, **kwargs)
+        fetch_kwargs = {k: v for k, v in kwargs.items() if k != "release_connection"}
+        fetched = data.fetch_cleave_results(dsn, ids, **fetch_kwargs)
         for row, rid in zip(rows, ids):
             if rid in fetched:
                 found.add(rid)
@@ -7221,6 +7526,7 @@ def _extract_labeled_db_csr_worker(args):
     finally:
         if diagnostic_seconds > 0:
             faulthandler.cancel_dump_traceback_later()
+        _trim_worker_heap()
 
 
 def _extract_initialized_metadata_worker(args):
@@ -7242,30 +7548,35 @@ def _extract_labeled_metadata_db_batch_worker(
     dict[str, float | int],
 ]:
     """Fetch and extract one labeled metadata batch from the DB."""
-    from . import data  # noqa: PLC0415 — deferred to avoid circular import in workers
-
     dsn, batch_meta, spec = args
     ids = [int(row[0]) for row in batch_meta]
-    fetch_started = time.monotonic()
-    reports_map = data.fetch_cleave_results(dsn, ids)
-    fetch_sec = time.monotonic() - fetch_started
-    _check_missing_cleave_rows(ids, reports_map)
-    # Keep only rows still present, so the returned metadata stays aligned with
-    # the extracted feature rows (the caller cross-checks their lengths). Each
-    # row's score becomes its report's risk: a metadata pass reads risk only
-    # where it must (data.stream_corpus).
-    kept_meta: list[LabeledMetadata] = [
-        (*row[:3], int(reports_map[int(row[0])]["score"]), *row[4:])
-        for row in batch_meta
-        if int(row[0]) in reports_map
-    ]
-    batch = [
-        (reports_map[int(row[0])], int(row[4]))
-        for row in kept_meta
-    ]
-    extract_started = time.monotonic()
-    rows, cols, vals, labels = _extract_batch_worker((0, batch, spec))
-    extract_sec = time.monotonic() - extract_started
+    found: set[int] = set()
+    kept_meta: list[LabeledMetadata] = []
+    fetch_sec = 0.0
+
+    def rows():
+        nonlocal fetch_sec
+        stream = _stream_rows(
+            dsn, batch_meta, lambda row: int(row[0]), found, release_connection=True,
+        )
+        while True:
+            started = time.monotonic()
+            pair = next(stream, None)
+            fetch_sec += time.monotonic() - started
+            if pair is None:
+                return
+            row, item = pair
+            # Keep only rows still present, so the returned metadata stays aligned with
+            # the extracted feature rows (the caller cross-checks their lengths). Each
+            # row's score becomes its report's risk: a metadata pass reads risk only
+            # where it must (data.stream_corpus).
+            kept_meta.append((*row[:3], int(item["score"]), *row[4:]))
+            yield item, int(row[4])
+
+    started = time.monotonic()
+    row_idx, cols, vals, labels = _extract_batch_worker((0, rows(), spec))
+    extract_sec = max(0.0, (time.monotonic() - started) - fetch_sec)
+    _check_missing_cleave_rows(ids, found)
     stats: dict[str, float | int] = {
         "rows": len(labels),
         "fetch_sec": fetch_sec,
@@ -7273,7 +7584,8 @@ def _extract_labeled_metadata_db_batch_worker(
         "min_row_id": min(ids) if ids else 0,
         "max_row_id": max(ids) if ids else 0,
     }
-    return kept_meta, rows, cols, vals, labels, stats
+    _trim_worker_heap()
+    return kept_meta, row_idx, cols, vals, labels, stats
 
 
 def extract_labeled_from_db_batches(
@@ -7425,23 +7737,26 @@ def extract_labeled_metadata_from_db_batches_unordered(
     if worker_pool is not None:
         import pickle
         identity = hashlib.sha256(pickle.dumps(spec, protocol=5)).digest()
+        worker_pool.maybe_recycle_if_bloated()
         # The pool size is a ceiling: live workers follow available memory (see
         # _memory_budgeted_unordered_iter), so a pool larger than the machine can
         # feed at some moment grows into free memory and backs off under pressure.
         for result in _memory_budgeted_unordered_iter(
             worker_pool.pool, _extract_persistent_metadata_worker,
-            ((identity, task) for task in batch_args), n_workers=nw,
+            ((identity, task) for task in batch_args),
+            n_workers=nw, recycle_pool=worker_pool.recycle,
         ):
             yield _to_matrix(result)
         return
 
     if nw > 1:
-        with _extract_pool(nw, spec) as pool:
+        with _RecyclableFeaturePool(nw, spec, max_tasks_per_child=_extract_tasks_per_worker()) as pool_box:
             for result in _memory_budgeted_unordered_iter(
-                pool,
+                pool_box.pool,
                 _extract_initialized_metadata_worker,
                 ((dsn, metadata) for dsn, metadata, _spec in batch_args),
                 n_workers=nw,
+                recycle_pool=pool_box.recycle,
             ):
                 yield _to_matrix(result)
         return

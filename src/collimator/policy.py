@@ -23,7 +23,7 @@ def table_logits(table) -> np.ndarray:
 
 def partition_table(table, partition: str) -> dict:
     """Subset a score table without changing route order or row alignment."""
-    table_logits(table)
+    logits = table_logits(table)
     if "sha_bucket" not in table:
         raise ValueError("score table lacks canonical partitions; regenerate scores")
     buckets = np.asarray(table["sha_bucket"])
@@ -34,7 +34,7 @@ def partition_table(table, partition: str) -> dict:
     else:
         raise ValueError("selection must use dev; reporting must use test")
     return {
-        key: (np.asarray(table[key])[:, mask] if key == SCORE_KEY else
+        key: (logits[:, mask] if key == SCORE_KEY else
               np.asarray(table[key])[mask] if key in {
                   "row_ids", "labels", "file_types", "file_groups", "sha_bucket",
               } else table[key])
@@ -250,18 +250,41 @@ def fixed_metrics(labels: np.ndarray, ranking: np.ndarray,
 def report(table, config: dict, policies: dict, *, level: int, severity: str = "hostile",
            with_ci: bool = True) -> dict:
     """Report locked-test performance of saved production decisions."""
+    from collimator import ladder
+
     table = partition_table(table, "test")
     labels, filetypes = table["labels"], table["file_types"]
     scores = dict(zip(map(str, table["route_names"]), table_logits(table), strict=True))
+    curve = config.get("level_curve")
     grid = sorted({level} | {int(item["level"]) for item in config["levels"]})
     # Retain only the two ensemble arrays needed for reporting: margin at the
     # requested operating point and first firing level. Avoid rows × levels RAM.
-    first = np.full(len(labels), np.iinfo(np.int64).max, dtype=np.int64)
-    rank = np.full(len(labels), -np.inf, dtype=np.float64)
+    if curve:
+        grid = sorted(set(grid) | {0, level, config["default_severity_level"]})
+        rank, real_levels = ladder.row_levels(table, config, policies, np.arange(len(labels)))
+        first = ladder.wire_levels(real_levels)
+        bases = ladder.curve_bases(policies)
+    else:
+        first = np.full(len(labels), np.iinfo(np.int64).max, dtype=np.int64)
+        rank = np.full(len(labels), -np.inf, dtype=np.float64)
     allowed_routes = {}
     for ft in np.unique(filetypes):
         mask = filetypes == ft
         subset = {name: values[mask] for name, values in scores.items()}
+        if curve:
+            base = ladder.curve_base_for(bases, str(ft))
+            members = set(subset) if base is None else {
+                route
+                for decision in (base["l0"], base["sweep"])
+                for route in (
+                    list((decision.get("thresholds") or {}).keys())
+                    + (decision.get("blend") or {}).get("routes", [])
+                    + [name for group in decision.get("conjunctions") or [] for name in group]
+                )
+            }
+            allowed_routes[str(ft)] = sorted(
+                name for name in members if name in subset and np.isfinite(subset[name]).any())
+            continue
         levels = routing_levels(subset, config, policies, str(ft), severity=severity)
         members = set()
         for item in levels:
@@ -299,7 +322,9 @@ def report(table, config: dict, policies: dict, *, level: int, severity: str = "
         "calibration_snapshot_id": config.get("calibration_snapshot_id"),
         "operating_level": level, "severity": severity, "evaluated_on": "test_bucket_only",
         "calibration_fit_partition": config.get("fit_partition"),
-        "decision_rule": "saved_policy_sweep", "ranking_score": "signed_policy_margin",
+        "decision_rule": "served_curve" if curve else "saved_policy_sweep",
+        "ranking_score": "ladder_coordinate" if curve else "signed_policy_margin",
+        **({"served_curve_sha256": ladder.curve_identity(config, policies)} if curve else {}),
         "n_rows_evaluated": len(labels), "with_ci": with_ci, "stacked_diagnostics": False,
         "filetypes": {str(ft): dict(entry(filetypes == ft, f"filetypes/{ft}"),
                                    ensemble_allowed_routes=allowed_routes[str(ft)])

@@ -202,6 +202,13 @@ AZOTH_DEPLOY_DIAGNOSTICS ?= 0
 # Extra args go here (e.g. "--min-gain 0.002"); AZOTH_ALLOW_REGRESSION=1
 # bypasses it. litmus validate + severity-sync stay on regardless.
 AZOTH_REGRESSION_ARGS ?=
+# Pair the frozen defaults on a fresh cohort before allowing publication.
+# Set REQUIRE=1 in workflows that have an independent cohort producer.
+AZOTH_DEFAULT_CONFIRMATION ?=
+AZOTH_REQUIRE_DEFAULT_CONFIRMATION ?= 0
+AZOTH_DEFAULT_CONFIRMATION_ARGS = $(if $(AZOTH_DEFAULT_CONFIRMATION),--default-confirmation "$(AZOTH_DEFAULT_CONFIRMATION)") $(if $(filter 1,$(AZOTH_REQUIRE_DEFAULT_CONFIRMATION)),--require-default-confirmation)
+AZOTH_CONFIRMATION_SCORER ?= ../scan/target/release/scan-confirm-defaults
+AZOTH_CONFIRMATION_INCUMBENT_SCORER ?=
 # Report held-out FP counts and per-filetype allowance overruns at L25.
 # Installation is gated by detection regressions and runtime validation;
 # the development FP allowance is not a mandatory held-out install budget.
@@ -214,11 +221,15 @@ AZOTH_POLICY_OVERRIDE_ROUTE ?=
 # github.com/atomdrift-project/azoth.git -> "azoth"). Deploy there so `ascan scan`
 # picks up the bundle at runtime without SCAN_MODELS_DIR.
 AZOTH_DEPLOY_DIR ?= $(XDG_DATA_HOME)/atomdrift/scan/models/azoth
+AZOTH_INCUMBENT_DIR ?= $(AZOTH_DEPLOY_DIR)
 # The last bundle that staged and validated, kept outside $(AZOTH_ROOT) so
 # azoth-clean-bundle at the start of the next train can't wipe it. Written
 # before the regression gate; shipped by `make azoth-deploy-last-built`.
 AZOTH_LAST_BUILT_DIR ?= $(OUT_ROOT)/azoth-last-built
 AZOTH_STAGED_BUNDLE ?=
+# Build, validate the runtime artifact, and preserve it for paired confirmation.
+# Regression review and deployment are a separate azoth-deploy-last-built run.
+AZOTH_STAGE_ONLY ?= 0
 ELF_ROUTE_OUTPUT_DIR ?= $(AZOTH_ROOT)/elf_route_optimization
 ELF_ROUTE_OUTPUT ?= $(AZOTH_ROOT)/elf_route_optimization.json
 ELF_ROUTE_TEACHER_DIR ?= $(AZOTH_ROOT)/filetypes/elf
@@ -1404,6 +1415,7 @@ azoth-validate: azoth-calibrate
 	$(PYTHON) scripts/azoth_route_policy_eval.py \
 		--score-table $(AZOTH_ROOT)/score_table.npz \
 		--general-scores $(AZOTH_ROOT)/general/threshold_scores.npz \
+		--config $(AZOTH_CONFIG) \
 		--route-policies $(AZOTH_ROUTE_POLICIES) \
 		--partition test \
 		--output-md $(AZOTH_ROOT)/route_policy_eval_oof.md \
@@ -1430,7 +1442,7 @@ azoth-validate: azoth-calibrate
 	  cp "$(AZOTH_ROUTE_POLICIES_MD)" "$$_STAGE/route_policies.md" && \
 	  cp "$(AZOTH_GLOBAL_POLICY_METRICS_MD)" "$$_STAGE/global_policy_metrics.md" && \
 	  $(PYTHON) scripts/validate_azoth_bundle.py "$$_STAGE" && \
-	  $(PYTHON) scripts/check_azoth_regression.py --staged "$$_STAGE" --deployed "$(AZOTH_DEPLOY_DIR)" $(AZOTH_REGRESSION_ARGS) && \
+	  $(PYTHON) scripts/check_azoth_regression.py --staged "$$_STAGE" --deployed "$(AZOTH_DEPLOY_DIR)" $(AZOTH_REGRESSION_ARGS) $(AZOTH_DEFAULT_CONFIRMATION_ARGS) && \
 	  if [ "$(AZOTH_SKIP_LITMUS_VALIDATE)" = "1" ] || [ "$(AZOTH_SKIP_LITMUS_VALIDATE)" = "true" ] || [ "$(AZOTH_SKIP_LITMUS_VALIDATE)" = "yes" ]; then \
 	    echo "Skipping litmus deployed-ensemble compatibility checks (AZOTH_SKIP_LITMUS_VALIDATE=$(AZOTH_SKIP_LITMUS_VALIDATE))"; \
 	  else \
@@ -1638,12 +1650,23 @@ azoth-deploy: azoth-calibrate
 	$(PYTHON) scripts/azoth_route_policy_eval.py \
 		--score-table $(AZOTH_ROOT)/score_table.npz \
 		--general-scores $(AZOTH_ROOT)/general/threshold_scores.npz \
+		--config $(AZOTH_CONFIG) \
 		--route-policies $(AZOTH_ROUTE_POLICIES) \
 		--partition test \
 		--output-md $(AZOTH_ROOT)/route_policy_eval_oof.md \
 		--output-json $(AZOTH_ROOT)/route_policy_eval_oof.json
 	$(PYTHON) scripts/write_azoth_readmes.py --azoth-root $(AZOTH_ROOT)
 	$(MAKE) azoth-deploy-final
+
+.PHONY: azoth-score-confirmation
+azoth-score-confirmation: venv
+	@test -n "$(AZOTH_FROZEN_CONFIRMATION)" && test -n "$(AZOTH_STAGED_BUNDLE)" && test -n "$(AZOTH_DEFAULT_CONFIRMATION)" || { \
+	  echo "Set AZOTH_FROZEN_CONFIRMATION, AZOTH_STAGED_BUNDLE and AZOTH_DEFAULT_CONFIRMATION." >&2; exit 2; }
+	$(PYTHON) scripts/azoth_default_confirmation.py --score "$(AZOTH_FROZEN_CONFIRMATION)" \
+	  --db "$(DB)" --scorer "$(AZOTH_CONFIRMATION_SCORER)" \
+	  $(if $(AZOTH_CONFIRMATION_INCUMBENT_SCORER),--incumbent-scorer "$(AZOTH_CONFIRMATION_INCUMBENT_SCORER)") \
+	  --incumbent "$(AZOTH_INCUMBENT_DIR)" --candidate "$(AZOTH_STAGED_BUNDLE)" \
+	  --output "$(AZOTH_DEFAULT_CONFIRMATION)"
 
 # azoth-deploy-final reruns only the post-generation deploy stages: stage the
 # curated runtime/docs bundle, validate it, run litmus compatibility checks,
@@ -1737,6 +1760,7 @@ azoth-deploy-last-built: venv
 # $(AZOTH_LAST_BUILT_DIR) *before* the regression gate, so a blocked build can
 # still be shipped later with azoth-deploy-last-built.
 azoth-ship-bundle: venv
+	@test "$(AZOTH_STAGE_ONLY)" != 1 || test -z "$(AZOTH_STAGED_BUNDLE)" || { echo "stage-only requires a newly built bundle"; exit 2; }
 	@# Mirror staged bundle into deploy dir, deleting anything in the deploy
 	@# tree that isn't in the staged copy. Per-route slot contents (e.g. an
 	@# old `models/` dir from a prior multi-seed deploy) get cleaned even
@@ -1774,6 +1798,7 @@ azoth-ship-bundle: venv
 	  _STAGED=$$(md5sum "$$_STAGE/config.json" | cut -d' ' -f1) && \
 	  echo "staged config.json md5: $$_STAGED" && \
 	  $(PYTHON) scripts/validate_azoth_bundle.py "$$_STAGE" && \
+	  _PRESERVED=0 && \
 	  if [ -z "$(AZOTH_STAGED_BUNDLE)" ]; then \
 	    _KEEP="$(AZOTH_LAST_BUILT_DIR)"; \
 	    { rm -rf "$$_KEEP.tmp" "$$_KEEP.old" && mkdir -p "$$_KEEP.tmp" && \
@@ -1782,10 +1807,16 @@ azoth-ship-bundle: venv
 	        "$$(date '+%F %T')" "$$_FROM" "$(or $(THRESHOLD_MAX_ID),unpinned)" "$$_STAGED" > "$$_KEEP.tmp/info" && \
 	      { [ ! -e "$$_KEEP" ] || mv "$$_KEEP" "$$_KEEP.old"; } && \
 	      mv "$$_KEEP.tmp" "$$_KEEP" && rm -rf "$$_KEEP.old" && \
+	      _PRESERVED=1 && \
 	      echo "preserved staged bundle in $$_KEEP (ship later with: make azoth-deploy-last-built)"; \
 	    } || echo "WARN: could not preserve staged bundle in $$_KEEP; continuing"; \
 	  fi && \
-	  $(PYTHON) scripts/check_azoth_regression.py --staged "$$_STAGE" --deployed "$(AZOTH_DEPLOY_DIR)" $(AZOTH_REGRESSION_ARGS) && \
+	  if [ "$(AZOTH_STAGE_ONLY)" = 1 ]; then \
+	    [ "$$_PRESERVED" = 1 ] || { echo "error: no new candidate was preserved"; exit 1; }; \
+	    echo "candidate staged at $$_KEEP/bundle; deployment and release checks not run"; \
+	    exit 0; \
+	  fi && \
+	  $(PYTHON) scripts/check_azoth_regression.py --staged "$$_STAGE" --deployed "$(AZOTH_DEPLOY_DIR)" $(AZOTH_REGRESSION_ARGS) $(AZOTH_DEFAULT_CONFIRMATION_ARGS) && \
 	  echo "Preparing litmus before compatibility checks (update + build + update-rules; each non-fatal, all run)..." && \
 	  ( cd $(LITMUS_DIR) || { echo "WARN: cannot enter $(LITMUS_DIR); skipping litmus prep"; exit 0; }; \
 	    { echo "==> update litmus (git pull)"; git pull --ff-only; } || echo "WARN: litmus update (git pull) failed; continuing with current checkout"; \
@@ -1798,7 +1829,7 @@ azoth-ship-bundle: venv
 	  echo "Running litmus validate (fatal feature-layout + benign-corpus gate) against staged copy..." && \
 	  ( cd $(LITMUS_DIR) && SCAN_MODELS_DIR="$$_STAGE" cargo run --release -- validate --local --no-update ) && \
 	  $(AZOTH_CURVE_PARITY) && \
-	  echo "Checking deploy tuning goal agreement (collimator / bundle / litmus)..." && \
+	  echo "Checking the staged model recommendation and legacy fallback agreement..." && \
 	  $(PYTHON) scripts/check_severity_level_sync.py --staged "$$_STAGE" --litmus-dir $(LITMUS_DIR) && \
 	  _NOW=$$(md5sum "$$_STAGE/config.json" | cut -d' ' -f1) && \
 	  if [ "$$_NOW" != "$$_STAGED" ]; then \
@@ -2027,9 +2058,9 @@ TRIAGE_FILETYPES_ARG = $(if $(TRIAGE_FILETYPES),--filetypes "$(TRIAGE_FILETYPES)
 TRIAGE_KEEP_OTHERS_ARG = $(if $(TRIAGE_KEEP_OTHERS),--keep-other-filetypes,)
 # No cutoff: every filetype yields its top-N most label-discordant files,
 # ranked by margin. TRIAGE_LEVEL is only the reference the margin is measured
-# against (L50: one calibration FP plus 49 extrapolated FP per 100M), NOT a membership
-# gate — so all filetypes surface, not just those crossing a fixed threshold.
-TRIAGE_LEVEL      ?= 50
+# against, not a membership gate. If omitted, use the model's recommendation.
+TRIAGE_LEVEL      ?=
+TRIAGE_LEVEL_ARG   = $(if $(strip $(TRIAGE_LEVEL)),--level $(TRIAGE_LEVEL))
 TRIAGE_SEVERITY   ?= hostile
 TRIAGE_FP_REPORT  ?= $(TRIAGE_DIR)/mislabeled-good.report.json
 TRIAGE_FN_REPORT  ?= $(TRIAGE_DIR)/mislabeled-bad.report.json
@@ -2051,7 +2082,7 @@ TRIAGE_DB         ?= $(DB)
 triage: venv
 	$(MAKE) triage-good
 	$(MAKE) triage-bad
-	@echo "scope:           $(TRIAGE_SCOPE) | level: L$(TRIAGE_LEVEL) | severity: $(TRIAGE_SEVERITY)"
+	@echo "scope:           $(TRIAGE_SCOPE) | FPR: $(or $(TRIAGE_LEVEL),bundle default) | severity: $(TRIAGE_SEVERITY)"
 	@echo "mislabeled-good: $(TRIAGE_DIR)/mislabeled-good/<filetype>/  (labeled good, flagged bad)"
 	@echo "mislabeled-bad:  $(TRIAGE_DIR)/mislabeled-bad/<filetype>/   (labeled bad, scored benign)"
 	@echo "sort into:       $(TRIAGE_DIR)/misplaced-good/  $(TRIAGE_DIR)/misplaced-bad/"
@@ -2064,7 +2095,8 @@ triage-good: venv $(AZOTH_TRIAGE_SCORE_TABLE)
 		--kind false-positives \
 		--score-table $(AZOTH_TRIAGE_SCORE_TABLE) \
 		--route-policies $(AZOTH_ROOT)/route_policies.json \
-		--scope $(TRIAGE_SCOPE) --level $(TRIAGE_LEVEL) --severity $(TRIAGE_SEVERITY) \
+		--config $(AZOTH_CONFIG) \
+		--scope $(TRIAGE_SCOPE) $(TRIAGE_LEVEL_ARG) --severity $(TRIAGE_SEVERITY) \
 		$(TRIAGE_FILETYPES_ARG) \
 		--no-cutoff --per-filetype-top $(TRIAGE_FETCH) --db $(TRIAGE_DB) \
 		--output $(TRIAGE_FP_REPORT)
@@ -2118,7 +2150,8 @@ triage-bad: venv $(AZOTH_TRIAGE_SCORE_TABLE)
 		--kind false-negatives \
 		--score-table $(AZOTH_TRIAGE_SCORE_TABLE) \
 		--route-policies $(AZOTH_ROOT)/route_policies.json \
-		--scope $(TRIAGE_SCOPE) --level $(TRIAGE_LEVEL) --severity $(TRIAGE_SEVERITY) \
+		--config $(AZOTH_CONFIG) \
+		--scope $(TRIAGE_SCOPE) $(TRIAGE_LEVEL_ARG) --severity $(TRIAGE_SEVERITY) \
 		$(TRIAGE_FILETYPES_ARG) \
 		--no-cutoff --per-filetype-top $(TRIAGE_FETCH) --db $(TRIAGE_DB) \
 		--output $(TRIAGE_FN_REPORT)
@@ -2150,6 +2183,7 @@ build-splits: venv check-db
 
 # One feature environment for discovery and experiments; new knobs belong here.
 EXPERIMENT_FEATURE_ENV = \
+    COLLIMATOR_AZOTH_INCUMBENT_DIR="$(AZOTH_INCUMBENT_DIR)" \
     COLLIMATOR_ENSEMBLE_SEEDS=$(EXP_ENSEMBLE_SEEDS) \
     COLLIMATOR_ENSEMBLE_AGGREGATION=$(EXP_ENSEMBLE_AGGREGATION) \
     COLLIMATOR_NUM_THREADS=$(EXP_LGBM_THREADS) \

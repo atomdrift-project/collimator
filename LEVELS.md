@@ -1,20 +1,20 @@
 # Severity levels: the shared Collimator, Azoth, and Scan contract
 
-Updated 2026-12-07. This is the authoritative level definition for Collimator's training and evaluation,
-Azoth's model bundles, and Scan's `-l` option and API. It replaces the per-pool allowance of 2026-11-01
-(kept in git history); the evidence and the decision are in [LEVEL_PLAN.md](LEVEL_PLAN.md).
+This is the FPR contract for Collimator's training and evaluation, Azoth's model bundles,
+and Scan's CLI and API. See [LEVEL_PLAN.md](LEVEL_PLAN.md) for the calibration evidence
+and [LEVEL_PLAN_CLI.md](LEVEL_PLAN_CLI.md) for relative presets and caller syntax.
 
 ## Definition
 
-A level is a **false-positive rate per 10 million benign files, across the file population**: all file
+A level is a **false-positive rate per 100 million benign files, across the file population**: all file
 types together, weighted by how common each type is.
 
-- **L > 0:** the model flags about **L** of every 10,000,000 benign files. L100 is about 1 in 100,000.
-- **L0:** the most malware detectable with zero known false positives; always stricter than L1.
+- **L > 0:** the model targets about **L** of every 100,000,000 benign files. L100 is about 1 in 1,000,000.
+- **FPR 0 (L0):** the fitted cut targeting **0.5 per 100 million**, half the FPR 1 target. Zero is
+  the wire marker. Report this extrapolated target beside the observed results.
 
-**L100 is the deployment default.** Lower levels are stricter; higher levels catch more malware for more
-false positives. Rough scale on the 2026-12 models: L25 ≈ 37% recall, L100 ≈ 70%, L250 ≈ 80%, L1000 ≈ 88%,
-L2500 ≈ 92%.
+Each bundle records its recommended budget as `default_severity_level`. See the bundle's evaluation
+for recall at that budget and at other operating points. Lower budgets are stricter.
 
 A level describes **the model's decision for one file**. It does not include Scan's rule-based trait floor,
 and it is not a per-scan or per-archive rate: an archive is flagged when any member is, so a package with
@@ -34,9 +34,9 @@ many files is flagged more often than a single file.
 4. **Population weighting.** Each filetype's held-out rate is weighted by its share of a sample of hopper's
    unlabelled files (`population_mix.json`). Filetypes with fewer than 1,000 dev benign files are not
    measurable and are reported as uncovered.
-5. Each level takes the loosest point on the path whose estimated rate is within its target. Where fewer
-   than 20 held-out events remain, the strict end is extrapolated log-linearly and flagged `extrapolated`.
-   Levels nest (Scan sweeps every level up to the active one) and neighbouring levels differ.
+5. Each budget maps to a point on the fitted rate curve. The strict end extrapolates with a generalized
+   Pareto tail and reports its basis as `tail`. Scan reads the smallest firing marker from the curve
+   and compares it with the caller's budget.
 
 `level_ladder.json` records each level's shift, estimate, held-out events, recall and basis. Inputs are kept
 as `route_policies.base.json` and `config.base.json`.
@@ -47,26 +47,24 @@ as `route_policies.base.json` and `config.base.json`.
   decisions once per bundle. Tuning against test outcomes would need fresh confirmation data.
 - **The label is a target; the measurement is the claim.** Each bundle's README publishes, per level, the
   target, the dev estimate, its basis, and the test false positives with a 95% Poisson interval and recall.
-- **Small counts are uncertain.** At L100 the test partition (~2.1M benign files) sees about 20 false
-  positives, so a release's measured rate moves ±40% from noise alone. Below about L10 test cannot confirm a
-  rate at all.
+- **Small counts are uncertain.** At FPR 100 a test partition with 2.1 million benign files expects about
+  two false positives. At FPR 0 it expects about 0.01. Report the count and interval alongside the estimate.
 - **Labelled benign files stand in for the population.** Mislabelled or unusual files, and file types with
   no dev data, are outside the estimate.
 
 ## Numerical limits
 
-Scan compares float32 probabilities; near 1 their spacing is 6e-8. Cuts at the strictest levels (L0 to
-about L10) sit within a few float32 steps of 1, and a few benign files score exactly 1.0, so no probability
-cut excludes them. Those levels need decisions in logit space before they mean what they say.
+The continuous ladder uses log-odds margins in Collimator and Scan to keep the strict cuts distinct
+when float32 probabilities would round to 1.
 
 ## What models optimize: the tail band
 
 Training, autocollie and the publish gate share one objective (`src/collimator/tail.py`): **recall averaged
-over L10, L25, L50 and L100**. A single strict level is decided by a handful of files (L0 by the single worst
-benign file), so the band averages four nested operating points instead. On one filetype's holdout a level
-allows `floor(L × benign / 10M)` benign files above the cut. Malware tied with the cut does not count.
+over FPR 100, 250, 500 and 1000**. A single strict budget is sensitive to individual files, so the band
+averages four nested operating points. On one file type's holdout a budget allows
+`floor(FPR × benign / 100M)` benign files above the cut. Malware tied with the cut does not count.
 
-- **Guards:** recall at L250 and L1000, and PR-AUC, must not drop.
+- **Guards:** recall at FPR 2500 and 10000, and PR-AUC.
 - **Reported, not optimized:** L0, L1 and L5. They are too noisy to choose on.
 - **Seed search** picks the seed with the best band, with PR-AUC breaking ties.
 - **Autocollie** promotes only when a paired bootstrap on the same rows puts the band gain above zero with 95%
@@ -77,12 +75,14 @@ allows `floor(L × benign / 10M)` benign files above the cut. Malware tied with 
 ## Gates
 
 - **Publish gate** (`scripts/check_azoth_regression.py`): judges pooled test recall across the band
-  (L10/L25/L50/L100) and checks the guards: recall at L250 and L1000 must not fall by more than 0.2pp. FPs must
-  stay within noise of the deployed bundle's, and the ladder's dev estimate at L100 must sit within 80–125 per
-  10M. A stricter bundle may pass at matched FP counts. Test only confirms. The first bundle under this
-  definition changes level meaning and ships only with a reviewed `AZOTH_ALLOW_REGRESSION=1`.
-- **FP-count gate** (`AZOTH_BUDGET_GATE_ARGS=--fail-on-budget`, opt-in): reads each level's
-  `target_per_million` (L / 10).
+  (FPR 100/250/500/1000) and checks the guards: recall at FPR 2500 and 10000 must not fall by more than 0.2pp.
+  FPs must stay within noise of the deployed bundle's, and the ladder's dev estimate at the default must sit
+  within 0.8–1.25 times its target. A stricter bundle may pass at matched FP counts. The gate verifies that
+  the locked-test report matches the served FPR curve. The first bundle under this definition changes level
+  meaning and ships only with a reviewed `AZOTH_ALLOW_REGRESSION=1`.
+- **FP-count gate** (`AZOTH_BUDGET_GATE_ARGS=--fail-on-budget`, opt-in): checks served decisions at the
+  bundle's default FPR, including fallback and benign-only file types. An exact FPR override is available to
+  the gate. The gate checks observed counts against empirical allowances, not the population FPR itself.
 
 ## Historical research
 

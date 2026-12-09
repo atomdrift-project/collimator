@@ -94,6 +94,8 @@ def test_level_curve_records_both_base_decisions_and_the_fallback(tmp_path):
     assert block['fallback'] == {'l0': 0.9999, 'sweep': 0.999}
     assert block['schema'] == step.CURVE_SCHEMA and block['knots'][0][0] == pytest.approx(1.0)
     assert block['l0_t'] > block['knots'][0][1]
+    assert block['l0_target_per_100M'] == 0.5
+    assert curve.rate(block['l0_t']) == pytest.approx(0.5)
 
 
 def _synthetic_held():
@@ -108,12 +110,27 @@ def _rung(level, recall, rate):
     return ladder.Rung(level, 2, 0.0, rate, 0, recall, 'measured')
 
 
-def test_the_default_is_the_strictest_level_meeting_the_recall_goal():
-    rungs = [_rung(0, .50, 0), _rung(100, .70, 100), _rung(500, .81, 500), _rung(1000, .84, 1000),
-             _rung(2500, .88, 2500)]
-    choice = step.choose_default(rungs, .84, .80)
-    assert choice['level'] == 1000 and 'strictest' in choice['reason']
-    # The floor is reported with how much quieter it is, never chosen on its own.
-    assert choice['floor']['level'] == 500 and choice['floor']['rate_ratio'] == .5
-    assert step.choose_default(rungs, .84, .80, override=500)['level'] == 500
-    assert step.choose_default(rungs, .95, .80)['level'] == 2500  # nothing reaches the goal: loosest level
+# The 2026-12-07 dry run (per 100M, dev recall, fitted rate).
+DRY_RUN = [_rung(0, .0, 0), _rung(1000, .621, 1000), _rung(2500, .786, 2508), _rung(3000, .809, 2994),
+           _rung(4000, .830, 3978), _rung(5000, .844, 4982), _rung(6000, .855, 6017)]
+
+
+def test_the_default_steps_stricter_while_each_recall_point_buys_ten_percent():
+    choice = step.choose_default(DRY_RUN)
+    assert choice['goal_level'] == 5000
+    # L5000 -> L4000 (14%/pt) and L4000 -> L3000 (12%/pt) pay; L3000 -> L2500 (7%/pt) does not.
+    assert choice['level'] == 3000
+    assert [(s['to'], s['pays']) for s in choice['steps']] == [(4000, True), (3000, True), (2500, False)]
+    assert choice['steps'][0]['fp_cut_per_point'] > .10 > choice['steps'][2]['fp_cut_per_point']
+
+
+def test_the_recall_floor_stops_steps_that_would_pay():
+    choice = step.choose_default(DRY_RUN, trade=.01)
+    assert choice['level'] == 2500 and 'floor' in choice['reason']  # L1000 (62.1%) is below 77%
+    assert step.choose_default(DRY_RUN, floor=.82, trade=.01)['level'] == 4000
+
+
+def test_overrides_and_an_unreachable_goal():
+    assert step.choose_default(DRY_RUN, override=5000)['level'] == 5000
+    choice = step.choose_default(DRY_RUN, goal=.95)
+    assert choice['level'] == 6000 and choice['steps'] == []  # nothing reaches the goal: loosest level

@@ -993,9 +993,13 @@ def _make_calibrate_inherited_candidate(
         )
     n_rows = len(labels)
     union_hit = np.zeros(n_rows, dtype=bool)
-    selected: dict[str, float] = {}
+    selected: dict[str, float | None] = {}
     for route_name in present_routes:
-        t = float(thresholds[route_name])
+        raw_t = thresholds[route_name]
+        if raw_t is None:
+            selected[route_name] = None
+            continue
+        t = float(raw_t)
         probs = route_probs[route_name]
         valid = ~np.isnan(probs)
         hit = np.zeros(n_rows, dtype=bool)
@@ -1234,15 +1238,15 @@ def _is_over_target(item: dict[str, Any]) -> bool:
 # filetype slice. A per-filetype L0 may TIGHTEN that anchor — the slice can
 # always prove it needs less reach — but it may not LOOSEN it, because
 # loosening is a claim about benign files the slice never observed.
-def _looser_than_anchor(item: dict[str, Any], anchor: dict[str, float]) -> bool:
+def _looser_than_anchor(item: dict[str, Any], anchor: dict[str, float | None]) -> bool:
     """True when ``item`` fires more easily than the calibrate-derived anchor
-    on any route. A candidate naming no thresholds fires on nothing and is
+    on any route. A candidate naming no active thresholds fires on nothing and is
     trivially no looser."""
     if item.get("blend"):
         return True  # No componentwise wider-pool anchor proof for a learned blend.
     thresholds = item.get("thresholds") or {}
     conjunctions = item.get("conjunctions") or []
-    if not thresholds and not conjunctions:
+    if not any(t is not None for t in thresholds.values()) and not conjunctions:
         return False
     if not anchor:
         # No wider-scope threshold to lean on: the slice is the only evidence
@@ -1250,6 +1254,8 @@ def _looser_than_anchor(item: dict[str, Any], anchor: dict[str, float]) -> bool:
         return True
 
     def meets_anchor(route, threshold):
+        if threshold is None:
+            return True  # Inactive route (_INACTIVE_THRESHOLD) never fires.
         return anchor.get(route) is not None and float(threshold) >= float(anchor[route]) - 1e-12
 
     return any(not meets_anchor(route, t) for route, t in thresholds.items()) or any(

@@ -121,6 +121,23 @@ def test_conjunction_requires_all_scores_and_prunes_the_whole_group():
     np.testing.assert_array_equal(policy.margin(scores, decision, 4) >= 0, [False, False, False, True])
 
 
+def test_looser_than_anchor_treats_null_inactive_cuts_as_never_firing():
+    # Inactive routes (None in log-odds cut space) never fire and must neither raise nor count as looser.
+    assert not search._looser_than_anchor({"thresholds": {"general": None}}, {})
+    assert not search._looser_than_anchor(
+        {"thresholds": {"general": None, "filetypes/whl": 8.0}},
+        {"filetypes/whl": 7.5},
+    )
+    assert search._looser_than_anchor(
+        {"thresholds": {"general": None, "filetypes/whl": 6.0}},
+        {"filetypes/whl": 7.5},
+    )
+    assert search._looser_than_anchor(
+        {"thresholds": {"filetypes/whl": 8.0}},
+        {"filetypes/whl": None},
+    )
+
+
 def score_table():
     return {
         "row_ids": np.arange(6), "labels": np.array([1, 0, 1, 0, 1, 0]),

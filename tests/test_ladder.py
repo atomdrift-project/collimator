@@ -85,7 +85,11 @@ def test_the_curve_is_continuous_where_the_tail_hands_over():
 def test_l0_is_stricter_than_l1_and_the_strict_end_is_the_tail():
     rungs, curve = ladder.choose_ladder(HELD, MIX, GRID, scale=7 / 8)
     by = {r.level: r for r in rungs}
-    assert by[0].t == pytest.approx(by[1].t + ladder.L0_MARGIN)
+    assert by[0].t == pytest.approx(curve.l0_t)
+    assert by[0].t > by[1].t
+    assert by[0].rate == pytest.approx(by[1].rate / 2)
+    assert by[0].target_rate == 0.5
+    assert by[0].basis == "tail"
     assert by[1].basis == "tail"
     assert by[GRID[-1]].basis == "measured"
 
@@ -172,3 +176,30 @@ def test_the_tail_fit_reports_a_negative_shape():
     _, floored, free = ladder._fit_tail(excess, np.ones_like(excess))
     assert floored == 0.0
     assert free == pytest.approx(shape, abs=0.05)
+
+
+def test_resolve_preset_fpr_matches_level_plan_cli_contract():
+    # Example from LEVEL_PLAN_CLI.md (default 3000): 20% steps from L1..L9, L0 -> 0.
+    assert [ladder.resolve_preset_fpr(p, 3000) for p in range(10)] == [
+        0, 600, 1200, 1800, 2400, 3000, 3600, 4200, 4800, 5400,
+    ]
+    # Positive default never rounds down to L0 for L1..L9.
+    assert [ladder.resolve_preset_fpr(p, 1) for p in range(10)] == [
+        0, 1, 1, 1, 1, 1, 1, 1, 2, 2,
+    ]
+    # Zero default resolves all presets to 0.
+    assert [ladder.resolve_preset_fpr(p, 0) for p in range(10)] == [0] * 10
+    # Capped at max_fpr.
+    assert ladder.resolve_preset_fpr(9, 50000, max_fpr=65535) == 65535
+    assert ladder.resolve_preset_fpr(8, 3000, max_fpr=4000) == 4000
+    with pytest.raises(ValueError):
+        ladder.resolve_preset_fpr(10, 3000)
+    with pytest.raises(ValueError):
+        ladder.resolve_preset_fpr(-1, 3000)
+
+
+def test_bundle_max_fpr_reads_curve_knots_or_levels():
+    assert ladder.bundle_max_fpr({"level_curve": {"knots": [[1.0, 5.0], [12345.9, -2.0]]}}) == 12345
+    assert ladder.bundle_max_fpr({"level_curve": {"knots": [[1.0, 5.0], [90000.0, -2.0]]}}) == 65535
+    assert ladder.bundle_max_fpr({"levels": [{"level": 0}, {"level": 2500}]}) == 2500
+    assert ladder.bundle_max_fpr({}) == 65535
