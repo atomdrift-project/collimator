@@ -162,7 +162,7 @@ def main() -> int:
     default = config.get("default_severity_level") if curve else config.get("default_severity_level", DEFAULT_SEVERITY_LEVEL)
     fprs = [0, default, *(args.fpr or [])]
     if any(type(fpr) is not int or not 0 <= fpr <= ladder.WIRE_MAX_LEVEL for fpr in fprs):
-        parser.error("default and requested FPRs must be between 0 and 65535")
+        parser.error("default and requested FPRs must be between 0 and 32767")
     test = np.flatnonzero(table["sha_bucket"] < data.TEST_BUCKET_MAX)
     rng = np.random.default_rng(args.seed)
     picks = []

@@ -14,7 +14,8 @@ December 7 dry-run result, not a default to hard-code.
 | Use the model's recommendation | `scan /bin/ls` or `scan -5 /bin/ls` | Omit both parameters, or use `level=5` |
 | Go one step stricter | `scan -4 /bin/ls` | `level=4` |
 | Go to the loosest preset | `scan -9 /bin/ls` | `level=9` |
-| Target 0.5 false positives per 100 million | `scan -0 /bin/ls` | `level=0` |
+| Go to the strictest preset | `scan -0 /bin/ls` | `level=0` |
+| Target 0.5 false positives per 100 million | `scan --fpr 0 /bin/ls` | `fpr=0` |
 | Pin an exact budget | `scan --fpr 3000 /bin/ls` | `fpr=3000` |
 
 Use **level** for a preset from L0 to L9. Use **FPR** for the exact budget,
@@ -30,32 +31,33 @@ uncertainty and coverage in the model's evaluation.
 
 ### Resolving presets
 
-- L0 selects the bundle's fitted cut at 0.5 false positives per 100
-  million, half the FPR 1 target. `--fpr 0` and `fpr=0` select the same
-  cut. Report the fitted 0.5 target and observed counts separately.
-- For L1 through L9, compute `round(default_fpr * level / 5)`. Each step
-  adds or removes 20% of the **default** budget. Use integer arithmetic
-  with a wide intermediate. For nonnegative integers this is
-  `(default_fpr * level + 2) / 5` with integer division.
-- When the default is positive, keep L1–L9 at least 1 so integer rounding
-  does not accidentally select L0. Cap preset values at the model's
-  supported maximum. Show the effective FPR even when rounding or the cap
-  makes multiple presets equivalent. If a calibrated bundle defaults to
-  zero, the proportional presets resolve to zero. An explicit positive
-  FPR is how to request a looser budget on that bundle.
+- `--fpr 0` and `fpr=0` select the bundle's fitted cut at 0.5 false
+  positives per 100 million, half the FPR 1 target. Report the fitted 0.5
+  target and observed counts separately.
+- For L0 through L9, each step halves or doubles the **default** budget
+  around L5 (`default_fpr * 2^(level - 5)`):
+  - For `level >= 5`: `min(32767, default_fpr << (level - 5))`.
+  - For `level < 5`: `max(1, (default_fpr + (1 << (4 - level))) >> (5 - level))`
+    (half-up integer rounding in a wide intermediate).
+- When the default is positive, keep L0–L9 at least 1 so integer rounding
+  does not accidentally select FPR 0. Cap preset values at 32767. Show the
+  effective FPR even when rounding or the cap makes multiple presets
+  equivalent. If a calibrated bundle defaults to zero, the proportional
+  presets resolve to zero. An explicit positive FPR is how to request a
+  looser budget on that bundle.
 - An exact FPR is never rescaled or silently clamped. It accepts a whole
-  number from 0 to 65535, the shared marker range. Above a particular
+  number from 0 to 32767, the shared marker range. Above a particular
   model's range it cannot yield any model firings the model did not already
   emit at its maximum.
-- The default suspicious ceiling uses the **effective** FPR and the model
-  limit, following Scan's existing rule. Keep the historical reader
-  behavior for legacy rows whose inputs cannot reconstruct that policy.
+- The default suspicious ceiling uses the **effective** FPR and the fixed
+  wire limit (`32767`), following Scan's existing rule. Keep the historical
+  reader behavior for legacy rows whose inputs cannot reconstruct that policy.
 
-For a bundle whose default FPR is 3000 and whose maximum is at least 5400:
+For a bundle whose default FPR is 3000:
 
 | Preset | L0 | L1 | L2 | L3 | L4 | L5 | L6 | L7 | L8 | L9 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Effective FPR | 0 | 600 | 1200 | 1800 | 2400 | 3000 | 3600 | 4200 | 4800 | 5400 |
+| Effective FPR | 94 | 188 | 375 | 750 | 1500 | 3000 | 6000 | 12000 | 24000 | 32767 |
 
 ## Compatibility and errors
 
@@ -71,10 +73,10 @@ For a bundle whose default FPR is 3000 and whose maximum is at least 5400:
   `fpr=N` throughout v1. Deprecate its spelling in docs. Accept only one
   of `level`, `fpr` and `false_positive_budget`. Reject conflicts,
   duplicate policy parameters, empty values, nonintegers, preset values
-  outside 0–9 and FPR values outside 0–65535 with a 400. Apply the same
+  outside 0–9 and FPR values outside 0–32767 with a 400. Apply the same
   rules to lookup and analyze and validate before dispatch. Explicit 0
   remains distinct from omission. Beamline's current 3000 limit rises to
-  the shared 65535 limit when the downstream path supports it.
+  the shared 32767 limit when the downstream path supports it.
 - **Defaults:** no policy parameter and L5 mean the same thing. A legacy
   stored record with no model policy uses 25 per 100 million, never the
   active setting from an old upload or the default of today's installed
@@ -96,15 +98,13 @@ what it meant when written.
 
 | Proposed field | Meaning | Lifetime |
 | --- | --- | --- |
-| `default_fpr` | Bundle's exact recommended budget | Persist with the opinion, including explicit 25 or 0 |
-| `max_fpr` | Largest calibrated budget of that bundle | Persist alongside the default |
-| `fires_at_fpr` | Tightest calibrated budget where the model evidence fires | Persist as measured model evidence. Preserve old marker representations at compatibility boundaries |
-| `effective_fpr` | Budget applied to this answer | Show in CLI diagnostics and analyzed API responses. Do not store as bundle metadata or add it to archived full JSON |
+| `cutoff` | Bundle's recommended hostile cutoff (per 100M benign files) | Persist with the opinion, including explicit 25 or 0 |
+| `likelihood` | Estimated probability (`0.0`–`1.0`) the artifact is hostile at a 1-in-1,000 base rate | Computed on the fly on analyzed API responses (`0.0` clean/cleared, `1.0` confirmed bad, omitted when unmeasured or fixed). Never persisted |
 
 Keep the existing `config.json` `default_severity_level` as the bundle
 source during this change. In the plumbing plan's proposed v8 stamp, use
-`scan.default_fpr` and `scan.max_fpr` instead of names ending in
-`severity_level`. Keep accepting old uploads carrying `scan.level` as
+`scan.cutoff` instead of names ending in
+`severity_level` (the wire maximum is fixed at `32767`). Keep accepting old uploads carrying `scan.level` as
 an active setting. New full JSON omits that setting. Hopper's storage
 representation may keep its existing column names. Widen the marker
 validation and storage range before emitting values above 32767.
@@ -188,7 +188,7 @@ that policy is reviewed separately.
 
 ## Acceptance criteria
 
-- For default FPR 3000, CLI `-4`, API `level=4` and exact FPR 2400
+- For default FPR 3000, CLI `-4`, API `level=4` and exact FPR 1500
   agree on resolved budget and model severity. Omission and L5 agree,
   and exact FPR 3000 agrees with the old API spelling under v1.
 - Changing the fixture bundle's default changes the resolved preset but
@@ -196,7 +196,7 @@ that policy is reviewed separately.
   row independently. Legacy records use FPR 25, and stored explicit zero
   survives serialization, ingest and lookup.
 - The upper cap, tiny defaults, default zero, special L0, explicit
-  budget 65535, and invalid or conflicting input produce identical CLI
+  budget 32767, and invalid or conflicting input produce identical CLI
   and API behavior where the inputs have the same meaning.
 - Fresh Scan responses, Hopper reads, Prism views and Beamline warm and
   cold reads agree on policy and evidence. A caller override is visible

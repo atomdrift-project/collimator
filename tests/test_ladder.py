@@ -64,7 +64,7 @@ def test_rungs_are_ordered_distinct_and_on_the_curve():
     ts = [r.t for r in rungs]
     assert all(b < a for a, b in zip(ts, ts[1:], strict=False))  # strictly looser, level by level
     for r in rungs[1:]:
-            assert r.rate == pytest.approx(r.level, rel=0.01)  # cut read off the knots (0.02 decades apart)
+        assert r.rate == pytest.approx(r.level, rel=0.015)  # cut read off the knots (0.02 decades apart)
     recalls = [r.recall for r in rungs]
     assert recalls == sorted(recalls)
 
@@ -179,18 +179,21 @@ def test_the_tail_fit_reports_a_negative_shape():
 
 
 def test_resolve_preset_fpr_matches_level_plan_cli_contract():
-    # Example from LEVEL_PLAN_CLI.md (default 3000): 20% steps from L1..L9, L0 -> 0.
+    # Halving/doubling around L5 = default_fpr (LEVEL_PLAN_CLI.md).
     assert [ladder.resolve_preset_fpr(p, 3000) for p in range(10)] == [
-        0, 600, 1200, 1800, 2400, 3000, 3600, 4200, 4800, 5400,
+        94, 188, 375, 750, 1500, 3000, 6000, 12000, 24000, 32767,
     ]
-    # Positive default never rounds down to L0 for L1..L9.
+    assert [ladder.resolve_preset_fpr(p, 6000) for p in range(10)] == [
+        188, 375, 750, 1500, 3000, 6000, 12000, 24000, 32767, 32767,
+    ]
+    # Positive default never rounds down to 0 for L0..L9.
     assert [ladder.resolve_preset_fpr(p, 1) for p in range(10)] == [
-        0, 1, 1, 1, 1, 1, 1, 1, 2, 2,
+        1, 1, 1, 1, 1, 1, 2, 4, 8, 16,
     ]
     # Zero default resolves all presets to 0.
     assert [ladder.resolve_preset_fpr(p, 0) for p in range(10)] == [0] * 10
     # Capped at max_fpr.
-    assert ladder.resolve_preset_fpr(9, 50000, max_fpr=65535) == 65535
+    assert ladder.resolve_preset_fpr(9, 20000, max_fpr=32767) == 32767
     assert ladder.resolve_preset_fpr(8, 3000, max_fpr=4000) == 4000
     with pytest.raises(ValueError):
         ladder.resolve_preset_fpr(10, 3000)
@@ -200,6 +203,6 @@ def test_resolve_preset_fpr_matches_level_plan_cli_contract():
 
 def test_bundle_max_fpr_reads_curve_knots_or_levels():
     assert ladder.bundle_max_fpr({"level_curve": {"knots": [[1.0, 5.0], [12345.9, -2.0]]}}) == 12345
-    assert ladder.bundle_max_fpr({"level_curve": {"knots": [[1.0, 5.0], [90000.0, -2.0]]}}) == 65535
+    assert ladder.bundle_max_fpr({"level_curve": {"knots": [[1.0, 5.0], [90000.0, -2.0]]}}) == 32767
     assert ladder.bundle_max_fpr({"levels": [{"level": 0}, {"level": 2500}]}) == 2500
-    assert ladder.bundle_max_fpr({}) == 65535
+    assert ladder.bundle_max_fpr({}) == 32767

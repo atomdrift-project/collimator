@@ -399,7 +399,7 @@ def main() -> None:
         args.level = (config.get("default_severity_level") if config.get("level_curve") else
                       config.get("default_severity_level", DEFAULT_SEVERITY_LEVEL))
     if type(args.level) is not int or not 0 <= args.level <= ladder.WIRE_MAX_LEVEL:
-        p.error("--level must be between 0 and 65535")
+        p.error("--level must be between 0 and 32767")
     curve = config.get("level_curve") if has_ensemble else None
     if curve:
         target_rows = np.flatnonzero(labels == target_label)

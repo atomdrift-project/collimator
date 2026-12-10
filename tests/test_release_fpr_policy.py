@@ -8,7 +8,7 @@ from scripts import check_severity_level_sync as sync
 from scripts import verify_azoth_litmus_runtime as runtime
 
 
-@pytest.mark.parametrize("default,expected", [(333, 0), (0, 0), (65535, 0), (True, 1), (None, 1), (65536, 1)])
+@pytest.mark.parametrize("default,expected", [(333, 0), (0, 0), (32767, 0), (True, 1), (None, 1), (32768, 1)])
 def test_release_policy_accepts_model_recommendations_not_just_legacy_25(tmp_path, default, expected):
     (tmp_path / "config.json").write_text(json.dumps({"default_severity_level": default}))
     (tmp_path / "src").mkdir()
@@ -20,8 +20,8 @@ def test_release_policy_accepts_model_recommendations_not_just_legacy_25(tmp_pat
 
 
 @pytest.mark.parametrize("stamp,expected", [
-    ({"default_fpr": 333}, 0), ({"default_fpr": 25}, 1), ({}, 1),
-    ({"default_fpr": 333, "effective_fpr": 333}, 1), ({"default_fpr": 333, "level": 333}, 1),
+    ({"cutoff": 333}, 0), ({"default_fpr": 333}, 0), ({"cutoff": 25}, 1), ({}, 1),
+    ({"cutoff": 333, "effective_fpr": 333}, 1), ({"cutoff": 333, "level": 333}, 1),
 ])
 def test_runtime_verifier_checks_the_actual_scan_stamp(tmp_path, monkeypatch, stamp, expected):
     (tmp_path / "config.json").write_text('{"default_severity_level":333}')

@@ -330,8 +330,8 @@ def _default_level_errors(config: dict, path: Path) -> list[str]:
     if not (config.get("levels") or config.get("level_curve")):
         return []
     level = config.get("default_severity_level")
-    if type(level) is not int or not 0 <= level <= 65535:
-        return [f"{path}: a bundle with levels must name default_severity_level as an integer in 0..65535 "
+    if type(level) is not int or not 0 <= level <= 32767:
+        return [f"{path}: a bundle with levels must name default_severity_level as an integer in 0..32767 "
                 f"(got {level!r})"]
     return []
 

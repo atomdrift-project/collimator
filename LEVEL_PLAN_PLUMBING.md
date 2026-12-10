@@ -9,24 +9,24 @@ chooses the default or require retraining. The wire spellings below follow
 
 | Value | Meaning | Where it belongs |
 | --- | --- | --- |
-| Bundle default | The model's `config.json` `default_severity_level` | v8 field `scan.default_fpr`, persisted with the atomscan opinion |
+| Bundle default | The model's `config.json` `default_severity_level` | v8 field `scan.cutoff` (wire and Hopper `verdicts.summary` both use `cutoff`) |
 | Effective default | The recorded bundle default, or L25 for a legacy record | Resolved by readers. Absence and L0 are distinct |
 | Active FPR | The operating point selected for this run, possibly by a preset or an exact FPR | Scan's runtime state. Omit from new full JSON and do not use historical `scan.level` as a default |
-| `fires_at` | The level marker used to classify an opinion | Keep on each opinion. A model measurement and a level assigned by a floor, review or other policy have different provenance |
-| `fires_at_fpr` | The calibrated model's firing point for this file | Persist with the atomscan opinion for lookup. Do not populate it from the merged verdict |
+| `fires_at` | The level marker used to classify an opinion | Keep on each opinion. Use `severity_is_fixed` / `own_assigned_class` when a floor, review, or LLM assigns the class |
 
 For a leveled result, write the bundle default even when it is L25 or L0.
 Using the December 7 dry-run value from [LEVEL_PLAN.md](LEVEL_PLAN.md) as
 an example, a bundle with default L3000 still emits
-`"scan":{"engine":"…","ruleset":"…","default_fpr":3000,"max_fpr":65535,"at":"…"}`
+`"scan":{"engine":"…","ruleset":"…","cutoff":3000,"at":"…"}`
 when the caller runs with `--fpr 100`. A model without a calibrated level policy has no
 default to emit. Manual thresholds do not turn an unmeasured verdict into a
 measured one, even if the loaded bundle has a default.
 
-For new records, also carry the loaded model's level limit as
-`scan.max_fpr`. Readers need it to reproduce Scan's suspicious
-ceiling, `min(model_max, max(500, 100 * budget))`, including when a caller
-chooses a different hostile cutoff. Keep each legacy reader's existing
+The suspicious ceiling for calibrated records uses the fixed wire limit of
+`32767`: `min(32767, max(500, 100 * budget))`, including when a caller
+chooses a different hostile cutoff. Because a bundle cannot emit a `fires_at`
+above its calibrated curve, capping at `32767` gives identical verdicts without
+storing a per-record `max_fpr` field. Keep each legacy reader's existing
 suspicious boundary for rows without policy metadata until a separate
 compatibility decision changes it. Hopper and Prism historically used
 different ceilings at L25.
@@ -108,7 +108,7 @@ compatible while readers adopt the separate evidence and placement fields.
    confidence and color labels that describe L25 or L50 as the default.
    Replace constant-sync tests with shared behavior cases. Check the
    advertised explicit budget range in Prism and Beamline against Scan's
-   0–65535 range so callers can request the published default explicitly.
+   0–32767 range so callers can request the published default explicitly.
 6. **Align Hopper's default-policy queries and downstream readers.** Audit
    current verdict-store readers and the legacy Go, PostgreSQL and SQLite
    paths in Hopper. Update paths that promise classification at the record's

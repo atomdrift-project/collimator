@@ -12,7 +12,7 @@ def _write(path, rows):
 
 def test_package_study_keeps_member_rollup_and_dependency_effect_separate(tmp_path):
     a, b, missing, member, unknown = (c * 64 for c in "abcmu")
-    scan = {"engine": "scan", "ruleset": "rules", "default_fpr": 333, "max_fpr": 1000}
+    scan = {"engine": "scan", "ruleset": "rules", "cutoff": 333}
     def root(sha, verdict):
         return {"sha256": sha, "verdict": verdict, "ml": {"model": "v28.test"}, "report": "digest"}
     full = _write(tmp_path / "full", [
@@ -26,8 +26,7 @@ def test_package_study_keeps_member_rollup_and_dependency_effect_separate(tmp_pa
     ])
     def compact(sha, severity, **opts):
         return {"sha256": sha, "decision": "block" if severity == "hostile" else "allow", "severity": severity,
-                "engine_version": "scan", "traits_version": "rules", "default_fpr": 333, "max_fpr": 1000,
-                "effective_fpr": 333, **opts}
+                "engine_version": "scan", "traits_version": "rules", "cutoff": 333, **opts}
     baseline = _write(tmp_path / "off", [compact(b, "benign"), compact(a, "hostile")])
     dependencies = _write(tmp_path / "on", [compact(a, "hostile"), compact(b, "hostile")])
 
@@ -41,6 +40,6 @@ def test_package_study_keeps_member_rollup_and_dependency_effect_separate(tmp_pa
     assert result["members"] == {"listed": 2, "directly_observed": 1, "hostile": 1,
                                  "missing_or_inherited": 1, "observed_hostile_fraction": 1}
 
-    _write(dependencies, [compact(a, "hostile"), compact(b, "hostile", effective_fpr=25)])
+    _write(dependencies, [compact(a, "hostile"), compact(b, "hostile", cutoff=25)])
     with pytest.raises(ValueError, match="at its default"):
         summarize({a, b}, full, baseline, dependencies)

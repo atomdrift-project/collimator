@@ -81,13 +81,14 @@ def test_write_levels_doc_renders_preset_table_and_exact_fpr_reference(tmp_path)
         "weights": {"elf": 0.75, "pdf": 0.25},
         "rungs": [],
     }))
+    fpr_grid = (0, 1, 10, 16, 25, 31, 50, 63, 100, 125, 250, 500, 1000, 2000, 2500, 4000, 8000, 10000)
     by_level_elf = {
         f"L{fpr}_hostile": {"fp": idx, "tp": 40 + idx}
-        for idx, fpr in enumerate((0, 1, 10, 25, 50, 100, 200, 250, 300, 400, 500, 600, 700, 800, 900, 1000, 2500, 10000))
+        for idx, fpr in enumerate(fpr_grid)
     }
     by_level_pdf = {
         f"L{fpr}_hostile": {"fp": 0, "tp": 10}
-        for fpr in (0, 1, 10, 25, 50, 100, 200, 250, 300, 400, 500, 600, 700, 800, 900, 1000, 2500, 10000)
+        for fpr in fpr_grid
     }
     (tmp_path / "route_policy_eval_oof.json").write_text(json.dumps({
         "decision_rule": "served_curve",
@@ -102,9 +103,9 @@ def test_write_levels_doc_renders_preset_table_and_exact_fpr_reference(tmp_path)
     assert readmes._write_levels_doc(tmp_path) is True
     content = (tmp_path / "LEVELS.md").read_text()
     assert "## Preset levels (L0–L9)" in content
-    assert "| L0 | `-0` / `level=0` | `0` (0.5 target) | 50.00% |" in content
-    assert "| **L5 (default)** | `-5` / `level=5` (or omit) | `500` | 60.00% |" in content
-    assert "| L9 | `-9` / `level=9` | `900` | 64.00% |" in content
+    assert "| L0 | `-0` / `level=0` | `16` | 53.00% |" in content
+    assert "| **L5 (default)** | `-5` / `level=5` (or omit) | `500` | 61.00% |" in content
+    assert "| L9 | `-9` / `level=9` | `8,000` | 66.00% |" in content
     assert "## Exact FPR reference (`--fpr N`)" in content
     assert "| **500 (L5 default)** | `--fpr 500` / `fpr=500` | 500 |" in content
     assert "| 10,000 | `--fpr 10000` / `fpr=10000` | 10,000 |" in content
@@ -122,7 +123,7 @@ def test_bundle_readme_summarizes_operating_points_and_delegates_tables_to_level
     (tmp_path / "config.json").write_text(json.dumps({
         "default_severity_level": 6000,
         "fit_rows": 1000,
-        "level_curve": {"per": 100_000_000, "knots": [[1.0, 6.0], [65535.0, -3.0]]},
+        "level_curve": {"per": 100_000_000, "knots": [[1.0, 6.0], [32767.0, -3.0]]},
         "models": [
             {"route": "general"},
             {"route": "filegroups/scripts"},

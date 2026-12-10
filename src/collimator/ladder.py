@@ -157,7 +157,7 @@ class Rung:
 TAIL_EVENTS = 40  # the Pareto tail takes over above the point with this many held-out benign events
 KNOTS_PER_DECADE = 50  # curve knots: every 0.02 in log10(level)
 MIN_LEVEL = 1.0  # the serialized knots start at L1; L0 has its own cut
-WIRE_MAX_LEVEL = 65535.0  # Scan's integer level marker is a u16; knots stop here
+WIRE_MAX_LEVEL = 32767.0  # Postgres smallint / wire max FPR marker; knots stop here
 CURVE_SCHEMA = "azoth.level_curve.v1"  # config.json level_curve; Scan's model/curve.rs reads this schema
 # Feature spec version a curve bundle ships with: Scan refuses specs newer than it knows, so older Scans never
 # load a bundle they cannot decide on. Stamped at runtime staging (the spec itself is a cache key).
@@ -229,8 +229,9 @@ def t_of(level: float, l0_t: float, knots) -> float:
 
 
 def wire_levels(real_levels: np.ndarray) -> np.ndarray:
-    """Scan's ceil-and-clamp marker, with NaN still meaning never fires."""
-    return np.clip(np.ceil(real_levels), 0, WIRE_MAX_LEVEL)
+    """Scan's ceil marker within 0..WIRE_MAX_LEVEL, with NaN meaning never fires."""
+    ceiled = np.ceil(real_levels)
+    return np.where(ceiled > WIRE_MAX_LEVEL, np.nan, np.maximum(ceiled, 0.0))
 
 
 def bundle_max_fpr(config: Mapping) -> int:
@@ -250,10 +251,11 @@ def bundle_max_fpr(config: Mapping) -> int:
 def resolve_preset_fpr(level: int, default_fpr: int, max_fpr: int = int(WIRE_MAX_LEVEL)) -> int:
     """Resolve a gzip-style preset ``level`` (0..9) to an exact FPR budget per 100M benign files.
 
-    Matches LEVEL_PLAN_CLI.md:
-      - L0 selects FPR 0 (the fitted 0.5 per 100M cut).
-      - L1..L9 step by 20% of ``default_fpr`` using integer rounding ``(default_fpr * level + 2) // 5``,
-        floored at 1 whenever ``default_fpr > 0`` so rounding never selects L0, and capped at ``max_fpr``.
+    Matches LEVEL_PLAN_CLI.md (2x halving/doubling around L5 = default_fpr):
+      - L5 selects ``default_fpr``; each step up doubles (``default_fpr << (level - 5)``),
+        each step down halves with half-up integer rounding
+        ``(default_fpr + (1 << (4 - level))) >> (5 - level)``, floored at 1 whenever
+        ``default_fpr > 0`` so rounding never selects FPR 0, and capped at ``max_fpr``.
       - When ``default_fpr == 0``, all presets resolve to 0.
     """
     if isinstance(level, bool) or not isinstance(level, int) or not 0 <= level <= 9:
@@ -262,9 +264,12 @@ def resolve_preset_fpr(level: int, default_fpr: int, max_fpr: int = int(WIRE_MAX
         raise ValueError(f"default_fpr must be a non-negative integer, got {default_fpr!r}")
     if isinstance(max_fpr, bool) or not isinstance(max_fpr, int) or max_fpr < 0:
         raise ValueError(f"max_fpr must be a non-negative integer, got {max_fpr!r}")
-    if level == 0 or default_fpr == 0:
+    if default_fpr == 0:
         return 0
-    return min(max_fpr, max(1, (default_fpr * level + 2) // 5))
+    if level >= 5:
+        return min(max_fpr, default_fpr << (level - 5))
+    shift = 5 - level
+    return min(max_fpr, max(1, (default_fpr + (1 << (shift - 1))) >> shift))
 
 
 # Scan's policy lookup tries exact and compression-stripped keys before

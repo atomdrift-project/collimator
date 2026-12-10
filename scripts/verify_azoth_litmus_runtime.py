@@ -89,9 +89,9 @@ def main() -> int:
         if expected is not None:
             header = records[0] if records else {}
             stamp = header.get("scan", {}) if isinstance(header, dict) and header.get("v") == 8 else {}
-            actual = stamp.get("default_fpr")
+            actual = stamp.get("cutoff") if "cutoff" in stamp else stamp.get("default_fpr")
             if type(actual) is not int or actual != expected:
-                errors.append(f"runtime default_fpr={actual!r} does not match the staged recommendation {expected!r}")
+                errors.append(f"runtime cutoff={actual!r} does not match the staged recommendation {expected!r}")
             if "effective_fpr" in stamp or "level" in stamp:
                 errors.append("full JSON carries a caller-specific FPR or legacy active level")
     if "dropping specialist" in logs.lower():

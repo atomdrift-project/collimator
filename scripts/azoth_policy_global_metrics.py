@@ -293,7 +293,7 @@ def main() -> int:
     gate_level = operating_level if args.budget_gate_level is None else args.budget_gate_level
     for level in (gate_level, args.budget_gate_max_level):
         if level is not None and not 0 <= level <= ladder.WIRE_MAX_LEVEL:
-            parser.error("budget gate levels must be between 0 and 65535")
+            parser.error("budget gate levels must be between 0 and 32767")
     targets = {int(item["level"]): float(item["hostile"]["target_per_million"])
                for item in config.get("levels", [])}
     if curve:

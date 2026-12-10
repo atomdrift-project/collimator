@@ -486,8 +486,8 @@ def main() -> int:
 
     with open(args.route_policies) as f:
         route_policies = json.load(f)
-    if any(not 0 <= level <= 65535 for level in args.level):
-        parser.error("--level must be between 0 and 65535")
+    if any(not 0 <= level <= 32767 for level in args.level):
+        parser.error("--level must be between 0 and 32767")
     config_path = args.config or args.route_policies.with_name("config.json")
     config_bytes = config_path.read_bytes() if args.config or config_path.is_file() else None
     config = json.loads(config_bytes) if config_bytes is not None else {}
@@ -505,9 +505,8 @@ def main() -> int:
         )
         curve_levels[rows] = ladder.wire_levels(real_levels)
         grid = {int(item["level"]) for item in config.get("levels", [])}
-        max_fpr = ladder.bundle_max_fpr(config)
         preset_fprs = {
-            ladder.resolve_preset_fpr(preset, default_level, max_fpr)
+            ladder.resolve_preset_fpr(preset, default_level)
             for preset in ladder.PRESET_LEVELS
         }
         evaluated_levels = tuple(sorted(grid | preset_fprs | {0, 1, 10, 25, 50, 100, 250, 500, 1000, 2500, 10000,

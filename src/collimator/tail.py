@@ -43,7 +43,7 @@ def operating_levels(config_path: Path) -> tuple[int, int] | None:
     if config.get("level_semantics") != "population_rate_per_100M_v1":
         return None
     incumbent = config.get("default_severity_level")
-    if type(incumbent) is not int or not 0 <= incumbent <= 65535:
+    if type(incumbent) is not int or not 0 <= incumbent <= 32767:
         raise ValueError(f"{config_path}: invalid default_severity_level")
     return (incumbent, incumbent * 9 // 10) if incumbent else None
 

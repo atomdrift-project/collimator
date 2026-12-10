@@ -238,7 +238,7 @@ def _firing_rows(root: Path, scores: Path, bundle_sha: str, roster: dict) -> np.
     config = json.loads((root / "config.json").read_text())
     policies = json.loads((root / "route_policies.json").read_text())
     level = config.get("default_severity_level")
-    if type(level) is not int or not 0 <= level <= 65535 or not config.get("level_curve"):
+    if type(level) is not int or not 0 <= level <= 32767 or not config.get("level_curve"):
         raise ValueError(f"{root}: paired scorer requires a continuous bundle with a valid default")
     with np.load(scores, allow_pickle=False) as table:
         if str(table["bundle_sha256"].item()) != bundle_sha:

@@ -35,9 +35,9 @@ def main(argv: list[str] | None = None) -> int:
     print(f"bundle default FPR={cfg}; legacy fallback: collimator={col} scan={lit}")
 
     problems: list[str] = []
-    if type(cfg) is not int or not 0 <= cfg <= 65535:
+    if type(cfg) is not int or not 0 <= cfg <= 32767:
         problems.append(
-            f"staged bundle default_severity_level must be an integer in 0..65535 (got {cfg!r})"
+            f"staged bundle default_severity_level must be an integer in 0..32767 (got {cfg!r})"
         )
     if lit is None:
         problems.append(f"could not parse litmus DEFAULT_SEVERITY_LEVEL from {args.litmus_dir}/src/model.rs")

@@ -1651,12 +1651,12 @@ def _write_levels_doc(root: Path) -> bool:
     if raw_default is None:
         raw_default = config.get("default_severity_level", 0)
     default_fpr = int(raw_default)
-    max_fpr = ladder_mod.bundle_max_fpr(config)
+    max_fpr = int(ladder_mod.WIRE_MAX_LEVEL)
     coverage = float((ladder or {}).get("population_coverage") or 0.0)
     weights = (ladder or {}).get("weights") or {}
 
     presets = [
-        (preset, ladder_mod.resolve_preset_fpr(preset, default_fpr, max_fpr))
+        (preset, ladder_mod.resolve_preset_fpr(preset, default_fpr))
         for preset in ladder_mod.PRESET_LEVELS
     ]
     ref_fprs = sorted(fpr for fpr in {*LADDER_README_LEVELS, default_fpr} if fpr <= max_fpr)
@@ -1723,9 +1723,9 @@ def _write_levels_doc(root: Path) -> bool:
         "",
         f"- **Level (`L0`–`L9`):** relative gzip-style presets (`scan -0`..`-9`, API `level=0..9`) "
         f"scaled around this bundle's recommended default, **L5** (`FPR {default_fpr:,}`, targeting "
-        f"{default_target_text} false positives per {per:,} benign files). Each step moves ±20% of the "
-        "default budget (`round(default_fpr * level / 5)`, floored at 1 when the default is positive); "
-        "`L0` selects `FPR 0` (targeting 0.5 per 100M).",
+        f"{default_target_text} false positives per {per:,} benign files). Each step halves or doubles "
+        "the budget (`default_fpr * 2^(level - 5)`, floored at 1 when positive, capped at "
+        f"`{int(ladder_mod.WIRE_MAX_LEVEL):,}`); use `--fpr 0` for the fitted 0.5 per 100M cut.",
         f"- **FPR (`--fpr N` / `fpr=N`):** an exact false-positive budget (`0`–`{int(ladder_mod.WIRE_MAX_LEVEL):,}`, "
         f"calibrated continuously up to `FPR {max_fpr:,}` on this bundle), expressed as false positives "
         f"per **{per_m}M benign files**.",

@@ -66,8 +66,9 @@ def _index(rows, roster: set[str]) -> dict:
 
 
 def _stamp(row: dict, *, full: bool = False) -> tuple:
+    cutoff = row.get("cutoff") if "cutoff" in row else row.get("default_fpr")
     return (row.get("engine" if full else "engine_version"), row.get("ruleset" if full else "traits_version"),
-            row.get("default_fpr"), row.get("max_fpr"))
+            cutoff)
 
 
 def _class(obj: dict) -> str | None:
@@ -100,8 +101,7 @@ def summarize(roster: set[str], full: Path, baseline: Path, with_dependencies: P
             excluded["not_analyzed"] += 1
             continue
         stamp = _stamp(scan, full=True)
-        if (any(x is None or x == "" for x in stamp) or stamp != _stamp(off) or stamp != _stamp(on) or
-                any(r.get("effective_fpr") != stamp[2] for r in (off, on))):
+        if any(x is None or x == "" for x in stamp) or stamp != _stamp(off) or stamp != _stamp(on):
             raise ValueError(f"{sha}: captures must use the same identified policy at its default")
         if _class(verdict) != off["severity"]:
             raise ValueError(f"{sha}: baseline compact and full classes differ")
@@ -129,12 +129,12 @@ def summarize(roster: set[str], full: Path, baseline: Path, with_dependencies: P
         totals.update(counts)
     by_size = {size: package_counts(counts) for size, counts in packages.items()}
     n_members = member_counts["directly_observed"]
-    engine, ruleset, default, maximum = next(iter(stamps), (None, None, None, None))
+    engine, ruleset, default = next(iter(stamps), (None, None, None))
     return {
         "packages_in_roster": len(roster), "excluded": dict(excluded), "packages": package_counts(totals),
         "packages_by_listed_member_count": by_size,
         "model": next(iter(models), None), "engine": engine, "ruleset": ruleset,
-        "default_fpr": default, "max_fpr": maximum,
+        "cutoff": default,
         "members": {**member_counts, "observed_hostile_fraction": member_counts["hostile"] / n_members if n_members else None},
         "scope": "observed benign-package outcomes; member counts are from emitted file records; dependency differences are paired",
     }
