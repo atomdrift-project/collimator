@@ -509,8 +509,10 @@ def main() -> int:
             ladder.resolve_preset_fpr(preset, default_level)
             for preset in ladder.PRESET_LEVELS
         }
-        evaluated_levels = tuple(sorted(grid | preset_fprs | {0, 1, 10, 25, 50, 100, 250, 500, 1000, 2500, 10000,
-                                                              default_level, *args.level}))
+        # The documented FPRs too, so LEVELS.md and the publish gate read every row from this report.
+        evaluated_levels = tuple(sorted(grid | preset_fprs | set(ladder.REFERENCE_FPRS)
+                                        | {0, 1, 10, 25, 50, 100, 250, 500, 1000, 2500, 10000,
+                                           default_level, *args.level}))
         curve_bases = ladder.curve_bases(route_policies)
     policies_by_filetype: dict[str, dict[str, Any]] = {}
     for route_name, route_payload in route_policies.get("routes", {}).items():

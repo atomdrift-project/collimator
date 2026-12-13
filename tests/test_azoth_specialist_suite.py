@@ -374,6 +374,17 @@ def test_parse_train_overrides_coerces_train_config_values() -> None:
     assert parsed["filetypes/pe"]["min_child_samples"] is None
 
 
+def test_parse_train_overrides_coerces_every_float_train_config_field() -> None:
+    import dataclasses
+
+    from collimator.train import TrainConfig
+
+    floats = [f.name for f in dataclasses.fields(TrainConfig) if f.type in (float, "float", "float | None")]
+    assert "scale_pos_weight_mult" in floats
+    parsed = suite._parse_train_overrides([f"filetypes/rust:{name}=4" for name in floats])["filetypes/rust"]
+    assert {name for name, value in parsed.items() if not isinstance(value, (int, float))} == set()
+
+
 def test_parse_train_overrides_rejects_unknown_train_config_field() -> None:
     with pytest.raises(ValueError, match="not a TrainConfig field"):
         suite._parse_train_overrides(["pe:this_is_not_real=1"])
@@ -403,6 +414,24 @@ def test_route_train_config_accepts_short_and_full_route_keys() -> None:
     assert base.max_delta_step == 0
     assert base.n_estimators == 400
     assert base.num_leaves == 96
+
+
+def test_explicit_overrides_beat_an_autocollie_pick_under_the_prefixed_key() -> None:
+    base = train.TrainConfig(learner="azoth", n_estimators=400)
+    targets = [{"name": "perl", "kind": "filetype"}, {"name": "text", "kind": "filegroup"},
+               {"name": "go", "kind": "filetype"}]
+    auto = {"filetypes/perl": {"n_estimators": 250, "hard_negative_weight": 3.0, "num_leaves": 31},
+            "filegroups/text": {"n_estimators": 250}, "filetypes/go": {"n_estimators": 300}}
+    explicit = suite._parse_train_overrides(
+        ["perl:n_estimators=800", "perl:hard_negative_weight=10", "filegroups/text:n_estimators=500"])
+
+    merged = suite._explicit_overrides_win(targets, auto, explicit)
+
+    perl = suite._route_train_config(base, targets[0], merged)
+    assert (perl.n_estimators, perl.hard_negative_weight, perl.num_leaves) == (800, 10.0, 31)
+    assert suite._route_train_config(base, targets[1], merged).n_estimators == 500
+    assert suite._route_train_config(base, targets[2], merged).n_estimators == 300   # nothing explicit
+    assert auto["filetypes/perl"]["n_estimators"] == 250                            # inputs untouched
 
 
 def test_route_train_config_accepts_filegroup_route_key() -> None:

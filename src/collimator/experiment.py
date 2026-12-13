@@ -34,6 +34,7 @@ from sklearn.metrics import (
 
 from . import bundle, cache_identity, data, export, features, train
 from . import thresholds as _severity  # aliased: a local `thresholds` var shadows the name in recall_at_per_100M
+from . import cohort as _cohort
 from . import tail as _tail
 from .autocollie_selection import replay_feature_env
 from .filegroups import TRAINED_GROUPS, scoped_filegroup_filetypes
@@ -133,6 +134,7 @@ def _corpus_cache_key(
     database_revision: str = "",
     evaluation_seed: int = 42,
     selected_corpus_revision: str = "",
+    evaluation_cohort: str = "",
 ) -> str:
     """Deterministic hash for the row-selection parameters.
 
@@ -165,6 +167,8 @@ def _corpus_cache_key(
     }
     if selected_corpus_revision:
         identity["selected_corpus_revision"] = selected_corpus_revision
+    if evaluation_cohort:
+        identity["evaluation_cohort"] = evaluation_cohort
     blob = json.dumps(identity, sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
@@ -715,6 +719,39 @@ def _reservoir_update(
 
 
 @timed('corpus.selection')
+def _cohort_comparison(cohort: dict[str, Any], row_ids: np.ndarray, y: np.ndarray, candidate: np.ndarray,
+                       evaluation_revision: str, route: str) -> dict[str, Any]:
+    """The run against the build on its route cohort, at the default and at the next stricter rung."""
+    meta = cohort["meta"]
+    position = {int(r): i for i, r in enumerate(cohort["row_ids"])}
+    idx = np.fromiter((position.get(int(r), -1) for r in row_ids), dtype=np.int64, count=len(row_ids))
+    keep = idx >= 0
+    labels = np.asarray(y)[keep].astype(int)
+    weights = cohort["weights"][idx[keep]].astype(np.float64)
+    baseline = cohort["baseline"][idx[keep]].astype(np.float64)
+    scores = np.asarray(candidate, dtype=np.float64)[keep]
+    levels = (int(meta["levels"][0]), int(meta["levels"][1]))
+    rates = (float(meta["rates"][0]), float(meta["rates"][1]))
+    paired = _tail.paired_cohort(labels, scores, baseline, weights, levels=levels, rates=rates)
+    objective = paired["operating_objective"]
+    candidate_objective = {k: objective[k] for k in ("incumbent_fpr", "target_fpr", "incumbent_rate",
+                                                     "target_rate", "resolved")}
+    candidate_objective.update(objective.get("candidate", {}), source="cohort")
+    both = len(np.unique(labels)) > 1
+    deployed = {
+        "held_out": True, "evaluation_revision": evaluation_revision, "route": route, "source": "cohort",
+        "baseline_root": meta.get("azoth_root"), "baseline_config_sha256": meta.get("config_sha256"),
+        "n_malware": int((labels == 1).sum()), "n_benign": int((labels == 0).sum()),
+        # Cohort rows extraction dropped (deleted or unreadable reports) are left out of both sides.
+        "cohort_rows_missing": int(len(cohort["row_ids"]) - keep.sum()),
+        "avg_precision": float(average_precision_score(labels, baseline)) if both else 0.0,
+        "roc_auc": float(roc_auc_score(labels, baseline)) if both else 0.0,
+        "paired_tail_band": paired,
+    }
+    deployed.update({f"baseline_{k}": v for k, v in objective.get("baseline", {}).items()})
+    return {"candidate_operating_objective": candidate_objective, "deployed_on_same_data": deployed}
+
+
 def sample_partitioned_reports(
     db_path: Path | str,
     *,
@@ -728,6 +765,7 @@ def sample_partitioned_reports(
     test_natural_prevalence: bool = False,
     evaluation_seed: int = 42,
     apply_oof_exclusion: bool = True,
+    eval_row_ids: frozenset[int] | None = None,
 ) -> ExperimentCorpus:
     """Reservoir-sample train rows and optionally cap the development bucket.
 
@@ -742,6 +780,7 @@ def sample_partitioned_reports(
     recall@k FP/M, since the metric needs as many benigns as the holdout can
     provide (route benign counts dominate the FP/M denominator).
     If max_test_samples == 0, we take all dev rows from the stream.
+    ``eval_row_ids`` (a route cohort, collimator.cohort) replaces the dev sample: exactly those dev rows.
     """
     # Each class/partition owns its RNG. Training budgets, score filters and
     # fit seeds must not move the evaluation cohort (or the benign reservoir).
@@ -846,6 +885,10 @@ def sample_partitioned_reports(
                     train_benign.append(sample)
                 seen[key] += 1
         else:
+            if eval_row_ids is not None:
+                if row_id in eval_row_ids:
+                    (test_malware if label == 1 else test_benign).append(sample)
+                continue
             if test_natural_prevalence and max_test_samples > 0:
                 # Single pooled reservoir across both classes — natural prevalence.
                 test_seen = _reservoir_update(test_pool, sample, test_total_target, test_seen, eval_rng[2])
@@ -1101,6 +1144,8 @@ def run_experiment(
     max_delta_step: float = 0.0,
     boosting_type: str = "gbdt",
     extra_trees: bool = False,
+    early_stopping_metric: str = "average_precision",
+    min_boost_rounds: int = 0,
     seed_search_k: int = 1,
     save_all_seeds: bool = False,
     test_natural_prevalence: bool = False,
@@ -1183,6 +1228,12 @@ def run_experiment(
         "boosting_type": str(boosting_type),
         "extra_trees": bool(extra_trees),
     }
+    # Recorded only when they leave the historical defaults, so runs made before these settings existed
+    # (and the general route, which keeps them) keep their experiment keys and stay comparable.
+    if early_stopping_metric != "average_precision":
+        train_config["early_stopping_metric"] = str(early_stopping_metric)
+    if min_boost_rounds:
+        train_config["min_boost_rounds"] = int(min_boost_rounds)
     # EXP_OOF_FOLD_EXCLUDE controls which OOF fold is held out from
     # training (see the row-selection branch below). It MUST participate
     # in the experiment_key — fold-A and fold-B select different rows
@@ -1206,12 +1257,21 @@ def run_experiment(
                        Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
                        / "atomdrift/scan/models/azoth")
     operating = _tail.operating_levels(deploy_root / "config.json") if learner == "azoth" else None
+    # A route cohort (scripts/autocollie_cohorts.py) fixes the dev rows and the build's scores on them, so the
+    # run is judged against the build at the operating points that decide the default. An explicit
+    # selection keeps its own rows.
+    cohort = _cohort.for_route(route) if learner == "azoth" and selected_corpus is None else None
+    cohort_identity = _cohort.identity(cohort) if cohort is not None else ""
+    if cohort is not None:
+        log.info("evaluating on the %s cohort: %d rows, levels %s, allowances %s of its benign files",
+                 route, len(cohort["row_ids"]), cohort["meta"]["levels"], cohort["meta"]["rates"])
     experiment_spec: dict[str, object] = {
         "database_revision": db_revision,
         "code_revision": cache_identity.code_revision("training"),
         "feature_revision": cache_identity.code_revision("features"),
         "allowlist_revision": _allowlist_content_hash(feature_env),
         "evaluation_seed": evaluation_seed,
+        **({"evaluation_cohort": cohort_identity} if cohort_identity else {}),
         "training_partitions": ["train"],
         "route": route,
         "route_file_types": list(route_file_types),
@@ -1289,6 +1349,7 @@ def run_experiment(
             database_revision=corpus_revision,
             evaluation_seed=evaluation_seed,
             selected_corpus_revision=selected_corpus_revision,
+            evaluation_cohort=cohort_identity,
         )
         if cache_dir
         else ""
@@ -1307,7 +1368,8 @@ def run_experiment(
     test_row_digests: np.ndarray | None = None
     shared_matrix = None
     shared_spec = pinned_feature_spec(feature_env) if cache_dir and selected_corpus is None else None
-    if shared_spec is not None and pinned_cohort and train_samples == max_test_samples == total_limit == 0:
+    if (shared_spec is not None and pinned_cohort and train_samples == max_test_samples == total_limit == 0
+            and cohort is None):
         common_key = _corpus_cache_key(
             seed, 0, 0, min_malware_training_score, pinned_max_id, route, route_file_types, 0,
             test_natural_prevalence=test_natural_prevalence, oof_fold_exclude=None,
@@ -1337,7 +1399,7 @@ def run_experiment(
         # --- Cache level 1: corpus row selections + file types ----------------
         if selected_corpus is not None:
             cached_corpus = None
-        elif cache_dir and pinned_cohort and train_samples == max_test_samples == total_limit == 0:
+        elif cache_dir and pinned_cohort and train_samples == max_test_samples == total_limit == 0 and cohort is None:
             common_key = _corpus_cache_key(
                 seed, 0, 0, min_malware_training_score, pinned_max_id, route, route_file_types, 0,
                 test_natural_prevalence=test_natural_prevalence, oof_fold_exclude=None,
@@ -1366,6 +1428,7 @@ def run_experiment(
                 route_file_types=route_file_types,
                 test_natural_prevalence=test_natural_prevalence,
                 evaluation_seed=evaluation_seed,
+                eval_row_ids=frozenset(int(r) for r in cohort["row_ids"]) if cohort is not None else None,
             )
             sorted_train = sorted(corpus.train_samples, key=lambda s: s.row_id)
             train_file_types = _selected_train_file_types(sorted_train)
@@ -1553,6 +1616,8 @@ def run_experiment(
                 max_delta_step=max_delta_step,
                 boosting_type=boosting_type,
                 extra_trees=extra_trees,
+                early_stopping_metric=early_stopping_metric,
+                min_boost_rounds=int(min_boost_rounds),
                 monotone_constraints=constraints,
                 holdout_fraction=holdout_fraction,
             ),
@@ -1688,6 +1753,11 @@ def run_experiment(
         served_probs = all_attempt_probs[winning_idx]
     else:
         served_probs = None
+    same_data = None
+    if cohort is not None and served_probs is not None and test_row_ids is not None:
+        same_data = _cohort_comparison(cohort, np.asarray(test_row_ids), np.asarray(y_test), served_probs,
+                                       eval_revision, route)
+        sampled_test_metrics["operating_objective"] = same_data["candidate_operating_objective"]
     results = {
         "evaluation_revision": eval_revision,
         "training_partitions": ["train"],
@@ -1751,6 +1821,9 @@ def run_experiment(
         "elapsed_seconds": float(time.perf_counter() - started),
         "snapshot_max_id": int(pinned_max_id),
     }
+    if same_data is not None:
+        # The build scored on the same rows: autocollie needs no separate deployed-model scoring pass.
+        results["deployed_on_same_data"] = same_data["deployed_on_same_data"]
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
         runs_dir = output_dir / "runs"

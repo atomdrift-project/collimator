@@ -373,7 +373,10 @@ def _fit_shape(matrix, config):
     # Bound an additional 256-bin gradient/hessian workspace per feature/thread.
     threads = max(1, getattr(config, 'num_threads', None) or 8)
     histogram = matrix.shape[1] * 256 * 16 * threads / 2**30
-    return ('cv' if cv else 'single'), size / 2**30, histogram, (3.5 if cv else 2.5)
+    # A single fit holds its rows once, with 4-byte column indices (train._fit_rows), beside
+    # LightGBM's dataset and working memory: prod javascript, 54.5 GiB extracted, peaked at
+    # 97.5 GiB (1.8x) on 2026-12-12. It was 2.5 while the rows were also held unmasked.
+    return ('cv' if cv else 'single'), size / 2**30, histogram, (3.5 if cv else 2.0)
 
 
 # Learning the multiplier from measured peaks. Matrices below this size are

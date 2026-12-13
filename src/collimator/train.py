@@ -29,6 +29,7 @@ from sklearn.isotonic import IsotonicRegression
 from sklearn.model_selection import StratifiedKFold, train_test_split
 
 from .model import _shape_args, booster_device, create_classifier, predict_proba
+from . import keywords as _keywords
 from .fit_resources import budgeted_fit
 
 log = logging.getLogger(__name__)
@@ -44,21 +45,28 @@ MIN_EARLY_STOPPING_CLASS_SIZE = 30
 # instead of a full-matrix copy (see train()).
 _STD_VARIANCE_CHUNK = 50_000
 _HARD_NEGATIVE_CHUNK = 50_000
+# Rows copied at a time when a fit's rows are gathered from the extracted matrix.
+_FIT_ROWS_CHUNK = 200_000
+# A research hook that replaces keywords.select_for_fit is handed whole matrices, as before.
+_BUILTIN_SELECT_FOR_FIT = _keywords.select_for_fit
 
 
-def _sparse_feature_moments(X):
+def _sparse_feature_moments(X, rows=None):
     """Compute export statistics without a full scaled sparse-matrix copy.
 
     Both accumulations use float64; implicit zeros participate via the row
     denominator. Canonicalize duplicate entries before squaring, per block.
-    The caller's matrix is never mutated.
+    The caller's matrix is never mutated. ``rows`` restricts the statistics to
+    those rows of ``X``, in that order, without copying them all at once.
     """
     started = last_log = time.monotonic()
+    n_rows = X.shape[0] if rows is None else len(rows)
     sums = np.zeros(X.shape[1], dtype=np.float64)
     sumsq = np.zeros_like(sums)
-    log.info("feature statistics: %d rows, bounded blocks of %d rows", X.shape[0], _STD_VARIANCE_CHUNK)
-    for start in range(0, X.shape[0], _STD_VARIANCE_CHUNK):
-        block = X[start:start + _STD_VARIANCE_CHUNK].astype(np.float64, copy=True)
+    log.info("feature statistics: %d rows, bounded blocks of %d rows", n_rows, _STD_VARIANCE_CHUNK)
+    for start in range(0, n_rows, _STD_VARIANCE_CHUNK):
+        block = X[start:start + _STD_VARIANCE_CHUNK] if rows is None else X[rows[start:start + _STD_VARIANCE_CHUNK]]
+        block = block.astype(np.float64, copy=True)
         block.sum_duplicates()
         sums += np.asarray(block.sum(axis=0)).ravel()
         block.data **= 2
@@ -67,14 +75,113 @@ def _sparse_feature_moments(X):
         now = time.monotonic()
         if now - last_log >= 30:
             log.info("feature statistics: %d/%d rows, %.1fs elapsed",
-                     min(start + _STD_VARIANCE_CHUNK, X.shape[0]), X.shape[0], now - started)
+                     min(start + _STD_VARIANCE_CHUNK, n_rows), n_rows, now - started)
             last_log = now
-    means = sums / max(1, X.shape[0])
-    variance = sumsq / max(1, X.shape[0]) - means ** 2
+    means = sums / max(1, n_rows)
+    variance = sumsq / max(1, n_rows) - means ** 2
     stds = np.sqrt(np.maximum(variance, 0)).astype(np.float32)
     stds[stds < 1e-7] = 1.0
     log.info("feature statistics complete: %.1fs elapsed", time.monotonic() - started)
     return means.astype(np.float32), stds
+
+def _keyword_columns(X, rows, labels, feature_names):
+    """``keywords.select_for_fit``'s column choice for rows ``rows`` of ``X``: ``(keep, stats)``.
+
+    Counted a block of rows at a time, so the fit's rows never exist as one
+    unmasked copy. The supports are sums of the same per-row indicators, so
+    the choice equals the whole-matrix one. ``keep`` is None if nothing is masked.
+    """
+    settings = _keywords.settings_from_env()
+    supervised = {source: cfg for source, cfg in settings.items() if cfg["selection"] == "balanced_mi"}
+    if not supervised:
+        return None, {}
+    if feature_names is None:
+        raise ValueError("class-aware keyword selection requires feature names")
+    if len(feature_names) != X.shape[1] or len(labels) != len(rows):
+        raise ValueError("keyword selection matrix/label/layout mismatch")
+    labels = np.asarray(labels)
+    if not np.isin(labels, [0, 1]).all():
+        raise ValueError("keyword selection requires binary labels")
+    groups = {}
+    for source in supervised:
+        columns = np.array([i for i, name in enumerate(feature_names) if name.startswith(source + ":")], dtype=int)
+        if len(columns):
+            groups[source] = columns
+    counts = {source: [np.zeros(len(columns), dtype=np.int64) for _ in (0, 1)] for source, columns in groups.items()}
+    if groups:
+        for start in range(0, len(rows), _FIT_ROWS_CHUNK):
+            block = X[rows[start:start + _FIT_ROWS_CHUNK]]
+            block_labels = labels[start:start + _FIT_ROWS_CHUNK]
+            for source, columns in groups.items():
+                present = block[:, columns] != 0
+                for label in (0, 1):
+                    counts[source][label] += np.asarray(present[block_labels == label].sum(axis=0)).ravel()
+    totals = [int(np.sum(labels == label)) for label in (0, 1)]
+    keep = np.ones(X.shape[1], dtype=bool)
+    stats = {}
+    for source, columns in groups.items():
+        cfg = supervised[source]
+        support = counts[source][0] + counts[source][1]
+        fallback = min(totals) == 0
+        score = support if fallback else _keywords.balanced_information(
+            counts[source][1], counts[source][0], totals[1], totals[0])
+        eligible = np.flatnonzero(support >= cfg["min_freq"])
+        ranked = sorted(eligible, key=lambda i: (-float(score[i]), feature_names[columns[i]]))
+        selected = columns[ranked[:cfg["vocab_max"]]]
+        keep[columns] = False
+        keep[selected] = True
+        stats[source] = dict(**cfg, candidates=len(columns), eligible=len(eligible), selected=len(selected),
+                             fitting_goodware=totals[0], fitting_malware=totals[1],
+                             fallback="frequency_single_class" if fallback else None)
+    return (None if keep.all() else keep), stats
+
+
+def _fit_rows(X, rows, keep=None):
+    """Rows ``rows`` of CSR ``X`` as the single in-memory copy a fit trains on.
+
+    ``X[rows]`` followed by ``keywords.select_for_fit`` holds the rows twice
+    (three times while scipy rebuilds the masked copy), and past 2^31 stored
+    values every copy carries 8-byte column indices that LightGBM narrows to 4
+    in yet another copy. Here each block of rows is read from the (usually
+    disk-backed) matrix, masked, and written once with 4-byte column indices:
+    prod javascript, 54 GiB extracted, fitted in 98 GiB instead of ~150.
+
+    With ``keep`` the result holds what ``X[rows].multiply(keep).tocsr()`` plus
+    ``eliminate_zeros()`` holds; without it, the rows as stored. Past 2^31
+    values the row pointers stay 8 bytes beside 4-byte indices, which LightGBM
+    reads but scipy arithmetic does not expect: pass the result to the model,
+    and slice ``X`` itself for anything else.
+    """
+    def kept(block):
+        if keep is None:
+            return None
+        block.sum_duplicates()
+        return keep[block.indices] & (block.data != 0)
+
+    lengths = np.zeros(len(rows), dtype=np.int64)
+    if keep is None:
+        lengths[:] = np.diff(X.indptr)[rows]
+    else:
+        for start in range(0, len(rows), _FIT_ROWS_CHUNK):
+            block = X[rows[start:start + _FIT_ROWS_CHUNK]]
+            taken = np.concatenate(([0], np.cumsum(kept(block), dtype=np.int64)))
+            lengths[start:start + block.shape[0]] = taken[block.indptr[1:]] - taken[block.indptr[:-1]]
+    indptr = np.concatenate(([0], np.cumsum(lengths, dtype=np.int64)))
+    total = int(indptr[-1])
+    limit = np.iinfo(np.int32).max
+    data = np.empty(total, dtype=X.dtype)
+    indices = np.empty(total, dtype=np.int32 if X.shape[1] <= limit else np.int64)
+    for start in range(0, len(rows), _FIT_ROWS_CHUNK):
+        block = X[rows[start:start + _FIT_ROWS_CHUNK]]
+        chosen = kept(block)
+        low, high = indptr[start], indptr[start + block.shape[0]]
+        data[low:high] = block.data if chosen is None else block.data[chosen]
+        indices[low:high] = block.indices if chosen is None else block.indices[chosen]
+    out = sp.csr_matrix((len(rows), X.shape[1]), dtype=X.dtype)
+    out.data, out.indices = data, indices
+    out.indptr = indptr.astype(indices.dtype) if total <= limit else indptr
+    return out
+
 
 # Fraction of non-test training data reserved for calibration/evaluation.
 HOLDOUT_FRACTION = 0.10
@@ -117,6 +224,13 @@ class TrainConfig:
     boosting_type: str = "gbdt"
     # LightGBM-only: random splits instead of greedy.  Ignored by XGBoost.
     extra_trees: bool = False
+    # LightGBM-only: the validation metric early stopping watches, and the trees every fit keeps before it
+    # may stop. Average precision ranks, and on an easy filetype it saturates within a few trees, freezing a
+    # model whose scores have barely left the prior (2026-12-11: ruby kept 23-65 of 250 trees, rtf 2-3, and
+    # its malware never scored above -0.28, so one shared default shift silenced the whole filetype). The
+    # specialist suite stops on binary_logloss, which keeps rewarding confidence, after at least 100 trees.
+    early_stopping_metric: str = "average_precision"
+    min_boost_rounds: int = 0
     # Maximum CPU threads to use per training. ``None`` = let LightGBM use
     # every core (n_jobs=-1, the historical behavior). Set this when running
     # multiple trainings concurrently (the specialist suite at
@@ -318,8 +432,12 @@ def _compute_hard_negative_weights(
     *,
     fraction: float,
     weight: float,
+    rows: np.ndarray | None = None,
 ) -> np.ndarray | None:
-    """Upweight top-scoring benign samples inside the current training split."""
+    """Upweight top-scoring benign samples inside the current training split.
+
+    With ``rows``, the split is those rows of ``X_train`` (``y_train`` is already theirs).
+    """
     if fraction <= 0.0 or weight <= 1.0:
         return None
     benign_idx = np.where(y_train == 0)[0]
@@ -331,7 +449,8 @@ def _compute_hard_negative_weights(
     benign_scores = np.empty(len(benign_idx), dtype=np.float64)
     for start in range(0, len(benign_idx), _HARD_NEGATIVE_CHUNK):
         stop = min(start + _HARD_NEGATIVE_CHUNK, len(benign_idx))
-        benign_scores[start:stop] = predict_proba(model, X_train[benign_idx[start:stop]])
+        chunk = benign_idx[start:stop] if rows is None else rows[benign_idx[start:stop]]
+        benign_scores[start:stop] = predict_proba(model, X_train[chunk])
     top_local = benign_idx[np.argsort(benign_scores)[-n_hard:]]
     sample_weight = np.ones(len(y_train), dtype=np.float32)
     sample_weight[top_local] = float(weight)
@@ -370,6 +489,32 @@ def _merge_sample_weights(
     return (base_weight * extra_weight).astype(np.float32, copy=False)
 
 
+def _floored_early_stopping(stopping_rounds: int, min_rounds: int):
+    """LightGBM early stopping on the last validation set's first metric that never keeps fewer than
+    ``min_rounds`` trees: the best iteration is chosen among iterations from ``min_rounds`` on."""
+    import lightgbm as lgb  # noqa: PLC0415
+
+    state: dict[str, Any] = {"best": None, "iteration": -1, "results": None}
+
+    def _callback(env) -> None:
+        results = [r for r in env.evaluation_result_list or [] if r[0] != "training"]
+        if not results:
+            return
+        first = results[0][1]
+        _, _, score, higher_better = [r for r in results if r[1] == first][-1][:4]
+        if env.iteration + 1 >= min_rounds:
+            best = state["best"]
+            if best is None or (score > best if higher_better else score < best):
+                state.update(best=score, iteration=env.iteration, results=env.evaluation_result_list)
+            elif env.iteration - state["iteration"] >= stopping_rounds:
+                raise lgb.callback.EarlyStopException(state["iteration"], state["results"])
+        if env.iteration == env.end_iteration - 1 and state["best"] is not None:
+            raise lgb.callback.EarlyStopException(state["iteration"], state["results"])
+
+    _callback.order = 30  # type: ignore[attr-defined]  # where lgb.early_stopping runs
+    return _callback
+
+
 @timed('training.fit')
 def _fit_model(
     model: Any,
@@ -380,9 +525,13 @@ def _fit_model(
     eval_set: list[tuple[np.ndarray | sp.spmatrix, np.ndarray]] | None = None,
     early_stopping_rounds: int | None = None,
     keyword_feature_names: list[str] | None = None,
+    keyword_selection: dict | None = None,
 ) -> None:
-    from .keywords import select_for_fit
-    X, keyword_stats = select_for_fit(X, y, keyword_feature_names)
+    """Fit ``model``. ``keyword_selection`` says ``X`` is already masked, and carries the statistics."""
+    if keyword_selection is None:
+        X, keyword_stats = _keywords.select_for_fit(X, y, keyword_feature_names)
+    else:
+        keyword_stats = keyword_selection
     model._keyword_selection_stats = keyword_stats
     if keyword_stats:
         log.info("keyword selection on fitting rows only: %s", keyword_stats)
@@ -405,7 +554,9 @@ def _fit_model(
         callbacks = []
         if eval_set and early_stopping_rounds:
             import lightgbm as lgb  # noqa: PLC0415
-            callbacks.append(lgb.early_stopping(early_stopping_rounds, first_metric_only=True, verbose=False))
+            floor = int(getattr(model, "_min_boost_rounds", 0) or 0)
+            callbacks.append(_floored_early_stopping(early_stopping_rounds, floor) if floor > 0 else
+                             lgb.early_stopping(early_stopping_rounds, first_metric_only=True, verbose=False))
         validation = {}
         if eval_set:
             # LightGBM 4.7 renamed validation inputs. Keep the 4.0+ versions
@@ -518,6 +669,10 @@ def train(
 
     # --- Holdout split ---
     n_min_class = min(n_malware, n_benign)
+    # Rows of X the fit trains on when they were gathered as one lean copy (_fit_rows);
+    # None when X_tv is an ordinary matrix.
+    tv_rows = None
+    keyword_selection = None
     if config.holdout_fraction <= 0.0:
         # No holdout requested — use all data for training; CV drives threshold.
         X_tv, y_tv = X, y
@@ -530,7 +685,15 @@ def train(
             stratify=y,
             random_state=config.seed,
         )
-        X_tv, y_tv = X[tv_idx], y[tv_idx]
+        if (sp.issparse(X) and X.format == "csr" and config.n_folds < 2
+                and _keywords.select_for_fit is _BUILTIN_SELECT_FOR_FIT):
+            # No cross-validation slices X_tv, so it only feeds the model: hold it once, already masked.
+            tv_rows, y_tv = tv_idx, y[tv_idx]
+            keyword_keep, keyword_selection = _keyword_columns(X, tv_rows, y_tv, feature_names)
+            X_tv = _fit_rows(X, tv_rows, keyword_keep)
+            del keyword_keep
+        else:
+            X_tv, y_tv = X[tv_idx], y[tv_idx]
         X_holdout, y_holdout = X[holdout_idx], y[holdout_idx]
         file_types_tv = np.asarray(sample_file_types, dtype=object)[tv_idx] if sample_file_types is not None else None
         log.info(
@@ -554,7 +717,12 @@ def train(
     # features directly (no dense copy needed). We still compute mean/std and
     # export them so the Rust inference pipeline can apply standardization if
     # the model was trained that way — but for v13+ we skip it.
-    if sp.issparse(X_tv):
+    if tv_rows is not None:
+        feature_means, feature_stds = _sparse_feature_moments(X, tv_rows)
+        # What the unmasked rows hold: thread and device choices must not move with the mask.
+        tv_shape = {"n_rows": len(tv_rows), "n_features": int(X.shape[1]),
+                    "nnz": int(np.diff(X.indptr)[tv_rows].sum())}
+    elif sp.issparse(X_tv):
         feature_means, feature_stds = _sparse_feature_moments(X_tv)
     else:
         feature_means = X_tv.mean(axis=0).astype(np.float32)
@@ -619,6 +787,8 @@ def train(
                 max_delta_step=config.max_delta_step,
                 boosting_type=config.boosting_type,
                 extra_trees=config.extra_trees,
+                early_stopping_metric=config.early_stopping_metric,
+                min_boost_rounds=config.min_boost_rounds,
                 num_threads=config.num_threads,
             )
             with warnings.catch_warnings():
@@ -664,6 +834,8 @@ def train(
                         max_delta_step=config.max_delta_step,
                         boosting_type=config.boosting_type,
                         extra_trees=config.extra_trees,
+                        early_stopping_metric=config.early_stopping_metric,
+                        min_boost_rounds=config.min_boost_rounds,
                         num_threads=config.num_threads,
                     )
                     _fit_model(
@@ -713,7 +885,7 @@ def train(
         n_benign=n_tv_benign,
         n_malware=n_tv_malware,
         device=config.device,
-        **_shape_args(X_tv),
+        **(tv_shape if tv_rows is not None else _shape_args(X_tv)),
         random_state=config.seed,
         n_estimators=config.n_estimators,
         max_depth=config.max_depth,
@@ -733,6 +905,8 @@ def train(
         max_delta_step=config.max_delta_step,
         boosting_type=config.boosting_type,
         extra_trees=config.extra_trees,
+        early_stopping_metric=config.early_stopping_metric,
+        min_boost_rounds=config.min_boost_rounds,
         num_threads=config.num_threads,
         )
     final_base_weight = _compute_benign_filetype_weights(
@@ -765,22 +939,25 @@ def train(
                 X_tv, y_tv,
                 sample_weight=final_base_weight,
                 keyword_feature_names=feature_names,
+                keyword_selection=keyword_selection,
                 eval_set=[(X_calib, y_calib)],
                 early_stopping_rounds=config.early_stopping_rounds,
             )
+            # Lean rows are masked and model-only; score the same rows as stored in X.
             hard_negative_weight = _compute_hard_negative_weights(
                 final_model,
-                X_tv,
+                X_tv if tv_rows is None else X,
                 y_tv,
                 fraction=config.hard_negative_fraction,
                 weight=config.hard_negative_weight,
+                rows=tv_rows,
             )
             sample_weight = _merge_sample_weights(final_base_weight, hard_negative_weight)
             final_model = create_classifier(
                 n_benign=n_tv_benign,
                 n_malware=n_tv_malware,
                 device=config.device,
-                **_shape_args(X_tv),
+                **(tv_shape if tv_rows is not None else _shape_args(X_tv)),
                 random_state=config.seed,
                 n_estimators=config.n_estimators,
                 max_depth=config.max_depth,
@@ -800,6 +977,8 @@ def train(
                 max_delta_step=config.max_delta_step,
                 boosting_type=config.boosting_type,
                 extra_trees=config.extra_trees,
+                early_stopping_metric=config.early_stopping_metric,
+                min_boost_rounds=config.min_boost_rounds,
                 num_threads=config.num_threads,
             )
             _fit_model(
@@ -807,6 +986,7 @@ def train(
                 X_tv, y_tv,
                 sample_weight=sample_weight,
                 keyword_feature_names=feature_names,
+                keyword_selection=keyword_selection,
                 eval_set=[(X_calib, y_calib)],
                 early_stopping_rounds=config.early_stopping_rounds,
             )
@@ -816,6 +996,7 @@ def train(
                 X_tv, y_tv,
                 sample_weight=final_base_weight,
                 keyword_feature_names=feature_names,
+                keyword_selection=keyword_selection,
                 eval_set=[(X_calib, y_calib)],
                 early_stopping_rounds=config.early_stopping_rounds,
             )

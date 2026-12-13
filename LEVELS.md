@@ -59,8 +59,8 @@ when float32 probabilities would round to 1.
 
 ## What models optimize: the tail band
 
-Training, autocollie and the publish gate share one objective (`src/collimator/tail.py`): **recall averaged
-over FPR 100, 250, 500 and 1000**. A single strict budget is sensitive to individual files, so the band
+Training and autocollie share one objective (`src/collimator/tail.py`): **recall averaged over FPR 100, 250,
+500 and 1000**. The publish gate judges the bundle's chosen default instead (see Gates). A single strict budget is sensitive to individual files, so the band
 averages four nested operating points. On one file type's holdout a budget allows
 `floor(FPR × benign / 100M)` benign files above the cut. Malware tied with the cut does not count.
 
@@ -74,12 +74,14 @@ averages four nested operating points. On one file type's holdout a budget allow
 
 ## Gates
 
-- **Publish gate** (`scripts/check_azoth_regression.py`): judges pooled test recall across the band
-  (FPR 100/250/500/1000) and checks the guards: recall at FPR 2500 and 10000 must not fall by more than 0.2pp.
-  FPs must stay within noise of the deployed bundle's, and the ladder's dev estimate at the default must sit
-  within 0.8–1.25 times its target. A stricter bundle may pass at matched FP counts. The gate verifies that
-  the locked-test report matches the served FPR curve. The first bundle under this definition changes level
-  meaning and ships only with a reviewed `AZOTH_ALLOW_REGRESSION=1`.
+- **Publish gate** (`scripts/check_azoth_regression.py`): judges each bundle's chosen default on its own
+  locked test partition. The staged default's FPs per 100M must not exceed the deployed default's beyond Poisson
+  noise (the deployed rate rescaled to the staged benign count, plus two standard deviations). Its recall must
+  not fall by more than two standard errors (`--max-recall-loss` widens that), unless the FP rate improved beyond
+  noise: then recall may fall to a floor of 77% (`--min-recall`). The ladder's dev estimate at the
+  default must sit within 0.8–1.25 times its target. Recall at every documented FPR (the reference set plus the
+  presets, as in the table above) is printed with its change from the deployed bundle, for context only. The gate
+  verifies that the locked-test report matches the served FPR curve.
 - **FP-count gate** (`AZOTH_BUDGET_GATE_ARGS=--fail-on-budget`, opt-in): checks served decisions at the
   bundle's default FPR, including fallback and benign-only file types. An exact FPR override is available to
   the gate. The gate checks observed counts against empirical allowances, not the population FPR itself.

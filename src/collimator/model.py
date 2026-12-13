@@ -167,6 +167,8 @@ def create_classifier(
     boosting_type: str = "gbdt",
     extra_trees: bool = False,
     num_threads: int | None = None,
+    early_stopping_metric: str = "average_precision",
+    min_boost_rounds: int = 0,
 ) -> Any:
     """Create a classifier with defaults tuned for malware detection.
 
@@ -225,9 +227,9 @@ def create_classifier(
             log.info("small LightGBM fit: limiting threads from %s to 4 (%d rows, %d entries)",
                      "all" if threads == -1 else threads, n_rows, entries)
             threads = 4
-        return lgb.LGBMClassifier(
+        classifier = lgb.LGBMClassifier(
             objective="binary",
-            metric="average_precision",
+            metric=early_stopping_metric,
             boosting_type=boosting_type,
             extra_trees=bool(extra_trees),
             n_estimators=n_estimators,
@@ -251,6 +253,8 @@ def create_classifier(
             verbosity=-1,
             **device_params,
         )
+        classifier._min_boost_rounds = min_boost_rounds  # read by train._fit_model's early stopping
+        return classifier
     if learner != "litmus-xg":
         raise ValueError(f"unsupported learner: {learner}")
     if device is None:

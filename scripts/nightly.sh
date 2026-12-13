@@ -255,9 +255,17 @@ if [ "$mode" = autocollie ]; then
   fi
   wait_for_azoth_memory "${AZOTH_SINGLE_MIN_AVAILABLE_GB:-96}" || exit 1
   passes="${NIGHTLY_PASSES:-0}"
-  echo "== autocollie sweep (every route, $experiments experiment(s) each," \
+  # NIGHTLY_LOW_HANGING_FRUIT=1: each pass runs only the routes with the most malware to win per hour
+  # (autocollie --low-hanging-fruit) instead of every route in random order.
+  order=(SHUFFLE_ROUTES=1)
+  scope="every route"
+  if [[ ${NIGHTLY_LOW_HANGING_FRUIT:-0} == 1 ]]; then
+    order=(LOW_HANGING_FRUIT=1)
+    scope="low-hanging fruit"
+  fi
+  echo "== autocollie sweep ($scope, $experiments experiment(s) each," \
        "$([ "$passes" = 0 ] && echo 'looping until preempted' || echo "$passes pass(es)")) =="
-  make autocollie SHUFFLE_ROUTES=1 PASSES="$passes" \
+  make autocollie "${order[@]}" PASSES="$passes" \
     EXPERIMENTS="$experiments" || rc=1
   exit "$rc"
 fi
@@ -266,6 +274,17 @@ fi
 # Take the box back from the sweep before touching anything. `stop` is a
 # no-op-and-exit-0 when the unit is already inactive; it only fails when the
 # unit isn't installed or there's no user manager, which is survivable.
+# Report the last sweep's health: a sweep whose cycles all fail is broken, not idle (2026-12-06..11).
+if [ -f out/nightly/latest-sweep.log ]; then
+  cycles=$(grep -c 'cycle start' out/nightly/latest-sweep.log || true)
+  failed=$(grep -c 'route cycle failed' out/nightly/latest-sweep.log || true)
+  if (( cycles >= 5 && failed * 10 >= cycles * 9 )); then
+    echo "WARNING: last autocollie sweep failed $failed of $cycles route cycles — it is not tuning anything:"
+    grep 'route cycle failed' out/nightly/latest-sweep.log | tail -1 | sed 's/^/  /'
+  else
+    echo "last autocollie sweep: $failed of $cycles route cycles failed"
+  fi
+fi
 echo "== preempt sweep =="
 if systemctl --user stop "$SWEEP_UNIT" 2>/dev/null; then
   echo "stopped $SWEEP_UNIT (whole cgroup, incl. any in-flight experiment)."
@@ -395,6 +414,23 @@ else
       sed 's/^/  /' out/models/azoth-last-built/info
     fi
   fi
+fi
+
+# Hopper's leverage queue: the files whose triage most moves the default FPR of the
+# build just made, ranked from the ladder's cross-fitted margins and posted to hopper
+# (replacing its ranking). Runs whether or not the build deployed: the labels feed the
+# next train. Never fatal. NIGHTLY_LEVERAGE_FEED=0 skips it.
+if [[ ${NIGHTLY_LEVERAGE_FEED:-1} == 1 ]]; then
+  echo "== leverage feed to hopper =="
+  make leverage-feed || echo "nightly($mode): leverage feed failed — continuing."
+fi
+
+# Autocollie's route cohorts: each route's dev rows with this build's scores and the false positives the
+# shipped decision spends on it at the default and the next stricter rung. Screens are judged on them, so
+# they follow the build just made. Never fatal. NIGHTLY_COHORTS=0 skips it.
+if [[ ${NIGHTLY_COHORTS:-1} == 1 ]]; then
+  echo "== autocollie cohorts =="
+  make autocollie-cohorts || echo "nightly($mode): autocollie cohorts failed — screens keep the previous ones."
 fi
 
 if (( rc == 0 )); then

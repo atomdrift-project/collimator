@@ -31,18 +31,18 @@
   },
   "feature_env": {
     "COLLIMATOR_AIR_GAP_SIGNAL": "1",
-    "COLLIMATOR_ALLOWED_FEATURES_FILE": "src/collimator/data/azoth_allowed_features_importance10k.json",
+    "COLLIMATOR_ALLOWED_FEATURES_FILE": "",
     "COLLIMATOR_ANACHRONISTIC_INJECTION": "",
     "COLLIMATOR_ATTACK_CODE_NGRAMS": "1",
     "COLLIMATOR_ATTACK_FEATURES": "1",
     "COLLIMATOR_ATTACK_NGRAMS": "0",
     "COLLIMATOR_BIGRAM_MAX": "5000",
-    "COLLIMATOR_BIGRAM_MIN_FREQ": "1000",
+    "COLLIMATOR_BIGRAM_MIN_FREQ": "50",
     "COLLIMATOR_BLINDFOLD": "1",
     "COLLIMATOR_CODE_ENTROPY_SPIKE": "",
     "COLLIMATOR_CONFIDENCE_WEIGHTED_NGRAMS": "0",
     "COLLIMATOR_CRIT_CATEGORY_NGRAMS": "1",
-    "COLLIMATOR_DISABLE_FEATURE_GROUPS": "clusters,kv,symbols,textenc",
+    "COLLIMATOR_DISABLE_FEATURE_GROUPS": "clusters,kv,symbols",
     "COLLIMATOR_DOCUMENT_OBFUSCATION_FEATURES": "0",
     "COLLIMATOR_EMBER_LITE_FEATURES": "0",
     "COLLIMATOR_EXTENDED_METRICS": "1",
@@ -139,6 +139,18 @@
       "roc_auc": 0.9771181633015734,
       "route": "filetypes/go",
       "updated_at": "2026-07-13T02:31:06.005269148Z"
+    },
+    "tuning": {
+      "date": "2026-12-11",
+      "features": {
+        "variant": "out/experiments/tune-eco-f/azoth",
+        "previous": {
+          "COLLIMATOR_ALLOWED_FEATURES_FILE": "src/collimator/data/azoth_allowed_features_importance10k.json",
+          "COLLIMATOR_BIGRAM_MIN_FREQ": "1000",
+          "COLLIMATOR_DISABLE_FEATURE_GROUPS": "clusters,kv,symbols,textenc"
+        },
+        "evidence": "dev recall at 0 FP (scored subset) 37.2% -> 78.6%, AP 0.929 -> 0.995; on go projects absent from training 3.6% -> ~65%; test untouched"
+      }
     }
   }
 }

@@ -41,7 +41,7 @@
     "COLLIMATOR_ATTACK_FEATURES": "1",
     "COLLIMATOR_ATTACK_NGRAMS": "0",
     "COLLIMATOR_BIGRAM_MAX": "5000",
-    "COLLIMATOR_BIGRAM_MIN_FREQ": "1000",
+    "COLLIMATOR_BIGRAM_MIN_FREQ": "50",
     "COLLIMATOR_BLINDFOLD": "1",
     "COLLIMATOR_CODE_ENTROPY_SPIKE": "",
     "COLLIMATOR_CONFIDENCE_WEIGHTED_NGRAMS": "0",
@@ -124,7 +124,8 @@
     "COLLIMATOR_CONTEXT_KEYWORD_VOCAB_MAX": "5000",
     "COLLIMATOR_CONTEXT_KEYWORD_MIN_FREQ": "2",
     "COLLIMATOR_CONTEXT_KEYWORD_SELECTION": "frequency",
-    "COLLIMATOR_ARCHIVE_MEMBER_CONTEXT": "1"
+    "COLLIMATOR_ARCHIVE_MEMBER_CONTEXT": "1",
+    "COLLIMATOR_ALLOWED_FEATURES_FILE": ""
   },
   "min_malware_training_score": 4,
   "provenance": {
@@ -144,6 +145,18 @@
           "source": "verified_research_installation",
           "model_revision": "90de00fde50080ba633355020da61b747b708dd207001a4f19baf526b87f56d6"
         }
+      }
+    },
+    "tuning": {
+      "date": "2026-12-11",
+      "features": {
+        "variant": "out/experiments/tune-eco3a-f/azoth",
+        "previous": {
+          "COLLIMATOR_ALLOWED_FEATURES_FILE": "unset (suite default importance10k allowlist)",
+          "COLLIMATOR_BIGRAM_MIN_FREQ": "1000",
+          "COLLIMATOR_DISABLE_FEATURE_GROUPS": "clusters,kv,symbols"
+        },
+        "evidence": "dev recall at the route own 0-FP budget (scored subset) 44.2% -> 54.5%, @1FP 52.0 -> 54.8, @10FP 79.8 -> 81.5, AP 0.950 -> 0.952; test untouched"
       }
     }
   },

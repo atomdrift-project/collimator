@@ -450,7 +450,9 @@ def _eligible_filetypes(
     min_score: int | None,
     min_bad: int,
     min_good: int,
+    file_types: tuple[str, ...] | None = None,
 ) -> list[dict[str, Any]]:
+    """Every file type that clears the support gates; ``file_types`` (stored spellings) narrows the pass."""
     # Group raw rows by canonical route label so both compressed archive
     # variants (tar.gz, tar.bz2, tar.xz, … → tar) AND historical spellings
     # (python-bytecode → python_bytecode, xlsx → ooxml) merge onto one route
@@ -460,7 +462,8 @@ def _eligible_filetypes(
     # and a row stored as `xlsx` trains the same `ooxml` specialist scan routes
     # OOXML files to at scan time.
     grouped: dict[str, dict[str, Any]] = {}
-    for row in data.stream_corpus(db_path, max_id=max_id, min_score=min_score, scores="none"):
+    for row in data.stream_corpus(db_path, max_id=max_id, min_score=min_score, scores="none",
+                                  file_types=file_types):
         normalized = data.route_filetype(row.file_type)
         if not normalized:
             continue
@@ -1014,6 +1017,7 @@ def _coerce_train_override(field_name: str, raw: str) -> Any:
         "threshold_fpr_target",
         "hard_negative_fraction",
         "hard_negative_weight",
+        "scale_pos_weight_mult",
         "max_delta_step",
     }
     json_fields = {"monotone_constraints", "benign_filetype_weights"}
@@ -1047,6 +1051,27 @@ def _parse_train_overrides(values: list[str]) -> dict[str, dict[str, Any]]:
             )
         out.setdefault(route, {})[key] = _coerce_train_override(key, raw)
     return out
+
+
+def _explicit_overrides_win(
+    targets: list[dict[str, Any]],
+    overrides: dict[str, dict[str, Any]],
+    explicit: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Restate explicit (CLI) overrides under each target's prefixed key, so they beat every other layer.
+
+    Lookups apply the bare name first and the prefixed key last. An operator's ``perl:x=1`` sat under the
+    bare name, so an autocollie-best pick under ``filetypes/perl`` silently replaced it (2026-12-11: a tuning
+    sweep's n_estimators and hard-negative settings never reached perl, ruby or static-lib).
+    """
+    merged = {route: dict(fields) for route, fields in overrides.items()}
+    for target in targets:
+        bare, prefixed = _target_override_keys(target)
+        if bare in explicit or prefixed in explicit:
+            fields = merged.setdefault(prefixed, {})
+            fields.update(explicit.get(bare, {}))
+            fields.update(explicit.get(prefixed, {}))
+    return merged
 
 
 def _target_override_keys(target: dict[str, Any]) -> tuple[str, ...]:
@@ -1610,22 +1635,49 @@ def _finished_since(output_dir: Path, general_spec_path: Path) -> bool:
 _DISCOVERY_THREADS = 6
 
 
+def _full_filetype_pass_cached(db_path: Path | str, max_id: int) -> bool:
+    """Whether the pass cache holds the unfiltered file-type pass _eligible_filetypes asks for at this pin."""
+    directory = os.getenv(data.CORPUS_PASS_CACHE_ENV, "").strip()
+    if not directory or max_id <= 0:
+        return False
+    # The arguments stream_corpus keys that pass by (tests/test_specialist_discovery.py checks they agree).
+    arguments = dict(max_id=max_id, file_types=None, min_score=None, max_score=None, scores="none",
+                     path_substr=None, with_path=False, limit=0, percent=None, ordered=True, partitions=None)
+    return (Path(directory) / f"corpus-{data._pass_cache_key(db_path, arguments)}.npz").is_file()
+
+
 def _targets(args: argparse.Namespace) -> list[dict[str, Any]]:
     filegroups = dict(DEPLOYMENT_GROUPS)
     filegroups.update({route.split("/", 1)[1]: filetypes
                        for route, filetypes in scoped_filegroup_filetypes().items()})
+    # --only narrows discovery itself: a targeted retrain counts just its own groups and streams just its
+    # own file types' spellings (one canonical type's counts never depend on another's), instead of
+    # paying the ~25-minute pass over every file type a full run needs.
+    # A narrowed pass is one serial cursor, though, while the full pass fans out over parallel fetchers: for
+    # the big types (javascript, text, python) narrowing took over 90 minutes where the full pass takes 25. So
+    # when the pass cache already holds this pin's full pass (any nightly leaves it behind), read that and keep
+    # the requested types; the final selection below drops the rest.
+    requested = set(args.only or ())
+    filetype_spellings: tuple[str, ...] | None = None
+    if requested:
+        filetype_spellings = data.expand_route_filetypes(tuple(sorted(requested - filegroups.keys())))
+        filegroups = {name: fts for name, fts in filegroups.items() if name in requested}
+        if filetype_spellings and _full_filetype_pass_cached(args.db, args.max_id):
+            LOG.info("discovery: reading the cached full file-type pass for max_id=%d", args.max_id)
+            filetype_spellings = None
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=max(1, int(os.environ.get("AZOTH_DISCOVERY_THREADS", _DISCOVERY_THREADS))),
         thread_name_prefix="discovery",
     ) as pool:
         # The longest pass goes first so it overlaps everything else.
         filetypes_future = pool.submit(
-            lambda: list(_eligible_filetypes(
+            lambda: [] if filetype_spellings == () else list(_eligible_filetypes(
                 args.db,
                 max_id=args.max_id,
                 min_score=None,
                 min_bad=args.min_bad,
                 min_good=args.min_good,
+                **({"file_types": filetype_spellings} if filetype_spellings is not None else {}),
             )),
         )
         count_futures = {
@@ -1671,8 +1723,7 @@ def _targets(args: argparse.Namespace) -> list[dict[str, Any]]:
             for row in filetypes_future.result()
         ]
     selected = groups + filetypes
-    if args.only:
-        requested = set(args.only)
+    if requested:
         selected = [target for target in selected if target["name"] in requested]
     return selected
 
@@ -2058,6 +2109,10 @@ def main() -> int:
         help="Malware training cutoff for routes without a selected autocollie value.",
     )
     parser.add_argument("--min-good", type=int, default=50)
+    parser.add_argument("--early-stopping-metric", default="binary_logloss",
+                        help="LightGBM metric early stopping watches (TrainConfig.early_stopping_metric)")
+    parser.add_argument("--min-boost-rounds", type=int, default=100,
+                        help="trees every fit keeps before early stopping may stop it")
     parser.add_argument("--only", action="append", default=[])
     parser.add_argument("--mask-spec", action="append", default=[])
     parser.add_argument(
@@ -2245,6 +2300,8 @@ def main() -> int:
                         _merge_route_overrides(accepted_train, train_overrides))
     feature_envs = _merge_route_overrides(_parse_feature_envs(args.feature_env),
                       _merge_route_overrides(accepted_env, feature_envs))
+    train_overrides = _explicit_overrides_win(targets, train_overrides, explicit_train)
+    feature_envs = _explicit_overrides_win(targets, feature_envs, explicit_env)
 
     # Small-route defaults for COLLIMATOR_MIN_SAMPLE_SCORE.
     #
@@ -2350,6 +2407,9 @@ def main() -> int:
         hard_negative_weight=args.hard_negative_weight,
         beta=1.25,
         num_threads=lgbm_threads,
+        # Stop on log-loss after at least 100 trees, not on saturating average precision (TrainConfig).
+        early_stopping_metric=args.early_stopping_metric,
+        min_boost_rounds=args.min_boost_rounds,
     )
     args.output_root.mkdir(parents=True, exist_ok=True)
     results: list[dict[str, Any]] = [

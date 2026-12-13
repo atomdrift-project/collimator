@@ -1,51 +1,39 @@
 #!/usr/bin/env python3
-"""Publish gate: ship the staged bundle when it is better overall across the tail band.
+"""Publish gate: ship the staged bundle when its chosen default beats the deployed one's.
 
-Reads ``route_policy_eval_oof.json`` from the staged bundle and from the
-bundle currently deployed — each bundle's deployed ensemble scored on the
-locked test partition — and pools it across every filetype:
+Each bundle chooses its own default FPR (``default_level`` in its locked-test
+report, ``route_policy_eval_oof.json``). The gate compares what each default
+actually delivers on that bundle's locked test partition, pooled across every
+filetype:
 
-    recall(L) = sum(tp at L) / malware      fp(L) = sum(fp at L)
+    FP/100M = sum(fp at default) / benign      recall = sum(tp at default) / malware
 
-The judged FPRs (``--levels``) are 100/250/500/1000 false positives per 100
-million files, the same tail band training and Autocollie optimize. The bundle
-chooses its own default. The strictest settings are too noisy to judge. The rule:
+  * no more false positives: the staged default's FPs stay within noise of the
+    deployed default's, rescaled to the staged benign population (two standard
+    deviations of Poisson noise on that expected count), and
+  * recall either held or traded: the staged default's recall does not fall by
+    more than two standard errors of the difference of the two proportions
+    (plus ``--max-recall-loss``, 0 by default), or, when the FP rate improved
+    beyond noise, it stays at or above ``--min-recall`` (77%), and
+  * honest: the ladder's dev estimate at the default level sits within
+    ``--default-range`` (0.8-1.25 times) of its label, when a ladder is shipped.
 
-  * better:   at least one band level's recall rises by more than
-              ``--min-gain`` (0.1pp), or all rise by at least 0.02pp
-              with a combined rise of at least 0.06pp, and
-  * no worse: no band level falls by more than ``--max-loss`` (0.2pp), and
-              neither guard level (``--guards``, 2500 and 10000) does, and
-  * honest:   FPs at each band and guard level stay within noise of the
-              deployed bundle's, so recall was not bought with false positives,
-              and the ladder's dev estimate at the default level sits within
-              ``--default-range`` (0.8-1.25 times) of its label.
+The output says whether the default's FP rate improved, held or worsened.
+
+For context, never deciding: recall at every documented FPR (``ladder.REFERENCE_FPRS``
+plus the staged presets and default, the rows LEVELS.md documents) with its
+change from the deployed bundle at the same FPR, the largest per-filetype catch
+swings between the two defaults, and every model (route) whose PR-AUC moved.
 
 This is confirmation on the locked test partition, never selection: nothing
 here feeds back into a choice.
-
-A bundle whose levels are stricter than the deployed bundle's (fewer FPs and
-less recall at those levels) is a better model when it catches more at the same FP
-count, but the level-for-level rule reads it as a loss. So when that rule fails
-and only on recall, the same rule is applied at matched FPs: the deployed
-bundle's recall at each level against the staged bundle's recall at no more FPs
-(the deployed count rescaled to the staged benign population), read off the
-staged bundle's whole level grid, interpolating between neighbouring levels.
-That path never relaxes the honesty check, so it cannot ship more FPs; what
-ships is quieter at those levels, and the output says by how much.
-
-Per-filetype and per-model swings do not decide anything — a bundle that
-trades a few hundred catches on one filetype for thousands elsewhere is a
-better bundle. Both are printed so they can be looked at: the largest
-per-filetype catch swings at each level, and every model (route) whose PR-AUC
-moved, marked retrained or unchanged.
 
 Bypass with ``AZOTH_ALLOW_REGRESSION=1`` for a reviewed trade-off. Passes
 (exit 0) when the deployed bundle has no eval to compare against.
 
 Exit codes:
-  0 — better overall (or nothing to compare against); ship
-  1 — not better overall; do not ship
+  0 — default no worse (or nothing to compare against); ship
+  1 — default worse; do not ship
   2 — usage / IO error
 """
 
@@ -55,20 +43,23 @@ import argparse
 import json
 import math
 import os
-import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-LEVELS = (100, 250, 500, 1000)  # per 100M
-GUARDS = (2500, 10000)
 # The ladder's dev estimate at the default, as a fraction of the default's label. Circular (the cut is read
 # off the same fit), so it only catches a broken inversion; the independent check replaces it (LEVEL_PLAN.md).
 DEFAULT_RANGE = (0.8, 1.25)
 LADDER_FILE = "level_ladder.json"
 EVAL_FILE = "route_policy_eval_oof.json"
-# Per-filetype swings listed for context, per level and direction.
+PER = 100_000_000
+# A default whose FP rate improved may give up recall down to this floor (user, 2026-12-11).
+MIN_RECALL = 0.77
+# Per-filetype swings listed for context, per direction.
 TOP_MOVES = 5
+# A filetype is listed as collapsed when its recall at the default falls this much (the ladder's guard).
+COLLAPSE_POINTS = 0.25
+COLLAPSE_MIN_MALWARE = 50
 # A model (route) is listed as better or worse when its malware-weighted PR-AUC
 # moves at least this much — autocollie's PR-AUC tolerance.
 ROUTE_PR_AUC_MOVE = 0.001
@@ -84,6 +75,11 @@ class Pooled:
     @property
     def recall(self) -> float:
         return self.tp / self.malware if self.malware else 0.0
+
+    @property
+    def fp_rate(self) -> float:
+        """False positives per PER benign files."""
+        return self.fp * PER / self.benign if self.benign else 0.0
 
 
 def _load(path: Path) -> dict:
@@ -143,51 +139,6 @@ def _check_curve_report(root: Path, report: dict) -> int | None:
     return int(curve["per"])
 
 
-def _grid(report: dict) -> list[tuple[int, int]]:
-    """(pooled fp, pooled tp) at every level the report carries, by FP, then TP."""
-    levels = {
-        int(m.group(1))
-        for entry in (report.get("filetypes") or {}).values()
-        for key in ((entry or {}).get("deployed_or_by_level") or {})
-        if (m := re.fullmatch(r"L(\d+)_hostile", key))
-    }
-    return sorted({(p.fp, p.tp) for p in map(lambda lvl: _pool(report, lvl), levels) if p})
-
-
-def _tp_at_fp(grid: list[tuple[int, int]], limit: float) -> float:
-    """Most malware the grid catches at no more than ``limit`` FPs.
-
-    Between two neighbouring levels the count is interpolated: alternating their
-    thresholds reaches every point on the line between them. Flagging nothing
-    (0 FP, 0 TP) is always reachable.
-    """
-    best, prev = 0.0, (0, 0)
-    for fp, tp in grid:
-        if fp <= limit:
-            best = max(best, tp)
-        elif prev[0] <= limit and fp > prev[0]:
-            best = max(best, prev[1] + (tp - prev[1]) * (limit - prev[0]) / (fp - prev[0]))
-        if tp >= prev[1]:
-            prev = (fp, tp)
-    return best
-
-
-def _judge(deltas: dict[int, float], min_gain: float, max_loss: float, what: str) -> tuple[list[str], list[str]]:
-    """(gains, problems) for recall deltas at the judged levels."""
-    names = [f"L{level}" for level in deltas]
-    gains, problems = [], []
-    for level, delta in deltas.items():
-        if delta > min_gain:
-            gains.append(f"L{level} {delta*100:+.2f}pp{what}")
-        if -delta > max_loss:
-            problems.append(f"L{level} recall{what} fell {-delta*100:.2f}pp (more than {max_loss*100:.2f}pp)")
-    if not gains and all(d >= 0.0002 - 1e-12 for d in deltas.values()) and sum(deltas.values()) >= 0.0006 - 1e-12:
-        gains.append(f"{' and '.join(names)} combined {sum(deltas.values())*100:+.2f}pp{what}")
-    if not gains:
-        problems.append(f"neither {' nor '.join(names)} recall{what} rose more than {min_gain*100:.2f}pp")
-    return gains, problems
-
-
 def _ladder_problem(staged_dir: Path, lo: float, hi: float) -> str | None:
     """The ladder's dev estimate at its default level, if outside [lo, hi] times the level's label."""
     ladder = _load(staged_dir / LADDER_FILE)
@@ -219,12 +170,54 @@ def _fp_allowance(staged: Pooled, deployed: Pooled) -> float:
     return expected + 2 * math.sqrt(max(expected, 1.0))
 
 
-def _moves(staged: dict, deployed: dict, level: int) -> list[tuple[int, str, float, float]]:
+def _recall_noise(staged: Pooled, deployed: Pooled) -> float:
+    """Two standard errors of the difference between the two recalls."""
+    var = sum(p.recall * (1 - p.recall) / p.malware for p in (staged, deployed) if p.malware)
+    return 2 * math.sqrt(var)
+
+
+def _default_level(root: Path, report: dict) -> int | None:
+    level = report.get("default_level")
+    if level is None:
+        level = _load(root / "config.json").get("default_severity_level")
+    return None if level is None else int(level)
+
+
+def _documented_fprs(default: int) -> list[int]:
+    """The FPRs LEVELS.md documents for a bundle with this default: the reference set, its presets, the default."""
+    from collimator import ladder
+
+    presets = {ladder.resolve_preset_fpr(p, default) for p in ladder.PRESET_LEVELS}
+    return sorted(f for f in {*ladder.REFERENCE_FPRS, *presets, default} if f <= int(ladder.WIRE_MAX_LEVEL))
+
+
+def _print_documented(staged: dict, deployed: dict, s_default: int, d_default: int) -> None:
+    from collimator import ladder
+
+    presets: dict[int, list[int]] = {}
+    for p in ladder.PRESET_LEVELS:
+        presets.setdefault(ladder.resolve_preset_fpr(p, s_default), []).append(p)
+    fprs = _documented_fprs(s_default)
+    print(f"\nrecall at the {len(fprs)} documented FPRs (staged vs deployed at the same FPR, informational):")
+    print(f"  {'FPR':>7}  {'level':<7}  {'recall':>7}  {'vs deployed':>11}  {'FP/100M':>8}  {'deployed FP/100M':>16}")
+    for fpr in fprs:
+        s, d = _pool(staged, fpr), _pool(deployed, fpr)
+        level = "=".join(f"L{p}" for p in presets.get(fpr, []))
+        recall = f"{s.recall*100:6.2f}%" if s else "    n/a"
+        delta = f"{round((s.recall - d.recall) * 100, 2) + 0.0:+.2f}pp" if s and d else "n/a"
+        s_rate = f"{s.fp_rate:,.0f}" if s else "n/a"
+        d_rate = f"{d.fp_rate:,.0f}" if d else "n/a"
+        marks = [m for m, on in (("staged default", fpr == s_default), ("deployed default", fpr == d_default)) if on]
+        tail = f"   ← {', '.join(marks)}" if marks else ""
+        print(f"  {fpr:>7,}  {level:<7}  {recall:>7}  {delta:>11}  {s_rate:>8}  {d_rate:>16}{tail}")
+
+
+def _moves(staged: dict, deployed: dict, s_level: int, d_level: int) -> list[tuple[int, str, float, float]]:
     """(tp delta, filetype, deployed recall, staged recall) for every filetype in both."""
     out = []
     s_ft, d_ft = staged.get("filetypes") or {}, deployed.get("filetypes") or {}
     for ft in s_ft.keys() & d_ft.keys():
-        s, d = _row(s_ft[ft], level), _row(d_ft[ft], level)
+        s, d = _row(s_ft[ft], s_level), _row(d_ft[ft], d_level)
         if not s or not d:
             continue
         out.append((
@@ -234,16 +227,35 @@ def _moves(staged: dict, deployed: dict, level: int) -> list[tuple[int, str, flo
     return out
 
 
-def _print_moves(staged: dict, deployed: dict, levels: tuple[int, ...]) -> None:
-    for level in levels:
-        moves = _moves(staged, deployed, level)
-        losses = sorted(m for m in moves if m[0] < 0)[:TOP_MOVES]
-        gains = sorted((m for m in moves if m[0] > 0), reverse=True)[:TOP_MOVES]
-        if not losses and not gains:
+def _print_collapses(staged: dict, deployed: dict, s_level: int, d_level: int) -> None:
+    """Filetypes whose recall at the default fell at least COLLAPSE_POINTS (informational)."""
+    s_ft, d_ft = staged.get("filetypes") or {}, deployed.get("filetypes") or {}
+    rows = []
+    for ft in s_ft.keys() & d_ft.keys():
+        s, d = _row(s_ft[ft], s_level), _row(d_ft[ft], d_level)
+        malware = int((s_ft[ft] or {}).get("malware") or 0)
+        if not s or not d or malware < COLLAPSE_MIN_MALWARE:
             continue
-        print(f"\nlargest per-filetype moves at L{level} (informational):")
-        for delta, ft, d_rec, s_rec in gains + losses:
-            print(f"  {ft:<16} {delta:+7,} caught   recall {d_rec*100:6.2f}% → {s_rec*100:6.2f}%")
+        d_rec, s_rec = float(d.get("recall") or 0.0), float(s.get("recall") or 0.0)
+        if d_rec - s_rec >= COLLAPSE_POINTS - 1e-12:
+            rows.append((s_rec - d_rec, ft, malware, d_rec, s_rec))
+    if not rows:
+        return
+    print(f"\nfiletypes whose recall at the default fell ≥ {COLLAPSE_POINTS*100:.0f} points (informational):")
+    for delta, ft, malware, d_rec, s_rec in sorted(rows):
+        print(f"  {ft:<16} {d_rec*100:6.2f}% → {s_rec*100:6.2f}%   {malware:,} malware")
+
+
+def _print_moves(staged: dict, deployed: dict, s_level: int, d_level: int) -> None:
+    moves = _moves(staged, deployed, s_level, d_level)
+    losses = sorted(m for m in moves if m[0] < 0)[:TOP_MOVES]
+    gains = sorted((m for m in moves if m[0] > 0), reverse=True)[:TOP_MOVES]
+    if not losses and not gains:
+        return
+    print(f"\nlargest per-filetype moves, deployed default FPR {d_level:,} → staged default FPR {s_level:,} "
+          "(informational):")
+    for delta, ft, d_rec, s_rec in gains + losses:
+        print(f"  {ft:<16} {delta:+7,} caught   recall {d_rec*100:6.2f}% → {s_rec*100:6.2f}%")
 
 
 def _route_metrics(report: dict) -> dict[str, dict[str, tuple[float, float, int]]]:
@@ -313,20 +325,13 @@ def main(argv: list[str] | None = None) -> int:
         / "atomdrift" / "scan" / "models" / "azoth",
     )
     parser.add_argument(
-        "--min-gain", type=float, default=0.001,
-        help="Recall rise (fraction) at a judged level that counts as better. Default 0.001 = 0.1pp.",
+        "--max-recall-loss", type=float, default=0.0,
+        help="Recall fall (fraction) tolerated at the default beyond noise. Default 0.",
     )
     parser.add_argument(
-        "--max-loss", type=float, default=0.002,
-        help="Largest recall fall (fraction) tolerated at a judged level. Default 0.002 = 0.2pp.",
-    )
-    parser.add_argument(
-        "--levels", default=",".join(map(str, LEVELS)),
-        help=f"Comma-separated levels to judge. Default {','.join(map(str, LEVELS))}.",
-    )
-    parser.add_argument(
-        "--guards", default=",".join(map(str, GUARDS)),
-        help=f"Comma-separated looser levels whose recall must not fall. Default {','.join(map(str, GUARDS))}.",
+        "--min-recall", type=float, default=MIN_RECALL,
+        help=f"Recall floor (fraction) at the default when a lower FP rate pays for lost recall. "
+             f"Default {MIN_RECALL:g}.",
     )
     parser.add_argument(
         "--default-range", default=f"{DEFAULT_RANGE[0]:g},{DEFAULT_RANGE[1]:g}",
@@ -342,13 +347,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     try:
-        levels = tuple(int(x) for x in args.levels.split(",") if x.strip())
-        guards = tuple(int(x) for x in args.guards.split(",") if x.strip() and int(x) not in levels)
         lo, hi = (float(x) for x in args.default_range.split(","))
     except ValueError:
-        parser.error("--levels/--guards must be comma-separated integers and --default-range two numbers")
-    if not levels:
-        parser.error("--levels names no level")
+        parser.error("--default-range must be two numbers")
 
     if args.default_confirmation:
         from azoth_default_confirmation import confirm
@@ -386,110 +387,79 @@ def main(argv: list[str] | None = None) -> int:
     if not deployed:
         print(f"publish gate: no {EVAL_FILE} at {args.deployed}; nothing to compare against, passing")
         return 0
+    if (staged_per or PER) != PER:
+        print(f"publish gate: FPRs count per {staged_per:,} files, not per {PER:,}", file=sys.stderr)
+        return 2
 
-    pooled: dict[int, tuple[Pooled, Pooled]] = {}
-    for level in levels:
-        s, d = _pool(staged, level), _pool(deployed, level)
-        if s is None:
-            print(f"error: staged eval has no L{level}_hostile rows", file=sys.stderr)
-            return 2
-        if d is None:
-            if deployed_per is not None:
-                print(f"error: deployed served curve has incomplete L{level}_hostile rows", file=sys.stderr)
-                return 2
-            print(f"publish gate: deployed eval has no L{level}_hostile rows (older grid); passing")
-            return 0
-        pooled[level] = (s, d)
-    guarded: dict[int, tuple[Pooled, Pooled]] = {}
-    for level in guards:
-        s, d = _pool(staged, level), _pool(deployed, level)
-        if s is None or d is None:
-            if staged_per is not None:
-                print(f"error: served curve guard L{level} is incomplete", file=sys.stderr)
-                return 2
-            print(f"publish gate: guard L{level} missing from the {'staged' if s is None else 'deployed'} eval; "
-                  "not judged")
-            continue
-        guarded[level] = (s, d)
+    s_default, d_default = _default_level(args.staged, staged), _default_level(args.deployed, deployed)
+    if s_default is None or d_default is None:
+        side = "staged" if s_default is None else "deployed"
+        print(f"error: the {side} bundle names no default FPR", file=sys.stderr)
+        return 2
+    s, d = _pool(staged, s_default), _pool(deployed, d_default)
+    if s is None or d is None:
+        side, level = ("staged", s_default) if s is None else ("deployed", d_default)
+        print(f"error: {side} eval has incomplete L{level}_hostile rows at its default", file=sys.stderr)
+        return 2
 
-    s0, d0 = pooled[levels[0]]
+    fp_allowed = _fp_allowance(s, d)
+    expected = d.fp * (s.benign / d.benign) if d.benign else d.fp
+    fp_word = (
+        "improved" if s.fp < expected - 2 * math.sqrt(max(expected, 1.0))
+        else "held" if s.fp <= fp_allowed else "worsened"
+    )
+    delta = s.recall - d.recall
+    recall_allowed = _recall_noise(s, d) + args.max_recall_loss
+    ratio = f" ({s.fp_rate / d.fp_rate:.2f}x)" if d.fp else ""
     print(
         f"publish gate: staged {args.staged} vs deployed {args.deployed}\n"
-        f"  test partition: {d0.malware:,} → {s0.malware:,} malware, "
-        f"{d0.benign:,} → {s0.benign:,} benign"
+        f"  test partition: {d.malware:,} → {s.malware:,} malware, {d.benign:,} → {s.benign:,} benign\n"
+        f"  chosen default: FPR {d_default:,} → FPR {s_default:,}\n"
+        f"  FP/100M at default: {d.fp_rate:,.0f} → {s.fp_rate:,.0f}{ratio}"
     )
-    deltas: dict[int, float] = {}
-    fp_problems: list[str] = []
-    for level, (s, d) in pooled.items():
-        delta = s.recall - d.recall
-        deltas[level] = delta
-        allowed = _fp_allowance(s, d)
-        print(
-            f"  L{level:<3} recall {d.recall*100:6.2f}% → {s.recall*100:6.2f}% ({delta*100:+.2f}pp)"
-            f"   FP {d.fp:,} → {s.fp:,} (allowed ≤ {allowed:,.0f})"
+    print(
+        f"    FPs {d.fp:,} of {d.benign:,} → {s.fp:,} of {s.benign:,} "
+        f"(allowed ≤ {fp_allowed:,.0f}: deployed rate on the staged benign count, plus noise)\n"
+        f"  recall at default: {d.recall*100:.2f}% → {s.recall*100:.2f}% ({delta*100:+.2f}pp, "
+        f"allowed fall ≤ {recall_allowed*100:.2f}pp, or to {args.min_recall*100:.2f}% if the FP rate improved)"
+    )
+    traded = -delta > recall_allowed
+    problems: list[str] = []
+    if s.fp > fp_allowed:
+        problems.append(
+            f"FP/100M at the default rose {d.fp_rate:,.0f} → {s.fp_rate:,.0f} "
+            f"({d.fp:,} → {s.fp:,} FPs; noise allows ≤ {fp_allowed:,.0f})"
         )
-        if s.fp > allowed:
-            fp_problems.append(f"L{level} FPs rose {d.fp:,} → {s.fp:,} (more than noise allows: ≤ {allowed:,.0f})")
-    gains, problems = _judge(deltas, args.min_gain, args.max_loss, "")
-    print(f"  band L{'/L'.join(map(str, levels))} mean recall {sum(deltas.values()) / len(deltas) * 100:+.2f}pp")
-    for level, (s, d) in guarded.items():
-        delta = s.recall - d.recall
-        allowed = _fp_allowance(s, d)
-        print(
-            f"  L{level:<3} recall {d.recall*100:6.2f}% → {s.recall*100:6.2f}% ({delta*100:+.2f}pp)"
-            f"   FP {d.fp:,} → {s.fp:,} (allowed ≤ {allowed:,.0f})   guard"
+    if traded and fp_word != "improved":
+        problems.append(
+            f"recall at the default fell {-delta*100:.2f}pp ({d.recall*100:.2f}% → {s.recall*100:.2f}%; "
+            f"allowed ≤ {recall_allowed*100:.2f}pp while the FP rate {fp_word})"
         )
-        if -delta > args.max_loss:
-            problems.append(f"guard L{level} recall fell {-delta*100:.2f}pp (more than {args.max_loss*100:.2f}pp)")
-        if s.fp > allowed:
-            fp_problems.append(f"L{level} FPs rose {d.fp:,} → {s.fp:,} (more than noise allows: ≤ {allowed:,.0f})")
+    elif traded and s.recall < args.min_recall:
+        problems.append(
+            f"recall at the default fell to {s.recall*100:.2f}% ({d.recall*100:.2f}% before), below the "
+            f"{args.min_recall*100:.2f}% floor for trading recall for a lower FP rate"
+        )
     ladder_problem = _ladder_problem(args.staged, lo, hi)
     if ladder_problem:
-        fp_problems.append(ladder_problem)
+        problems.append(ladder_problem)
 
-    # The staged bundle's recall at the deployed bundle's FP count at each level.
-    grid = _grid(staged)
-    matched: dict[int, float] = {}
-    print("  at matched FPs (staged recall at no more FPs than deployed, across its level grid):")
-    for level, (s, d) in pooled.items():
-        limit = d.fp * (s.benign / d.benign) if d.benign else d.fp
-        recall = _tp_at_fp(grid, limit) / s.malware if s.malware else 0.0
-        matched[level] = recall - d.recall
-        print(
-            f"  L{level:<3} recall {d.recall*100:6.2f}% → {recall*100:6.2f}% ({matched[level]*100:+.2f}pp)"
-            f"   at ≤ {limit:,.0f} FP"
-        )
-    m_gains, m_problems = _judge(matched, args.min_gain, args.max_loss, " at matched FPs")
-    for level, (s, d) in guarded.items():
-        limit = d.fp * (s.benign / d.benign) if d.benign else d.fp
-        delta = (_tp_at_fp(grid, limit) / s.malware if s.malware else 0.0) - d.recall
-        if -delta > args.max_loss:
-            m_problems.append(f"guard L{level} recall at matched FPs fell {-delta*100:.2f}pp")
-
-    _print_moves(staged, deployed, levels)
+    _print_documented(staged, deployed, s_default, d_default)
+    _print_collapses(staged, deployed, s_default, d_default)
+    _print_moves(staged, deployed, s_default, d_default)
     _print_route_moves(staged, deployed, _retrained(args.staged, args.deployed))
     print()
-    if fp_problems or (problems and m_problems):
-        print("FAIL: not better overall, not shipping —")
-        for p in fp_problems + problems + (m_problems if problems else []):
+    if problems:
+        print(f"FAIL: the default is worse, not shipping (FP rate {fp_word}) —")
+        for p in problems:
             print(f"  - {p}")
         print("Set AZOTH_ALLOW_REGRESSION=1 to ship anyway after review.")
         return 1
-    if problems:
-        quieter = ", ".join(
-            f"L{level} recall {deltas[level]*100:+.2f}pp, FP {d.fp:,} → {s.fp:,}"
-            for level, (s, d) in pooled.items()
-        )
-        print(
-            f"PASS: better at matched FPs ({', '.join(m_gains)}); no level fell more than "
-            f"{args.max_loss*100:.2f}pp at matched FPs and FPs are within noise.\n"
-            f"  Ships stricter levels than deployed: {quieter}."
-        )
-        return 0
-    print(
-        f"PASS: better overall ({', '.join(gains)}); no level fell more than "
-        f"{args.max_loss*100:.2f}pp and FPs are within noise."
+    recall_word = (
+        f"recall traded down to {s.recall*100:.2f}% (floor {args.min_recall*100:.2f}%)" if traded
+        else f"recall held ({delta*100:+.2f}pp)"
     )
+    print(f"PASS: FP rate at the default {fp_word} ({d.fp_rate:,.0f} → {s.fp_rate:,.0f} per 100M) and {recall_word}.")
     return 0
 
 

@@ -1357,6 +1357,12 @@ _DEPLOYED_DEFAULT_PHRASE = _DEFAULT_LEVEL_PHRASE  # what Scan runs at; differs f
 # A subset of the ladder report, with the bundle default always shown separately.
 LADDER_README_LEVELS = (0, 1, 10, 25, 50, 100, 250, 500, 1000, 2500, 10000)
 
+# The FPRs LEVELS.md measures on test, beside the presets' own (shared with the eval and the publish gate).
+LEVELS_REFERENCE_FPRS = ladder_mod.REFERENCE_FPRS
+
+# A row resting on fewer test false positives than this is marked: its rate is mostly interval.
+FEW_EVENTS = 10
+
 
 def _ladder(root: Path) -> dict[str, Any] | None:
     path = root / "level_ladder.json"
@@ -1659,7 +1665,10 @@ def _write_levels_doc(root: Path) -> bool:
         (preset, ladder_mod.resolve_preset_fpr(preset, default_fpr))
         for preset in ladder_mod.PRESET_LEVELS
     ]
-    ref_fprs = sorted(fpr for fpr in {*LADDER_README_LEVELS, default_fpr} if fpr <= max_fpr)
+    preset_at: dict[int, list[int]] = {}
+    for preset, eff in presets:
+        preset_at.setdefault(eff, []).append(preset)
+    ref_fprs = sorted(fpr for fpr in {*LEVELS_REFERENCE_FPRS, *preset_at, default_fpr} if fpr <= max_fpr)
     needed_fprs = sorted({eff for _, eff in presets} | set(ref_fprs))
 
     counts_by_fpr, filetypes, benign, malware = _served_curve_eval_counts(
@@ -1695,6 +1704,8 @@ def _write_levels_doc(root: Path) -> bool:
 
     ref_rows: list[str] = []
     for fpr in ref_fprs:
+        if counts_by_fpr.get(fpr) is None and fpr not in preset_at and fpr != default_fpr:
+            continue  # a reference budget this bundle could not measure; presets show n/a instead
         recall_cell, weighted_cell, corpus_cell, fp_cell, covered = _summarize_fpr_row(
             counts_by_fpr.get(fpr),
             benign=benign,
@@ -1706,10 +1717,16 @@ def _write_levels_doc(root: Path) -> bool:
         )
         if covered > 0:
             test_covered_shares.append(covered)
-        fpr_label = f"**{fpr:,} (L5 default)**" if fpr == default_fpr else f"{fpr:,}"
+        fpr_label = f"**{fpr:,}**" if fpr == default_fpr else f"{fpr:,}"
         target_cell = "0.5" if fpr == 0 else f"{fpr:,}"
+        levels_here = preset_at.get(fpr, [])
+        preset_cell = " = ".join(f"**L{p}**" if p == ladder_mod.PRESET_DEFAULT_LEVEL else f"L{p}"
+                                 for p in levels_here) or ""
+        counts = counts_by_fpr.get(fpr)
+        if counts is not None and int(counts["fp"]) < FEW_EVENTS:
+            fp_cell += " (few events)"
         ref_rows.append(
-            f"| {fpr_label} | `--fpr {fpr}` / `fpr={fpr}` | {target_cell} | {recall_cell} | "
+            f"| {fpr_label} | {preset_cell} | `--fpr {fpr}` / `fpr={fpr}` | {target_cell} | {recall_cell} | "
             f"{weighted_cell} | {corpus_cell} | {fp_cell} |"
         )
 
@@ -1740,15 +1757,18 @@ def _write_levels_doc(root: Path) -> bool:
         "|---|---|---|---|---|---|---|",
         *preset_rows,
         "",
-        "## Exact FPR reference (`--fpr N`)",
+        "## Recall by FPR (`--fpr N`)",
         "",
         "The underlying calibration curve is continuous: any integer `--fpr` between `0` and "
         f"`{int(ladder_mod.WIRE_MAX_LEVEL):,}` is accepted (above `FPR {max_fpr:,}` no additional "
-        "model firings occur). Use the table below to choose an approximate per-100M budget directly.",
+        "model firings occur). Each row is measured on the locked test partition at exactly that FPR: a "
+        "fixed set of round budgets, the same in every release, plus wherever this bundle's presets land "
+        f"(named in the Level column). Rows with fewer than {FEW_EVENTS} test false positives are marked "
+        "*few events*: their rate is mostly interval.",
         "",
-        f"| FPR | CLI / API | Target / {per_m}M | Test recall | "
+        f"| FPR | Level | CLI / API | Target / {per_m}M | Test recall | "
         f"Test FP / {per_m}M (covered pop) | Test FP / {per_m}M (corpus mix, 95% CI) | Test FP |",
-        "|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|---|",
         *ref_rows,
         "",
         "## Notes",
@@ -1759,8 +1779,8 @@ def _write_levels_doc(root: Path) -> bool:
         f"- **Covered population vs. corpus mix:** the population-weighted test rate covers "
         f"{test_cov:.1%} of the benign population (dev coverage: {coverage:.1%}); the corpus-mix rate is "
         "the plain count on the locked test partition, whose file-type mix differs from the population.",
-        "- **Calibration target, not a guarantee:** an FPR budget is fit on held-out dev data. Below "
-        "about FPR 10 the locked test partition sees too few false positives to confirm a rate directly.",
+        "- **Calibration target, not a guarantee:** an FPR budget is fit on held-out dev data. Rows marked "
+        "*few events* rest on too few test false positives to confirm a rate directly.",
         "- See [README.md](README.md) for per-filetype performance and bundle layout.",
     ]
     if ladder and ladder.get("rungs"):

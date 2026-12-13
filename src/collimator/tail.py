@@ -35,7 +35,11 @@ def fp_budget(n_benign: int, level: int) -> int:
 
 
 def operating_levels(config_path: Path) -> tuple[int, int] | None:
-    """Freeze the incumbent and the next rung (at least 10% quieter) from its published policy."""
+    """Freeze the incumbent default and the rung the default chooser would try next from its policy.
+
+    The chooser (scripts/azoth_level_ladder.choose_default) walks the published level grid, so the target
+    is the next stricter grid level. A policy without a grid falls back to a 10% quieter level.
+    """
     try:
         config = json.loads(config_path.read_text())
     except FileNotFoundError:
@@ -45,7 +49,11 @@ def operating_levels(config_path: Path) -> tuple[int, int] | None:
     incumbent = config.get("default_severity_level")
     if type(incumbent) is not int or not 0 <= incumbent <= 32767:
         raise ValueError(f"{config_path}: invalid default_severity_level")
-    return (incumbent, incumbent * 9 // 10) if incumbent else None
+    if not incumbent:
+        return None
+    stricter = [lv["level"] for lv in config.get("levels") or ()
+                if isinstance(lv, dict) and type(lv.get("level")) is int and 0 < lv["level"] < incumbent]
+    return (incumbent, max(stricter)) if stricter else (incumbent, incumbent * 9 // 10)
 
 
 def operating_metrics(
@@ -187,4 +195,75 @@ def paired_bootstrap(
         for i, name in enumerate(("incumbent", "target"), start=len(BAND + GUARDS)):
             key = f"{name}_recall"
             out["operating_objective"][name] = summary(deltas[:, i], op_c[key] - op_b[key])
+    return out
+
+
+# --- Route cohorts (scripts/autocollie_cohorts.py) -------------------------------------------------
+# A cohort is one route's dev rows as the shipped decision sees them: every malware file and the benign
+# files that can set a strict cut, with importance weights for the benign files sampled from the rest.
+# Allowances are rates: the share of the route's dev benign files the shipped decision flags at the
+# incumbent default and at the next stricter rung. A route the decision never lets fire there gets a
+# zero allowance, and its objective becomes recall above every benign file.
+
+
+def _weighted_recall(scores: np.ndarray, y: np.ndarray, w: np.ndarray, rate: float,
+                     order: np.ndarray | None = None) -> float:
+    benign = np.flatnonzero(y == 0)
+    if order is None:
+        order = benign[np.argsort(-scores[benign], kind="stable")]
+    cut = _cut(scores[order], w[order], rate * float(w[benign].sum()))
+    mal = y == 1
+    total = float(w[mal].sum())
+    return float(w[mal & (scores > cut)].sum()) / total if total > 0 else math.nan
+
+
+def cohort_operating(y: np.ndarray, scores: np.ndarray, weights: np.ndarray,
+                     rates: tuple[float, float]) -> dict[str, float]:
+    """Weighted recall at the incumbent and target allowances (rates of the route's benign files)."""
+    y = np.asarray(y).astype(int)
+    s = np.asarray(scores, dtype=np.float64)
+    w = np.asarray(weights, dtype=np.float64)
+    return {"incumbent_recall": _weighted_recall(s, y, w, rates[0]),
+            "target_recall": _weighted_recall(s, y, w, rates[1])}
+
+
+def paired_cohort(y: np.ndarray, candidate: np.ndarray, baseline: np.ndarray, weights: np.ndarray, *,
+                  levels: tuple[int, int], rates: tuple[float, float], draws: int = BOOTSTRAP_DRAWS,
+                  seed: int = 0) -> dict[str, Any]:
+    """Candidate minus baseline at the cohort's two allowances, with paired Poisson-bootstrap intervals.
+
+    The shape matches ``paired_bootstrap``'s ``operating_objective`` so autocollie reads both alike.
+    """
+    y = np.asarray(y).astype(int)
+    c = np.asarray(candidate, dtype=np.float64)
+    b = np.asarray(baseline, dtype=np.float64)
+    w = np.asarray(weights, dtype=np.float64)
+    if not (y.shape == c.shape == b.shape == w.shape):
+        raise ValueError("labels, weights and both score arrays must align row for row")
+    if not (0.0 <= rates[1] <= rates[0] <= 1.0):
+        raise ValueError(f"invalid allowances {rates}")
+    objective: dict[str, Any] = {"incumbent_fpr": int(levels[0]), "target_fpr": int(levels[1]),
+                                 "incumbent_rate": float(rates[0]), "target_rate": float(rates[1]),
+                                 "resolved": bool((y == 1).any() and (y == 0).any())}
+    out: dict[str, Any] = {"draws": draws, "n_benign": int((y == 0).sum()), "n_malware": int((y == 1).sum()),
+                           "operating_objective": objective}
+    if not objective["resolved"]:
+        return out
+    benign = np.flatnonzero(y == 0)
+    order_c = benign[np.argsort(-c[benign], kind="stable")]
+    order_b = benign[np.argsort(-b[benign], kind="stable")]
+    point_c = cohort_operating(y, c, w, rates)
+    point_b = cohort_operating(y, b, w, rates)
+    rng = np.random.default_rng(seed)
+    deltas = np.empty((draws, 2))
+    for d in range(draws):
+        wd = w * rng.poisson(1.0, w.size)
+        for i, rate in enumerate(rates):
+            deltas[d, i] = (_weighted_recall(c, y, wd, rate, order_c) - _weighted_recall(b, y, wd, rate, order_b))
+    for i, name in enumerate(("incumbent", "target")):
+        lo, hi = np.nanpercentile(deltas[:, i], [2.5, 97.5])
+        objective[name] = {"delta": point_c[f"{name}_recall"] - point_b[f"{name}_recall"], "lo95": float(lo),
+                           "hi95": float(hi), "p_gain": float(np.mean(deltas[:, i] > 0))}
+    objective["candidate"] = point_c
+    objective["baseline"] = point_b
     return out

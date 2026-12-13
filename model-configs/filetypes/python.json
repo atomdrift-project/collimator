@@ -2,7 +2,7 @@
   "schema": "azoth.model_config.v1",
   "route": "filetypes/python",
   "experiment_key": "327393377691a482",
-  "updated_at": "2026-07-23T10:25:04.568907443Z",
+  "updated_at": "2026-12-11T17:43:46.577915+00:00",
   "train_config": {
     "benign_filetype_weights": {},
     "beta": 1.25,
@@ -19,7 +19,7 @@
     "max_depth": 12,
     "min_child_samples": 100,
     "min_child_weight": 5,
-    "n_estimators": 400,
+    "n_estimators": 800,
     "n_folds": 0,
     "num_leaves": 96,
     "reg_alpha": 0.0,
@@ -31,18 +31,18 @@
   },
   "feature_env": {
     "COLLIMATOR_AIR_GAP_SIGNAL": "1",
-    "COLLIMATOR_ALLOWED_FEATURES_FILE": "src/collimator/data/azoth_allowed_features_importance10k.json",
+    "COLLIMATOR_ALLOWED_FEATURES_FILE": "",
     "COLLIMATOR_ANACHRONISTIC_INJECTION": "",
     "COLLIMATOR_ATTACK_CODE_NGRAMS": "1",
     "COLLIMATOR_ATTACK_FEATURES": "1",
     "COLLIMATOR_ATTACK_NGRAMS": "0",
     "COLLIMATOR_BIGRAM_MAX": "5000",
-    "COLLIMATOR_BIGRAM_MIN_FREQ": "1000",
+    "COLLIMATOR_BIGRAM_MIN_FREQ": "50",
     "COLLIMATOR_BLINDFOLD": "1",
     "COLLIMATOR_CODE_ENTROPY_SPIKE": "",
     "COLLIMATOR_CONFIDENCE_WEIGHTED_NGRAMS": "0",
     "COLLIMATOR_CRIT_CATEGORY_NGRAMS": "1",
-    "COLLIMATOR_DISABLE_FEATURE_GROUPS": "clusters,kv,symbols,textenc",
+    "COLLIMATOR_DISABLE_FEATURE_GROUPS": "clusters,kv,symbols",
     "COLLIMATOR_DOCUMENT_OBFUSCATION_FEATURES": "0",
     "COLLIMATOR_EMBER_LITE_FEATURES": "0",
     "COLLIMATOR_EXTENDED_METRICS": "1",
@@ -139,6 +139,23 @@
       "roc_auc": 0.9912361025602348,
       "route": "filetypes/python",
       "updated_at": "2026-07-23T10:25:04.568907443Z"
+    },
+    "tuning": {
+      "date": "2026-12-11",
+      "variant": "out/experiments/tune-a-v1/azoth",
+      "previous": {
+        "n_estimators": 400
+      },
+      "evidence": "dev recall at the route own 1500/100M budget beat both the new default (logloss + 100-tree floor) and deployed; test untouched",
+      "features": {
+        "variant": "out/experiments/tune-eco-f/azoth",
+        "previous": {
+          "COLLIMATOR_ALLOWED_FEATURES_FILE": "src/collimator/data/azoth_allowed_features_importance10k.json",
+          "COLLIMATOR_BIGRAM_MIN_FREQ": "1000",
+          "COLLIMATOR_DISABLE_FEATURE_GROUPS": "clusters,kv,symbols,textenc"
+        },
+        "evidence": "dev recall at 1 FP (scored subset) 63.3% -> 74.3%, AP 0.978 -> 0.995; test untouched"
+      }
     }
   }
 }

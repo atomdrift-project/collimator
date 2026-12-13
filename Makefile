@@ -190,16 +190,16 @@ AZOTH_VALIDATE_DIAGNOSTICS ?= 0
 # the report (the deployed bundle has everything it needs to regenerate them
 # on demand). Set to 1/true/yes to opt back in.
 AZOTH_DEPLOY_DIAGNOSTICS ?= 0
-# Publish gate (scripts/check_azoth_regression.py): ship when the staged bundle
-# is better overall than the deployed one across the tail band L100/L250/L500/L1000
-# per 100M: pooled recall up more than 0.1pp at a band level, or up at least 0.02pp
-# at all of them and 0.06pp combined. Losses stay within 0.2pp at band levels and at
-# the L2500/L10000 guards, FPs stay within noise, and the ladder's dev estimate at its
-# default sits within 0.8-1.25 times the level's label. A bundle with stricter
-# levels (fewer FPs and less recall at the band) also ships when it passes the same
-# rule at matched FPs, read off its level grid; it never ships more FPs. Per-filetype
-# swings are printed, not gated.
-# Extra args go here (e.g. "--min-gain 0.002"); AZOTH_ALLOW_REGRESSION=1
+# Publish gate (scripts/check_azoth_regression.py): ship when the staged bundle's
+# chosen default is no worse than the deployed bundle's, each measured on its own
+# locked test partition: FPs per 100M at the default within noise of the deployed
+# default's (or lower), recall at the default not down by more than two standard
+# errors, or, when the FP rate improved beyond noise, at least 77% (--min-recall),
+# and the ladder's dev estimate at its default within 0.8-1.25 times the label.
+# Recall at every documented FPR (ladder.REFERENCE_FPRS plus presets) with its
+# change from deployed, per-filetype swings and per-model PR-AUC are printed,
+# not gated.
+# Extra args go here (e.g. "--max-recall-loss 0.005"); AZOTH_ALLOW_REGRESSION=1
 # bypasses it. litmus validate + severity-sync stay on regardless.
 AZOTH_REGRESSION_ARGS ?=
 # Pair the frozen defaults on a fresh cohort before allowing publication.
@@ -259,6 +259,8 @@ AZOTH_SPECIALIST_ESTIMATORS ?= 400
 AZOTH_SPECIALIST_MAX_DEPTH ?= 12
 AZOTH_SPECIALIST_LEARNING_RATE ?= 0.05
 AZOTH_SPECIALIST_EARLY_STOPPING ?= 50
+AZOTH_SPECIALIST_EARLY_STOPPING_METRIC ?= binary_logloss
+AZOTH_SPECIALIST_MIN_BOOST_ROUNDS ?= 100
 AZOTH_SPECIALIST_NUM_LEAVES ?= 96
 AZOTH_SPECIALIST_MIN_CHILD_SAMPLES ?= 100
 AZOTH_SPECIALIST_MIN_BAD ?= 50
@@ -380,10 +382,14 @@ endif
 AZOTH_SCOPED_FILEGROUP_ROUTES_ARG = $(if $(AZOTH_SCOPED_FILEGROUP_ROUTES),--scoped-filegroup-routes "$(AZOTH_SCOPED_FILEGROUP_ROUTES)",)
 # Severity ladder (scripts/azoth_level_ladder.py, LEVEL_PLAN.md): after every policy search, set each
 # level to L false positives per 100 million files across the file population, from one shared shift
-# chosen on cross-fitted dev (8 fold policy searches, ~10 min). The default level is the strictest with
+# chosen on cross-fitted dev (8 fold policy searches, ~10 min), after one cross-fitted log-odds offset per
+# filetype base (on by default, ~1 min; LEVEL_PLAN.md 12-11 log). The default level is the strictest with
 # cross-fitted dev recall >= 84% (LEVEL_PLAN.md, Goals and release rule). Never reads test.
+# The cross-fitted margins are kept beside the build (never in the bundle) for `make triage-leverage`.
+LEVEL_HELD_OUT ?= out/level_ladder/held_out.npz
 AZOTH_LEVEL_LADDER = $(PYTHON) scripts/azoth_level_ladder.py --azoth-root $(AZOTH_ROOT) \
 	--score-table $(AZOTH_SCORE_TABLE) --db $(DB) --parallelism $(AZOTH_POLICY_PARALLELISM) \
+	--save-held-out $(LEVEL_HELD_OUT) \
 	$(if $(AZOTH_SCOPED_FILEGROUP_ROUTES),--policy-search-arg=--scoped-filegroup-routes --policy-search-arg=$(AZOTH_SCOPED_FILEGROUP_ROUTES),)
 AZOTH_SPECIALIST_PARALLELISM ?= $(shell expr $(NPROC) / $(EXP_LGBM_THREADS))
 WORKERS ?= $(NPROC)
@@ -424,6 +430,12 @@ EXP_ESTIMATORS ?= 180
 EXP_MAX_DEPTH ?= 12
 EXP_LEARNING_RATE ?= 0.05
 EXP_EARLY_STOPPING ?= 25
+# Specialist routes stop on log-loss after at least 100 trees: average precision saturated within a few
+# trees and froze easy routes near the prior (2026-12-11; TrainConfig.early_stopping_metric). Autocollie
+# screens run through `make experiment` and so train exactly as the nightly suite does. The general route
+# keeps the historical setting until it is screened on its own.
+EXP_EARLY_STOPPING_METRIC ?= $(if $(filter general,$(EXP_ROUTE)),average_precision,binary_logloss)
+EXP_MIN_BOOST_ROUNDS ?= $(if $(filter general,$(EXP_ROUTE)),0,100)
 EXP_NUM_LEAVES ?= $(if $(filter azoth,$(LEARNER)),96,)
 EXP_MIN_CHILD_SAMPLES ?= $(if $(filter azoth,$(LEARNER)),100,)
 EXP_MIN_CHILD_WEIGHT ?=
@@ -1091,6 +1103,8 @@ azoth-specialists: venv check-db
 		--max-depth $(AZOTH_SPECIALIST_MAX_DEPTH) \
 		--learning-rate $(AZOTH_SPECIALIST_LEARNING_RATE) \
 		--early-stopping-rounds $(AZOTH_SPECIALIST_EARLY_STOPPING) \
+		--early-stopping-metric $(AZOTH_SPECIALIST_EARLY_STOPPING_METRIC) \
+		--min-boost-rounds $(AZOTH_SPECIALIST_MIN_BOOST_ROUNDS) \
 		--num-leaves $(AZOTH_SPECIALIST_NUM_LEAVES) \
 		--min-child-samples $(AZOTH_SPECIALIST_MIN_CHILD_SAMPLES) \
 		--n-seed-extras $(AZOTH_SPECIALIST_N_SEED_EXTRAS) \
@@ -1153,6 +1167,8 @@ azoth-specialists-fold-a: venv check-db
 		--max-depth $(AZOTH_SPECIALIST_MAX_DEPTH) \
 		--learning-rate $(AZOTH_SPECIALIST_LEARNING_RATE) \
 		--early-stopping-rounds $(AZOTH_SPECIALIST_EARLY_STOPPING) \
+		--early-stopping-metric $(AZOTH_SPECIALIST_EARLY_STOPPING_METRIC) \
+		--min-boost-rounds $(AZOTH_SPECIALIST_MIN_BOOST_ROUNDS) \
 		--num-leaves $(AZOTH_SPECIALIST_NUM_LEAVES) \
 		--min-child-samples $(AZOTH_SPECIALIST_MIN_CHILD_SAMPLES) \
 		--n-seed-extras $(AZOTH_OOF_SEED_EXTRAS) \
@@ -1191,6 +1207,8 @@ azoth-specialists-fold-b: venv check-db
 		--max-depth $(AZOTH_SPECIALIST_MAX_DEPTH) \
 		--learning-rate $(AZOTH_SPECIALIST_LEARNING_RATE) \
 		--early-stopping-rounds $(AZOTH_SPECIALIST_EARLY_STOPPING) \
+		--early-stopping-metric $(AZOTH_SPECIALIST_EARLY_STOPPING_METRIC) \
+		--min-boost-rounds $(AZOTH_SPECIALIST_MIN_BOOST_ROUNDS) \
 		--num-leaves $(AZOTH_SPECIALIST_NUM_LEAVES) \
 		--min-child-samples $(AZOTH_SPECIALIST_MIN_CHILD_SAMPLES) \
 		--n-seed-extras $(AZOTH_OOF_SEED_EXTRAS) \
@@ -2074,7 +2092,7 @@ TRIAGE_FN_REPORT  ?= $(TRIAGE_DIR)/mislabeled-bad.report.json
 # (the password comes from ~/.pgpass: hopper-db:5432:hopper:hopper).
 TRIAGE_DB         ?= $(DB)
 
-.PHONY: triage triage-good triage-bad triage-population
+.PHONY: triage triage-good triage-bad triage-population triage-leverage leverage-feed autocollie-cohorts
 # triage runs both sides sequentially (FP then FN) via sub-make so a heavy
 # FP archive pull can't run concurrently with the FN pull. The sides are also
 # standalone targets — re-run just one (e.g. `make triage-bad`) without redoing
@@ -2141,6 +2159,52 @@ triage-population: venv $(AZOTH_TRIAGE_SCORE_TABLE)
 		--kind false-positives \
 		--top $(TRIAGE_POP_TOP)
 	@echo "population-good: $(TRIAGE_DIR)/population-good/  (labeled good, ranked by population FP impact)"
+
+# triage-leverage: the samples whose triage is most likely to lower the default FPR the ladder chooses,
+# ranked in recall points at the default (the 10:1 trade converts false-positive changes):
+# benign files that fire at the default (population-weighted), benign files that hold a filetype's cut
+# up (relabelled, the cut could drop), and the malware missed nearest the cut. Reuses the ladder's
+# cross-fitted margins when they match the bundle, else reruns the 8 fold policy searches (~10 min).
+# Benign land in $(TRIAGE_DIR)/leverage-good/, missed malware in $(TRIAGE_DIR)/leverage-bad/.
+#   make triage-leverage TOP=100
+TRIAGE_LEV_TOP    ?= $(if $(TOP),$(TOP),100)
+TRIAGE_LEV_REPORT ?= $(TRIAGE_DIR)/leverage.report.json
+# Set to hopper's URL to also feed cyclotron's leverage queue, e.g. TRIAGE_LEV_POST=http://hopper-api:8081
+TRIAGE_LEV_POST   ?=
+triage-leverage: venv
+	$(PYTHON) scripts/triage_default_leverage.py --azoth-root $(AZOTH_ROOT) \
+		--score-table $(AZOTH_SCORE_TABLE) --held-out $(LEVEL_HELD_OUT) \
+		--parallelism $(AZOTH_POLICY_PARALLELISM) \
+		--top $$(( $(TRIAGE_LEV_TOP) * 2 )) --top-misses $$(( $(TRIAGE_LEV_TOP) * 2 )) \
+		--db $(TRIAGE_DB) --output $(TRIAGE_LEV_REPORT) $(if $(TRIAGE_LEV_POST),--post $(TRIAGE_LEV_POST))
+	$(PYTHON) scripts/triage_error_samples.py --report $(TRIAGE_LEV_REPORT) \
+		--output-dir $(TRIAGE_DIR)/leverage-good --samples-dir $(SAMPLES_DIR) \
+		--kind false-positives --top $(TRIAGE_LEV_TOP)
+	$(PYTHON) scripts/triage_error_samples.py --report $(TRIAGE_LEV_REPORT) \
+		--output-dir $(TRIAGE_DIR)/leverage-bad --samples-dir $(SAMPLES_DIR) \
+		--kind false-negatives --top $(TRIAGE_LEV_TOP)
+	@echo "leverage-good: $(TRIAGE_DIR)/leverage-good/  (labeled good, ranked by leverage on the default FPR)"
+	@echo "leverage-bad:  $(TRIAGE_DIR)/leverage-bad/   (labeled bad, missed nearest the default cut)"
+
+# leverage-feed: the same ranking as triage-leverage, posted to hopper's leverage queue (replacing the one it
+# holds) without fetching any sample files. The nightly runs it after every train.
+LEVERAGE_FEED_TOP    ?= 200
+LEVERAGE_FEED_REPORT ?= out/level_ladder/leverage.report.json
+LEVERAGE_HOPPER_URL  ?= $(or $(HOPPER_URL),http://hopper-api:8081)
+leverage-feed: venv
+	$(PYTHON) scripts/triage_default_leverage.py --azoth-root $(AZOTH_ROOT) \
+		--score-table $(AZOTH_SCORE_TABLE) --held-out $(LEVEL_HELD_OUT) \
+		--parallelism $(AZOTH_POLICY_PARALLELISM) --top $(LEVERAGE_FEED_TOP) \
+		--db $(DB) --output $(LEVERAGE_FEED_REPORT) --post $(LEVERAGE_HOPPER_URL)
+
+# autocollie-cohorts: one evaluation cohort per route of the build (scripts/autocollie_cohorts.py). Screens
+# and `make experiment` evaluate on it, judged at the false positives the shipped decision spends on the
+# route at the default and at the next stricter rung (the step the default chooser tries next). The
+# nightly rebuilds them after every train; COLLIMATOR_EVAL_COHORT_DIR=none switches them off.
+AUTOCOLLIE_COHORT_DIR ?= out/autocollie/cohorts
+autocollie-cohorts: venv
+	$(PYTHON) scripts/autocollie_cohorts.py --azoth-root $(AZOTH_ROOT) --held-out $(LEVEL_HELD_OUT) \
+		--output-dir $(AUTOCOLLIE_COHORT_DIR)
 
 # triage-bad: per filetype, the top-$(TRIAGE_TOP) malware the ensemble most
 # strongly scores benign (most-likely-mislabeled bad files).
@@ -2312,6 +2376,7 @@ experiment: venv check-db
 		--n-folds $(EXP_FOLDS) --holdout-fraction $(EXP_HOLDOUT_FRACTION) \
 		--n-estimators $(EXP_ESTIMATORS) --max-depth $(EXP_MAX_DEPTH) \
 		--learning-rate $(EXP_LEARNING_RATE) --early-stopping-rounds $(EXP_EARLY_STOPPING) \
+		--early-stopping-metric $(EXP_EARLY_STOPPING_METRIC) --min-boost-rounds $(EXP_MIN_BOOST_ROUNDS) \
 		$(if $(EXP_NUM_LEAVES),--num-leaves $(EXP_NUM_LEAVES),) \
 		$(if $(EXP_MIN_CHILD_SAMPLES),--min-child-samples $(EXP_MIN_CHILD_SAMPLES),) \
 		$(if $(EXP_MIN_CHILD_WEIGHT),--min-child-weight $(EXP_MIN_CHILD_WEIGHT),) \
@@ -2691,7 +2756,7 @@ PASSES ?= 1
 AUTO_ROUTES ?=
 SHUFFLE_ROUTES ?=
 autocollie: venv check-db autocollie-build autocollie-import-package-research
-	@test -n "$(ROUTES)$(AUTO_ROUTES)$(TOP)$(SHUFFLE_ROUTES)" || { echo "error: set ROUTES=route1,route2 (or AUTO_ROUTES=N / TOP=N for top-N weakest, or SHUFFLE_ROUTES=1 for every known route). For a directed knob sweep: TRY=<knob> TOP=N (e.g. TRY=severity_fractions TOP=3)"; exit 1; }
+	@test -n "$(ROUTES)$(AUTO_ROUTES)$(TOP)$(SHUFFLE_ROUTES)$(LOW_HANGING_FRUIT)" || { echo "error: set ROUTES=route1,route2 (or AUTO_ROUTES=N / TOP=N for top-N weakest, SHUFFLE_ROUTES=1 for every known route, or LOW_HANGING_FRUIT=1 for the routes with the most malware to win per hour). For a directed knob sweep: TRY=<knob> TOP=N (e.g. TRY=severity_fractions TOP=3)"; exit 1; }
 	$(AUTOCOLLIE_BIN) auto \
 		--collimator $(CURDIR) \
 		--autocollie $(abspath $(AUTOCOLLIE_DIR)) \
@@ -2701,6 +2766,7 @@ autocollie: venv check-db autocollie-build autocollie-import-package-research
 		$(if $(TOP),--auto-routes $(TOP),) \
 		$(if $(TRY),--try-knobs $(TRY),) \
 		$(if $(filter 1 true yes,$(SHUFFLE_ROUTES)),--shuffle-routes,) \
+		$(if $(filter 1 true yes,$(LOW_HANGING_FRUIT)),--low-hanging-fruit $(if $(FRUIT_ROUTES),--fruit-routes $(FRUIT_ROUTES),),) \
 		--experiments $(EXPERIMENTS) \
 		--passes $(PASSES) \
 		--seed $(CONFIRM_SEED) \

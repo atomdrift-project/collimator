@@ -31,6 +31,10 @@ def test_operating_levels_require_a_population_rate_policy(tmp_path):
         config.write_text(json.dumps({"level_semantics": "population_rate_per_100M_v1",
                                       "default_severity_level": incumbent}))
         assert tail.operating_levels(config) == expected
+    # With a published grid the target is the rung the default chooser tries next.
+    config.write_text(json.dumps({"level_semantics": "population_rate_per_100M_v1", "default_severity_level": 1500,
+                                  "levels": [{"level": lv} for lv in (0, 500, 1000, 1250, 1500, 2000)]}))
+    assert tail.operating_levels(config) == (1500, 1250)
 
 
 def test_band_is_the_mean_of_nested_levels():
@@ -80,3 +84,41 @@ def test_equal_allowances_cannot_establish_an_operating_gain():
     out = tail.paired_bootstrap(y, p, p, draws=10, operating=(3000, 2700))
     assert out["operating_objective"] == {"incumbent_fpr": 3000, "target_fpr": 2700, "resolved": False}
     assert "tail_band" in out
+
+
+def test_cohort_recall_matches_unweighted_counts_and_reweights_samples():
+    y, p = _rows(3, benign=200_000, malware=2000)
+    rate = 20 / 200_000  # twenty benign files above the cut
+    full = tail.cohort_operating(y, p, np.ones(y.size), (rate, rate / 2))
+    benign = np.sort(p[y == 0])[::-1]
+    assert full["incumbent_recall"] == pytest.approx(np.mean(p[y == 1] > benign[20]))
+    assert full["target_recall"] == pytest.approx(np.mean(p[y == 1] > benign[10]))
+    # Keep the top 2000 benign files, sample a tenth of the rest at weight 10: the allowance still lands
+    # within the kept top, so recall is unchanged.
+    rng = np.random.default_rng(0)
+    top_benign = (y == 0) & (np.argsort(np.argsort(-np.where(y == 0, p, -np.inf))) < 2000)
+    rest = (y == 0) & ~top_benign
+    sampled = rest & (rng.random(y.size) < 0.1)
+    keep = (y == 1) | top_benign | sampled
+    w = np.where(sampled, rest.sum() / sampled.sum(), 1.0)[keep]
+    sub = tail.cohort_operating(y[keep], p[keep], w, (rate, rate / 2))
+    assert sub["incumbent_recall"] == pytest.approx(full["incumbent_recall"])
+
+
+def test_paired_cohort_sees_a_real_gain_at_the_stricter_rung():
+    y, base = _rows(1, benign=100_000, malware=3000)
+    _, better = _rows(1, benign=100_000, malware=3000, lift=1.5)
+    w = np.ones(y.size)
+    out = tail.paired_cohort(y, better, base, w, levels=(1500, 1250), rates=(30e-5, 20e-5), draws=100)
+    op = out["operating_objective"]
+    assert (op["incumbent_fpr"], op["target_fpr"], op["resolved"]) == (1500, 1250, True)
+    assert op["target"]["lo95"] > 0 and op["incumbent"]["lo95"] > 0
+    same = tail.paired_cohort(y, base, base, w, levels=(1500, 1250), rates=(30e-5, 20e-5), draws=20)
+    assert same["operating_objective"]["target"]["delta"] == 0 == same["operating_objective"]["target"]["hi95"]
+
+
+def test_a_zero_allowance_scores_recall_above_every_benign_file():
+    y = np.array([0, 0, 1, 1, 1])
+    p = np.array([0.2, 0.9, 0.95, 0.5, 0.99])
+    out = tail.cohort_operating(y, p, np.ones(5), (0.0, 0.0))
+    assert out == {"incumbent_recall": pytest.approx(2 / 3), "target_recall": pytest.approx(2 / 3)}

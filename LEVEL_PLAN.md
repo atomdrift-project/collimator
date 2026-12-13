@@ -226,7 +226,14 @@ every level from them:
   `t → expit(logit(t) + δ)`, for thresholds, blend thresholds and conjunctions alike. The result is an
   ordinary policy, so the bundle format and Scan's reader are unchanged.
 - For each level, choose the family and δ with the highest recall whose **estimated population rate** is at
-  or below the target. Per-filetype δs overfit (nested cross-fitting, 12-06 log) and are not used.
+  or below the target. Free per-filetype δs per level overfit (nested cross-fitting, 12-06 log).
+- **Per-filetype offsets** (12-11 log; on by default, `--no-filetype-offsets` turns them off). Before the
+  shared shift, each filetype base with >= 50 dev malware and a population weight gets one log-odds offset:
+  its base cuts move by it, fitted once at L1500 to maximise pooled cross-fitted dev recall, then halved. The
+  rate curve is fitted on cross-fitted offsets (each fold's rows carry offsets fitted without them); the bundle
+  ships the offsets fitted on all of dev, already applied to `ladder_base` and every level's decision.
+  A no-collapse guard bounds them: a move is kept only if, with the shipped (halved) offsets, no filetype with
+  >= 50 dev malware loses more than 10 recall points against the shared shift at L500, L1000 or L1500.
 - Calibrate on the swept decision Scan applies (the union of all levels ≤ L), so levels nest and every level
   is strictly stricter than the next one up.
 
@@ -562,6 +569,13 @@ Continuous levels in logit space:
 - [x] Bundle documentation includes the exact model default, observed test coverage at each reported FPR,
       and the uncovered slice's break-even rate. It distinguishes that estimate from corpus-mix counts.
 - [ ] Downsampling experiment (validation 4b).
+- [x] **Triage for a lower default** (`make triage-leverage`, `scripts/triage_default_leverage.py`): ranks
+      samples in recall points at the default FPR (10:1 trade) across three channels: held-out benign firing
+      at the default (population-weighted), benign files that hold a filetype's base cut up (the 12-09 PE
+      pair), and missed malware nearest the cut. The ladder now saves its cross-fitted margins with row ids
+      (`--save-held-out`, `out/level_ladder/held_out.npz`), checked against the bundle before reuse.
+- [x] Robust per-filetype base cuts for the curve (FPR >= 1), chosen by nested cross-fit (see the 12-09 and
+      12-11 logs): per-filetype offsets, on by default.
 - [ ] **Rescore and confirm.**
   - [ ] Fresh nightly (with the user's go-ahead).
   - [ ] Ladder rerun.
@@ -822,3 +836,24 @@ Still open from earlier steps:
   numbers: L5000 -> L4000 cuts 20% for 1.4pt (14%/pt, take), L4000 -> L3000 25% for 2.1pt (12%/pt, take);
   L3000 -> L2500 fails the trade (16% for 2.3pt, 7%/pt). Default: **L3000, 80.9% dev recall**. Floor then
   set to 77% (user); the dry-run default is unchanged, since the trade, not the floor, stops the walk.
+- 2026-12-11, per-filetype offsets (`out/level_plan/offsets-20261211/`; deployed bundle's cached held-out
+  margins; dev only, test unread). Nested 8-fold test, offsets fitted on 7 folds and shipped the ladder's way
+  (base cuts moved, so a filetype's files can change phase), scored on the 8th at matched rates against the
+  shared shift: L250 +6.1, L500 +5.3, L750 +3.6, L1000 +3.1, L1250 +2.6, L1500 +3.2, L3000 +3.3, L5000 +3.0
+  recall points, 7-8 of 8 folds at every level. A 50-malware minimum per offset doubles the strict-end gain over
+  none (L250 +4.0, 6/8) and keeps small filetypes (bz2 5 malware, cargo.toml 3) off the grid's edge; 200 adds
+  nothing. The 12-06 rejection tested free per-level δs at the strict end on ~70 events. Rate honesty, the
+  whole procedure run inside 7 folds and measured on the 8th (actual / claimed, geometric mean): offsets
+  0.73-0.90 vs shared 0.65-0.95 at L750-L5000; no skew beyond fold noise (resolves ~20-30%). Ladder on the
+  same margins: default **L500, 81.4%** cross-fitted dev recall (shared shift: L1250, 84.0%; collapse guard
+  stops its L1000 step); L1250 86.6% vs 84.0%. 36 filetypes offset; largest ooxml/tar +1.5, batch +1.375,
+  html/unknown +1.25. On by default (user). Also fixed: the ladder's summary crashed when the collapse guard
+  stopped a step (KeyError fp_cut_per_point) after writing its outputs.
+- 2026-12-11, offset guard. Unguarded offsets moved budget from small filetypes to large ones: out of sample,
+  59 (filetype, level) pairs lost > 5 points against the shared shift (pkg_info -37 at L1500, ruby -26, crx -22,
+  rust 18.6% -> 1.2% at L1250). Guard (above), nested 8-fold, against the shared shift: 10-point bound L500
+  +2.1, L1000 +2.0, L1250 +1.5, L1500 +2.3, 18 pairs still > 5 points out of sample (worst cab -13 at L500);
+  5-point bound +2.0 / +1.7 / +0.9 / +1.75 with a worse out-of-sample tail (ruby -22). Default 10. Ladder on the
+  same margins: default **L1000, 84.4%** (shared: L1250, 84.0%); the chooser's collapse guard stops L750
+  (static-lib 46% -> 5%). The move to L1000 costs rust (18.6% -> 1.2%) and python_bytecode (79% -> 49%): their
+  malware is caught by the L25 sweep, which L1000 no longer reaches (shared L1000: 4.2%, 67.4%).

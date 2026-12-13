@@ -46,14 +46,16 @@ def stubbed(monkeypatch):
         state["calls"].append(name)
         return {"bad": bad, "good": good, "total": bad + good}
 
-    def eligible(db, *, max_id, min_score, min_bad, min_good):
+    def eligible(db, *, max_id, min_score, min_bad, min_good, file_types=None):
         track(0.3)
-        yield from FILETYPES
+        state["eligible_file_types"] = file_types
+        yield from (r for r in FILETYPES if file_types is None or set(r["file_types"]) & set(file_types))
 
     monkeypatch.setattr(suite, "DEPLOYMENT_GROUPS", GROUPS)
     monkeypatch.setattr(suite, "_count_rows", count_rows)
     monkeypatch.setattr(suite, "_eligible_filetypes", eligible)
     monkeypatch.delenv("AZOTH_DISCOVERY_THREADS", raising=False)
+    monkeypatch.delenv(suite.data.CORPUS_PASS_CACHE_ENV, raising=False)
     return state
 
 
@@ -93,8 +95,49 @@ def test_a_single_thread_still_works_and_matches(stubbed, monkeypatch):
     assert stubbed["peak"] == 1
 
 
-def test_only_filters_after_discovery_as_before(stubbed):
+def test_only_gives_the_same_targets(stubbed):
     assert suite._targets(_args(only=["beta", "pdf"])) == _expected(only={"beta", "pdf"})
+
+
+def test_only_narrows_discovery_to_the_requested_routes(stubbed):
+    suite._targets(_args(only=["beta", "pdf"]))
+    assert stubbed["calls"] == ["beta"]                         # no other group is counted
+    assert "pdf" in stubbed["eligible_file_types"] and "zip" not in stubbed["eligible_file_types"]
+
+
+def test_only_groups_skips_the_filetype_pass(stubbed):
+    assert suite._targets(_args(only=["alpha"])) == _expected(only={"alpha"})
+    assert "eligible_file_types" not in stubbed
+
+
+def test_only_reads_the_cached_full_pass_when_there_is_one(stubbed, monkeypatch, tmp_path):
+    monkeypatch.setenv(suite.data.CORPUS_PASS_CACHE_ENV, str(tmp_path))
+    suite._targets(_args(only=["beta", "pdf"]))
+    assert "pdf" in stubbed["eligible_file_types"]               # nothing cached yet: narrowed
+    monkeypatch.setattr(suite, "_full_filetype_pass_cached", lambda db, max_id: (db, max_id) == ("db", 123))
+    assert suite._targets(_args(only=["beta", "pdf"])) == _expected(only={"beta", "pdf"})
+    assert stubbed["eligible_file_types"] is None and stubbed["calls"][-1] == "beta"
+    del stubbed["eligible_file_types"]
+    suite._targets(_args(only=["alpha"]))                        # groups alone still skip the pass
+    assert "eligible_file_types" not in stubbed
+
+
+def test_the_cache_check_finds_the_pass_eligible_filetypes_saves(monkeypatch, tmp_path):
+    data = suite.data
+    monkeypatch.setenv(data.CORPUS_PASS_CACHE_ENV, str(tmp_path))
+    row = data.CorpusRow(1, "ab" * 32, 1, "pdf", 0, "", 10)
+    monkeypatch.setattr(data, "_stream_corpus_uncached", lambda db, **kw: iter([row]))
+    assert not suite._full_filetype_pass_cached("db", 123)
+    list(suite._eligible_filetypes("db", max_id=123, min_score=None, min_bad=0, min_good=0))
+    assert suite._full_filetype_pass_cached("db", 123)
+    assert not suite._full_filetype_pass_cached("db", 124)
+    monkeypatch.delenv(data.CORPUS_PASS_CACHE_ENV)
+    assert not suite._full_filetype_pass_cached("db", 123)
+
+
+def test_merged_spellings_stay_in_the_narrowed_pass():
+    spellings = suite.data.expand_route_filetypes(("pkg_info", "tar"))
+    assert {"pkg-info", "pkg_info", "tar.gz", "tar.zst"} <= set(spellings)
 
 
 def test_a_failing_pass_surfaces_instead_of_being_swallowed(stubbed, monkeypatch):

@@ -2,7 +2,7 @@
   "schema": "azoth.model_config.v1",
   "route": "filetypes/crx",
   "experiment_key": "bb4c1fa51a920b54",
-  "updated_at": "2026-10-28T14:34:58.911417+00:00",
+  "updated_at": "2026-12-11T17:43:46.577915+00:00",
   "train_config": {
     "benign_filetype_weights": {},
     "beta": 2.0,
@@ -12,8 +12,8 @@
     "early_stopping_rounds": 25,
     "extra_trees": false,
     "gamma": 0.0,
-    "hard_negative_fraction": 0.0,
-    "hard_negative_weight": 1.0,
+    "hard_negative_fraction": 0.3,
+    "hard_negative_weight": 10.0,
     "holdout_fraction": 0.12,
     "learner": "azoth",
     "learning_rate": 0.05,
@@ -22,7 +22,7 @@
     "min_child_samples": 100,
     "min_child_weight": 5,
     "monotone_constraints": null,
-    "n_estimators": 400,
+    "n_estimators": 800,
     "n_folds": 0,
     "num_leaves": 128,
     "num_threads": 8,
@@ -130,6 +130,16 @@
       "updated_at": "2026-10-28T14:34:58.911417+00:00",
       "source": "verified_research_installation",
       "model_revision": "18f2ce51b0956bc057f8c43cb0f658d87215fe5701b34b2a8564a1d8dd28d2d3"
+    },
+    "tuning": {
+      "date": "2026-12-11",
+      "variant": "out/experiments/tune-a-v2/azoth",
+      "previous": {
+        "n_estimators": 400,
+        "hard_negative_fraction": 0.0,
+        "hard_negative_weight": 1.0
+      },
+      "evidence": "dev recall at the route own 1500/100M budget beat both the new default (logloss + 100-tree floor) and deployed; test untouched"
     }
   },
   "ensemble_seeds": [

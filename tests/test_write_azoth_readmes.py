@@ -106,9 +106,14 @@ def test_write_levels_doc_renders_preset_table_and_exact_fpr_reference(tmp_path)
     assert "| L0 | `-0` / `level=0` | `16` | 53.00% |" in content
     assert "| **L5 (default)** | `-5` / `level=5` (or omit) | `500` | 61.00% |" in content
     assert "| L9 | `-9` / `level=9` | `8,000` | 66.00% |" in content
-    assert "## Exact FPR reference (`--fpr N`)" in content
-    assert "| **500 (L5 default)** | `--fpr 500` / `fpr=500` | 500 |" in content
-    assert "| 10,000 | `--fpr 10000` / `fpr=10000` | 10,000 |" in content
+    assert "## Recall by FPR (`--fpr N`)" in content
+    assert "| **500** | **L5** | `--fpr 500` / `fpr=500` | 500 |" in content
+    assert "| 10,000 |  | `--fpr 10000` / `fpr=10000` | 10,000 |" in content
+    # A preset off the round list gets its own row, named; an unmeasured round budget is left out.
+    assert "| 16 | L0 | `--fpr 16` / `fpr=16` | 16 |" in content
+    assert "`--fpr 150`" not in content
+    # elf's FP count at a row is its index in fpr_grid: 1 at FPR 1 is few events, 11 at FPR 500 is not.
+    assert "| 1 (few events) |" in content and "| 11 |" in content
 
 
 def test_write_levels_doc_skips_pre_curve_bundle(tmp_path):

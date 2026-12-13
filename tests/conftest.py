@@ -15,6 +15,12 @@ def _no_shared_fit_history(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_repository_cohorts(monkeypatch):
+    """Keep experiments from evaluating on the repository's route cohorts (out/autocollie/cohorts)."""
+    monkeypatch.setenv("COLLIMATOR_EVAL_COHORT_DIR", "none")
+
+
+@pytest.fixture(autouse=True)
 def _iteration_follows_a_patched_fetch(monkeypatch):
     """Tests stub the database by patching ``data.fetch_cleave_results``.
 

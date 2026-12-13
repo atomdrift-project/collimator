@@ -2,7 +2,7 @@
   "schema": "azoth.model_config.v1",
   "route": "filetypes/c",
   "experiment_key": "6ed7a895ce1687af",
-  "updated_at": "2026-07-06T06:08:56.574636789Z",
+  "updated_at": "2026-12-11T17:43:46.577915+00:00",
   "train_config": {
     "benign_filetype_weights": {},
     "beta": 1.25,
@@ -19,7 +19,7 @@
     "max_depth": 12,
     "min_child_samples": 100,
     "min_child_weight": 5,
-    "n_estimators": 400,
+    "n_estimators": 800,
     "n_folds": 0,
     "num_leaves": 96,
     "reg_alpha": 0.0,
@@ -138,6 +138,14 @@
       "roc_auc": 0.9919862334505187,
       "route": "filetypes/c",
       "updated_at": "2026-07-06T06:08:56.574636789Z"
+    },
+    "tuning": {
+      "date": "2026-12-11",
+      "variant": "out/experiments/tune-a-v1/azoth",
+      "previous": {
+        "n_estimators": 400
+      },
+      "evidence": "dev recall at the route own 1500/100M budget beat both the new default (logloss + 100-tree floor) and deployed; test untouched"
     }
   }
 }

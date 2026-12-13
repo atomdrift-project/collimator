@@ -36,6 +36,16 @@ MIN_BENIGN = 1_000  # filetypes with fewer held-out benign files are not weighte
 L0_TARGET_RATE = 0.5  # false positives per PER at the zero wire marker
 PRESET_LEVELS: tuple[int, ...] = tuple(range(10))
 PRESET_DEFAULT_LEVEL = 5
+# The FPRs every release documents and evaluates on test, beside its presets' own: round numbers (the ones
+# users pick), the same in every release so bundles compare row for row (LEVELS.md, the publish gate). Sparse
+# where test sees almost no false positives, dense from 1,000 to 7,500 where recall climbs fastest. 0 and 1 are
+# the special ends, 25 the legacy fallback, 32,767 the wire maximum.
+REFERENCE_FPRS: tuple[int, ...] = (
+    0, 1, 10, 25, 50, 100,
+    150, 200, 250, 300, 400, 500, 750,
+    1000, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 7500,
+    10000, 15000, 20000, 25000, 32767,
+)
 
 
 def logit(p) -> np.ndarray:
@@ -115,6 +125,7 @@ class HeldOut:
     labels: np.ndarray
     m0: np.ndarray  # margin against the L0 entry
     m25: np.ndarray  # margin against the L0..L25 sweep (sweep_decision)
+    row_ids: np.ndarray | None = None  # score-table row ids, for triage (scripts/triage_default_leverage.py)
 
     @property
     def benign(self) -> int:
@@ -301,14 +312,20 @@ def curve_bases(policies: dict) -> dict:
     return bases
 
 
-def curve_base_for(bases: dict, filetype: str) -> dict | None:
+def curve_base_key(bases: dict, filetype: str) -> str | None:
+    """The filetype whose base decisions ``filetype`` uses: itself, its normalized name or its container."""
     from collimator.data import normalize_archive_filetype
 
     normalized = normalize_archive_filetype(filetype)
     for key in (filetype, normalized, _CONTAINERS.get(filetype.strip())):
         if key in bases:
-            return bases[key]
+            return key
     return None
+
+
+def curve_base_for(bases: dict, filetype: str) -> dict | None:
+    key = curve_base_key(bases, filetype)
+    return None if key is None else bases[key]
 
 
 def curve_identity(config: dict, policies: dict) -> str:

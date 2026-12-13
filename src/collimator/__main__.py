@@ -654,6 +654,14 @@ def main() -> None:
              "for regularized tail behavior; goss uses gradient-based one-side sampling.",
     )
     p_exp.add_argument(
+        "--early-stopping-metric", default="average_precision",
+        help="LightGBM validation metric early stopping watches (TrainConfig.early_stopping_metric)",
+    )
+    p_exp.add_argument(
+        "--min-boost-rounds", type=int, default=0,
+        help="Trees every fit keeps before early stopping may stop it (TrainConfig.min_boost_rounds)",
+    )
+    p_exp.add_argument(
         "--extra-trees", action="store_true",
         help="LightGBM extra_trees: random splits instead of greedy. "
              "Often improves generalization at the tail (low-FPR region).",
@@ -897,6 +905,8 @@ def main() -> None:
             max_delta_step=args.max_delta_step,
             boosting_type=args.boosting_type,
             extra_trees=args.extra_trees,
+            early_stopping_metric=args.early_stopping_metric,
+            min_boost_rounds=args.min_boost_rounds,
             seed_search_k=args.seed_search_k,
             save_all_seeds=args.save_all_seeds,
             test_natural_prevalence=args.test_natural_prevalence,
