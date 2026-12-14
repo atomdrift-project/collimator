@@ -42,7 +42,6 @@ from collimator.autocollie_selection import (
     write_selection_report,
 )
 from collimator.filegroups import FILE_GROUPS, TRAINED_GROUPS, scoped_filegroup_filetypes
-from collimator.fit_resources import claim_oversize_admission, fit_wait_seconds, release_oversize_admission
 from collimator.memory import memory_shares
 
 LOG = logging.getLogger("azoth_specialist_suite")
@@ -1779,10 +1778,13 @@ def _train_target_worker(job: dict[str, Any]) -> dict[str, Any]:
 def _fit_in_own_process(job: dict[str, Any]) -> dict[str, Any]:
     """Pool entrypoint (max_tasks_per_child=1): one fit, plus its peak memory.
 
-    The peak is the largest RSS of this process plus its fixed slice of
-    extraction workers (the AZOTH_EXTRACT_WORKERS_MAX largest descendants),
-    sampled every 2s for the life of the fit. It sizes this route's slot in
-    the next run. Workers an elastic pool adds beyond the slice are admitted
+    The peak is the largest anonymous memory of this process plus its fixed
+    slice of extraction workers (the AZOTH_EXTRACT_WORKERS_MAX largest
+    descendants), sampled every 2s for the life of the fit. It sizes this
+    route's slot in the next run. Mapped file pages are left out: the
+    disk-backed matrix a fit reads is page cache the kernel evicts on demand,
+    and counting it put prod javascript's slot at 138.6 GiB on 2026-12-13,
+    more than this box can free. Workers an elastic pool adds beyond the slice are admitted
     against live memory as they start, so counting them here would reserve
     them twice and run the next suite more serially (2026-12-04, 3% sample:
     archives recorded 60 GB with its whole pool counted).
@@ -1794,7 +1796,7 @@ def _fit_in_own_process(job: dict[str, Any]) -> dict[str, Any]:
     def watch() -> None:
         nonlocal peak_kb
         while True:
-            peak_kb = max(peak_kb, _tree_rss_kb(os.getpid(), largest_descendants=slice_workers))
+            peak_kb = max(peak_kb, _tree_anon_kb(os.getpid(), largest_descendants=slice_workers))
             if done.wait(2):
                 return
 
@@ -1808,8 +1810,8 @@ def _fit_in_own_process(job: dict[str, Any]) -> dict[str, Any]:
     return {**payload, "peak_mem_gb": peak_kb / 2**20}
 
 
-def _tree_rss_kb(pid: int, largest_descendants: int | None = None) -> int:
-    """Summed RSS (KiB) of ``pid`` and its descendants; vanished ones count 0.
+def _tree_anon_kb(pid: int, largest_descendants: int | None = None) -> int:
+    """Summed anonymous memory (KiB) of ``pid`` and its descendants; vanished ones count 0.
 
     With ``largest_descendants``, only that many of the largest descendants are added.
     """
@@ -1818,7 +1820,7 @@ def _tree_rss_kb(pid: int, largest_descendants: int | None = None) -> int:
         p = stack.pop()
         try:
             with open(f"/proc/{p}/status") as status:
-                sizes.append(next(int(line.split()[1]) for line in status if line.startswith("VmRSS:")))
+                sizes.append(next(int(line.split()[1]) for line in status if line.startswith("RssAnon:")))
             for task in os.listdir(f"/proc/{p}/task"):
                 with open(f"/proc/{p}/task/{task}/children") as children:
                     stack.extend(int(child) for child in children.read().split())
@@ -1852,26 +1854,6 @@ def fit_mem_headroom_gb() -> float | None:
     return features.ram_headroom_gb(float(os.environ.get("AZOTH_MEM_RESERVE_GB", "32")))
 
 
-def admit_oversize_fit(name: str, need_gb: float, share_free_gb: float | None) -> bool:
-    """Let an idle suite start a fit larger than its share of the box.
-
-    Shares keep two concurrent suites from both admitting against the same
-    headroom, but a fit bigger than one share (full-corpus PE) could then
-    never start until the sibling chain exited — it idled the prod suite for
-    5h on 2026-11-04 and was then the critical path for another 3.5h. Admit
-    it against the undivided live headroom (which already excludes other
-    fits' unspent reservations) when the run-wide oversize ticket is free;
-    the ticket keeps two suites from doing this at the same moment. The
-    fit's own fit_reservation still guards its allocation.
-    """
-    if share_free_gb is None or need_gb <= share_free_gb:
-        return False
-    whole = fit_mem_headroom_gb()
-    if whole is None or need_gb > whole:
-        return False
-    return claim_oversize_admission(f"specialist {name} ({need_gb:.1f} GiB)")
-
-
 # Most DB fetchers one suite keeps in flight: two concurrent suites plus
 # hopper's own connections must stay under postgres's max_connections (100).
 SUITE_MAX_FETCHERS = 24
@@ -1881,7 +1863,7 @@ SUITE_MAX_FETCHERS = 24
 # run, plus this margin for corpus growth. A route never measured is assumed
 # to be as heavy as full-corpus PE (AZOTH_MEM_PER_FIT_GB), which serializes
 # it exactly as the old fixed 28 GB-per-fit clamp serialized every route.
-FIT_MEM_MARGIN = 1.2
+FIT_MEM_MARGIN = 1.1
 
 
 def fit_mem_estimate_gb(measured: dict[str, float], route: str) -> float:
@@ -1903,8 +1885,8 @@ def next_fit(
     It must fit both the budget taken at suite start and the RAM free right
     now (``free_gb``), since anything else on the box (the other chain, the
     scan server) can grow mid-run. Strictly in order, so small fits can
-    never starve a big one. An idle pool must also respect the budget: starting
-    an oversized job to force progress can instead cause a host-wide OOM.
+    never starve a big one. None while the head does not fit; a suite with
+    nothing running starts it anyway (_schedule_fits).
     """
     if not queue or n_running >= max_running:
         return None
@@ -1940,15 +1922,23 @@ def _schedule_fits(
     make_pool: Callable[[], concurrent.futures.Executor],
     fit: Callable[[dict[str, Any]], dict[str, Any]] = _fit_in_own_process,
 ) -> None:
-    """Run fits largest-first within the memory budget, recording each result."""
+    """Run fits largest-first within the memory budget, recording each result.
+
+    A slot is the route's peak last run, not a reservation, and the queue is
+    strictly in order. A suite that waited for its head's slot with nothing
+    running waited for others to free memory, which need never happen: 41h on
+    2026-11-02 and 5h on 2026-11-04 behind PE, and on 2026-12-14 javascript's
+    slot (166 GiB) was more than the box holds, so prod started none of its 90
+    routes in 7h. So a suite with nothing running starts its head whatever
+    the slot says. Slots only limit what runs beside other routes; the memory
+    of a fit is guarded where it is allocated, by fit_reservation.
+    """
     running: dict[concurrent.futures.Future, tuple[dict[str, Any], float]] = {}
 
     def failed(job: dict[str, Any]) -> dict[str, Any]:
         return {"name": job["target"]["name"], "kind": job["target"]["kind"], "error": True}
 
     with make_pool() as pool:
-        oversize_fut: concurrent.futures.Future | None = None
-
         def submit(job: dict[str, Any]) -> concurrent.futures.Future | None:
             try:
                 LOG.info("%s: starting (est %.1f GB)", job["target"]["name"], job["mem_gb"])
@@ -1963,61 +1953,36 @@ def _schedule_fits(
             running[fut] = (job, time.monotonic())
             return fut
 
-        try:
-            idle_since = None
-            while queue or running:
-                running_gb = sum(job["mem_gb"] for job, _ in running.values())
-                free_gb = fit_mem_budget_gb()
-                # A suite that started during pressure can use recovered RAM.
-                budget_gb = None if free_gb is None else running_gb + free_gb
-                while job := next_fit(
-                    queue, running_gb, len(running), budget_gb, max_running, free_gb,
-                ):
-                    if submit(job) is not None:
-                        running_gb += job["mem_gb"]
-                        if free_gb is not None:
-                            free_gb -= job["mem_gb"]
-                if (not running and queue and oversize_fut is None
-                        and admit_oversize_fit(str(queue[0]["target"]["name"]),
-                                               queue[0]["mem_gb"], free_gb)):
-                    job = queue.pop(0)
-                    LOG.info("%s: needs %.1f GiB, more than this suite's %.1f GiB share; "
-                             "admitting it against the whole box's free RAM",
-                             job["target"]["name"], job["mem_gb"], free_gb or 0)
-                    oversize_fut = submit(job)
-                    if oversize_fut is None:
-                        release_oversize_admission()
-                    continue
-                if not running and queue:
-                    if idle_since is None:
-                        idle_since = time.monotonic()
-                    elapsed = time.monotonic() - idle_since
-                    if elapsed >= fit_wait_seconds():
-                        raise MemoryError("specialist fit could not fit within available RAM; "
-                                          "reduce overlapping stages or the matrix footprint")
-                    LOG.warning("specialist admission waiting: next fit needs %.1f GiB, "
-                                "%.1f GiB available; %.0fs elapsed", queue[0]["mem_gb"],
-                                free_gb or 0, elapsed)
-                    time.sleep(30)
-                    continue
-                idle_since = None
-                done, _ = concurrent.futures.wait(
-                    running, timeout=30, return_when=concurrent.futures.FIRST_COMPLETED,
-                )
-                for fut in done:
-                    job, started = running.pop(fut)
-                    if fut is oversize_fut:
-                        release_oversize_admission()
-                        oversize_fut = None
-                    try:
-                        payload = fut.result()
-                    except Exception:
-                        LOG.exception("%s: worker raised", job["target"]["name"])
-                        payload = failed(job)
-                    record(job, payload, time.monotonic() - started)
-        finally:
-            if oversize_fut is not None:
-                release_oversize_admission()
+        while queue or running:
+            running_gb = sum(job["mem_gb"] for job, _ in running.values())
+            free_gb = fit_mem_budget_gb()
+            # A suite that started during pressure can use recovered RAM.
+            budget_gb = None if free_gb is None else running_gb + free_gb
+            while job := next_fit(
+                queue, running_gb, len(running), budget_gb, max_running, free_gb,
+            ):
+                if submit(job) is not None:
+                    running_gb += job["mem_gb"]
+                    if free_gb is not None:
+                        free_gb -= job["mem_gb"]
+            if not running and queue:
+                job = queue.pop(0)
+                LOG.info("%s: its %.1f GiB slot is not free (%.1f GiB is), but nothing else is "
+                         "running here; starting it, its fit waits for memory at admission",
+                         job["target"]["name"], job["mem_gb"], free_gb or 0)
+                submit(job)
+                continue
+            done, _ = concurrent.futures.wait(
+                running, timeout=30, return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            for fut in done:
+                job, started = running.pop(fut)
+                try:
+                    payload = fut.result()
+                except Exception:
+                    LOG.exception("%s: worker raised", job["target"]["name"])
+                    payload = failed(job)
+                record(job, payload, time.monotonic() - started)
 
 
 def _load_fit_mem(path: Path) -> dict[str, float]:

@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
-from collimator import keywords, train
+from collimator import fit_resources, keywords, train
 
 
 def _matrix(rng, rows=600, noise=40):
@@ -78,3 +78,57 @@ def test_lean_training_matches_the_two_copy_path(selecting, monkeypatch):
     assert lean.metrics == plain.metrics
     assert np.array_equal(lean.feature_means, plain.feature_means)
     assert np.array_equal(lean.feature_stds, plain.feature_stds)
+
+
+def test_rows_of_a_disk_backed_matrix_stay_on_disk(tmp_path, monkeypatch):
+    X, _, _ = _matrix(np.random.default_rng(4))
+    stored = tmp_path / "scratch" / "matrix-1"
+    stored.mkdir(parents=True)
+    mapped = sp.csr_matrix(X.shape, dtype=np.float32)
+    for name, array, dtype in (("data", X.data, np.float32), ("indices", X.indices, np.int64),
+                               ("indptr", X.indptr, np.int64)):
+        array.astype(dtype).tofile(stored / name)
+        setattr(mapped, name, np.memmap(stored / name, dtype=dtype, mode="r"))
+    rows = np.random.default_rng(5).permutation(X.shape[0])[:400]
+    keep = np.ones(X.shape[1], dtype=bool)
+    keep[[3, 7, 11]] = False
+    monkeypatch.setattr(train, "_FIT_ROWS_CHUNK", 37)
+    # Only a fit admitted that way spills: rows that fit in memory stay there.
+    assert not isinstance(train._fit_rows(mapped, rows).data, np.memmap)
+    for mask in (None, keep):
+        with fit_resources.spilling():
+            lean = train._fit_rows(mapped, rows, mask)
+        assert isinstance(lean.data, np.memmap) and isinstance(lean.indices, np.memmap)
+        assert lean.indices.dtype == np.int32
+        _same(lean, train._fit_rows(X, rows, mask))
+    # Never named: nothing is left beside the matrix, however the fit ends.
+    assert sorted(p.name for p in stored.iterdir()) == ["data", "indices", "indptr"]
+    # An in-memory matrix keeps its rows in memory, and so does one with nowhere to write.
+    with fit_resources.spilling():
+        assert not isinstance(train._fit_rows(X, rows).data, np.memmap)
+
+    def full(*args):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(train.os, "posix_fallocate", full)
+    with fit_resources.spilling():
+        fallback = train._fit_rows(mapped, rows, keep)
+    assert not isinstance(fallback.data, np.memmap)
+    _same(fallback, train._fit_rows(X, rows, keep))
+
+
+def test_training_on_a_disk_backed_matrix_matches_memory(selecting, tmp_path):
+    rng = np.random.default_rng(6)
+    X, y, names = _matrix(rng, rows=900)
+    mapped = sp.csr_matrix(X.shape, dtype=np.float32)
+    for name, dtype in (("data", np.float32), ("indices", np.int64), ("indptr", np.int64)):
+        getattr(X, name).astype(dtype).tofile(tmp_path / name)
+        setattr(mapped, name, np.memmap(tmp_path / name, dtype=dtype, mode="r"))
+    config = train.TrainConfig(learner="azoth", device="cpu", n_folds=0, n_estimators=12, num_leaves=6,
+                               min_child_samples=5, min_child_weight=0, seed=7, holdout_fraction=.2,
+                               hard_negative_fraction=.3, hard_negative_weight=5.0, num_threads=1)
+    with fit_resources.spilling():
+        on_disk = train.train(mapped, y, config, feature_names=names)
+    in_memory = train.train(X, y, config, feature_names=names)
+    assert on_disk.model.booster_.model_to_string() == in_memory.model.booster_.model_to_string()
+    assert on_disk.metrics == in_memory.metrics

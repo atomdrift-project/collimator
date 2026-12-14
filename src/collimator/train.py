@@ -6,9 +6,11 @@ from .profiling import timed
 
 import logging
 import os
+import tempfile
 import time
 import warnings
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -30,7 +32,7 @@ from sklearn.model_selection import StratifiedKFold, train_test_split
 
 from .model import _shape_args, booster_device, create_classifier, predict_proba
 from . import keywords as _keywords
-from .fit_resources import budgeted_fit
+from .fit_resources import budgeted_fit, rows_on_disk
 
 log = logging.getLogger(__name__)
 
@@ -136,8 +138,35 @@ def _keyword_columns(X, rows, labels, feature_names):
     return (None if keep.all() else keep), stats
 
 
+def _row_files(X, sizes):
+    """Unnamed files beside disk-backed ``X``, ``sizes`` bytes claimed; None for memory.
+
+    Only for a fit admitted with its rows on disk (fit_resources.rows_on_disk),
+    which happens only when they would not fit in memory: writing them costs
+    time. The model reads them through the page cache, which the kernel evicts
+    and reads back on demand, so they cost no anonymous memory while LightGBM
+    builds and trains on its own binned copy: 8 bytes a stored value, 31 of
+    prod javascript's 98 GiB (2026-12-12). The model is the same bit for bit.
+    """
+    source = getattr(X.data, "filename", None)
+    if not rows_on_disk() or source is None or not sizes[0]:
+        return None
+    files = []
+    try:
+        for size in sizes:
+            # Never named, so nothing is left behind however the fit ends.
+            files.append(tempfile.TemporaryFile(dir=Path(source).parent))
+            os.posix_fallocate(files[-1].fileno(), 0, size)  # a full disk fails here, not mid-write
+        return files
+    except OSError as error:
+        for file in files:
+            file.close()
+        log.warning("fit rows stay in memory: no scratch beside %s (%s)", source, error)
+        return None
+
+
 def _fit_rows(X, rows, keep=None):
-    """Rows ``rows`` of CSR ``X`` as the single in-memory copy a fit trains on.
+    """Rows ``rows`` of CSR ``X`` as the single copy a fit trains on.
 
     ``X[rows]`` followed by ``keywords.select_for_fit`` holds the rows twice
     (three times while scipy rebuilds the masked copy), and past 2^31 stored
@@ -169,14 +198,29 @@ def _fit_rows(X, rows, keep=None):
     indptr = np.concatenate(([0], np.cumsum(lengths, dtype=np.int64)))
     total = int(indptr[-1])
     limit = np.iinfo(np.int32).max
-    data = np.empty(total, dtype=X.dtype)
-    indices = np.empty(total, dtype=np.int32 if X.shape[1] <= limit else np.int64)
+    dtypes = (X.dtype, np.dtype(np.int32 if X.shape[1] <= limit else np.int64))
+    files = _row_files(X, [total * dtype.itemsize for dtype in dtypes])
+    arrays = None if files else [np.empty(total, dtype=dtype) for dtype in dtypes]
     for start in range(0, len(rows), _FIT_ROWS_CHUNK):
         block = X[rows[start:start + _FIT_ROWS_CHUNK]]
         chosen = kept(block)
-        low, high = indptr[start], indptr[start + block.shape[0]]
-        data[low:high] = block.data if chosen is None else block.data[chosen]
-        indices[low:high] = block.indices if chosen is None else block.indices[chosen]
+        parts = (block.data, block.indices) if chosen is None else (block.data[chosen], block.indices[chosen])
+        if files:
+            # In order, so plain appends: writing through a mapping faults every page.
+            for file, part, dtype in zip(files, parts, dtypes):
+                file.write(part.astype(dtype, copy=False))
+        else:
+            low, high = indptr[start], indptr[start + block.shape[0]]
+            for array, part in zip(arrays, parts):
+                array[low:high] = part
+    if files:
+        arrays = []
+        for file, dtype in zip(files, dtypes):
+            with file:
+                file.flush()
+                os.fdatasync(file.fileno())  # clean pages: the kernel can drop them at once
+                arrays.append(np.memmap(file, dtype=dtype, mode="r", shape=(total,)))
+    data, indices = arrays
     out = sp.csr_matrix((len(rows), X.shape[1]), dtype=X.dtype)
     out.data, out.indices = data, indices
     out.indptr = indptr.astype(indices.dtype) if total <= limit else indptr

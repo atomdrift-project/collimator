@@ -555,45 +555,6 @@ def test_finished_chain_releases_memory_for_waiting_pe(meminfo_at, tmp_path, mon
     assert suite.next_fit(queue, 0, 0, budget, 4, budget) == {'mem_gb': 65.8}
 
 
-def test_idle_suite_admits_fit_larger_than_its_share(meminfo_at, tmp_path, monkeypatch):
-    # 2026-11-04: PE needed 65.8 GiB, each of two suites saw half of ~113 GiB,
-    # so prod idled 5h until the fold chain exited.
-    meminfo_at(145)
-    monkeypatch.setenv('AZOTH_MEM_RESERVE_GB', '32')
-    monkeypatch.setenv('AZOTH_CONCURRENT_SUITES', '2')
-    monkeypatch.setenv('COLLIMATOR_FIT_RESOURCE_DIR', str(tmp_path))
-    share = suite.fit_mem_budget_gb()
-    assert share == pytest.approx(56.5)
-    assert suite.next_fit([{'mem_gb': 65.8}], 0, 0, share, 4, share) is None
-    assert suite.admit_oversize_fit('pe', 65.8, share)
-    # The ticket is held: a sibling suite cannot also claim the whole box.
-    assert (tmp_path / 'oversize.json').exists()
-    suite.release_oversize_admission()
-    # A fit that fits its share takes the normal path, and one larger than
-    # the whole box's free RAM still waits.
-    assert not suite.admit_oversize_fit('small', 10, share)
-    assert not suite.admit_oversize_fit('huge', 120, share)
-    assert not (tmp_path / 'oversize.json').exists()
-
-
-def test_oversize_admission_respects_sibling_ticket(meminfo_at, tmp_path, monkeypatch):
-    import subprocess
-    import sys
-
-    meminfo_at(145)
-    monkeypatch.setenv('AZOTH_MEM_RESERVE_GB', '32')
-    monkeypatch.setenv('AZOTH_CONCURRENT_SUITES', '2')
-    monkeypatch.setenv('COLLIMATOR_FIT_RESOURCE_DIR', str(tmp_path))
-    sibling = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
-    try:
-        start = Path(f'/proc/{sibling.pid}/stat').read_text().rsplit(')', 1)[1].split()[19]
-        (tmp_path / 'oversize.json').write_text(json.dumps(dict(pid=sibling.pid, start=start)))
-        assert not suite.admit_oversize_fit('pe', 65.8, suite.fit_mem_budget_gb())
-    finally:
-        sibling.kill()
-        sibling.wait()
-
-
 def _fit_jobs(*sizes):
     return [{'target': {'name': name, 'kind': 'filetype'}, 'mem_gb': gb} for name, gb in sizes]
 
@@ -602,51 +563,64 @@ def _echo_fit(job):
     return {'name': job['target']['name'], 'kind': 'filetype'}
 
 
-def test_scheduler_starts_oversize_head_while_sibling_chain_runs(meminfo_at, tmp_path, monkeypatch):
+def test_an_idle_suite_starts_its_head_whatever_its_slot(meminfo_at, monkeypatch):
+    # 2026-11-04: PE's slot was more than one suite's share and prod idled 5h. 2026-12-14:
+    # javascript's slot (166 GiB) was more than the box holds and prod started nothing in 7h.
     import concurrent.futures
+    import threading
 
-    meminfo_at(145)
+    meminfo_at(30)  # under the reserve: no slot below fits, not even lua's
     monkeypatch.setenv('AZOTH_MEM_RESERVE_GB', '32')
     monkeypatch.setenv('AZOTH_CONCURRENT_SUITES', '2')
-    monkeypatch.setenv('COLLIMATOR_FIT_RESOURCE_DIR', str(tmp_path))
-    monkeypatch.setattr(suite.time, 'sleep', lambda _s: None)
+    monkeypatch.setattr(suite.time, 'sleep', lambda _s: pytest.fail('an idle suite must not wait'))
+    gate, together, active = threading.Lock(), [], []
+
+    def fit(job):
+        with gate:
+            active.append(job['target']['name'])
+            together.append(len(active))
+        with gate:
+            active.remove(job['target']['name'])
+        return _echo_fit(job)
+
     recorded = []
     suite._schedule_fits(
-        _fit_jobs(('pe', 65.8), ('scripts', 34.5), ('lua', 1.6)), 4,
+        _fit_jobs(('javascript', 166.4), ('pe', 65.8), ('lua', 1.6)), 4,
         lambda job, payload, _s: recorded.append((job['target']['name'], payload.get('error'))),
-        lambda: concurrent.futures.ThreadPoolExecutor(4), fit=_echo_fit,
+        lambda: concurrent.futures.ThreadPoolExecutor(4), fit=fit,
     )
-    assert sorted(recorded) == [('lua', None), ('pe', None), ('scripts', None)]
-    assert not (tmp_path / 'oversize.json').exists()
+    # In queue order, and one at a time: a slot still limits what runs beside another route.
+    assert recorded == [('javascript', None), ('pe', None), ('lua', None)]
+    assert max(together) == 1
 
 
-def test_scheduler_still_waits_when_sibling_holds_the_ticket(meminfo_at, tmp_path, monkeypatch):
+def test_routes_that_fit_still_run_beside_a_head_that_did_not(meminfo_at, monkeypatch):
     import concurrent.futures
-    import subprocess
-    import sys
+    import threading
 
-    meminfo_at(145)
+    meminfo_at(145)  # each of two suites is offered 56.5 GiB
     monkeypatch.setenv('AZOTH_MEM_RESERVE_GB', '32')
     monkeypatch.setenv('AZOTH_CONCURRENT_SUITES', '2')
-    monkeypatch.setenv('COLLIMATOR_FIT_RESOURCE_DIR', str(tmp_path))
-    monkeypatch.setenv('COLLIMATOR_FIT_WAIT_SECONDS', '0.05')
-    real_sleep = suite.time.sleep
-    monkeypatch.setattr(suite.time, 'sleep', lambda _s: real_sleep(0.02))
-    sibling = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
-    try:
-        start = Path(f'/proc/{sibling.pid}/stat').read_text().rsplit(')', 1)[1].split()[19]
-        (tmp_path / 'oversize.json').write_text(json.dumps(dict(pid=sibling.pid, start=start)))
-        recorded = []
-        with pytest.raises(MemoryError):
-            suite._schedule_fits(
-                _fit_jobs(('pe', 65.8)), 4, lambda *a: recorded.append(a),
-                lambda: concurrent.futures.ThreadPoolExecutor(4), fit=_echo_fit,
-            )
-        assert recorded == []
-        assert json.loads((tmp_path / 'oversize.json').read_text())['pid'] == sibling.pid
-    finally:
-        sibling.kill()
-        sibling.wait()
+    head_running, release = threading.Event(), threading.Event()
+    started = []
+
+    def fit(job):
+        started.append(job['target']['name'])
+        if job['target']['name'] == 'javascript':
+            head_running.set()
+            assert release.wait(10)
+        else:
+            assert head_running.is_set()
+            release.set()
+        return _echo_fit(job)
+
+    recorded = []
+    suite._schedule_fits(
+        _fit_jobs(('javascript', 166.4), ('scripts', 34.5)), 4,
+        lambda job, payload, _s: recorded.append(job['target']['name']),
+        lambda: concurrent.futures.ThreadPoolExecutor(4), fit=fit,
+    )
+    assert started == ['javascript', 'scripts'] and sorted(recorded) == ['javascript', 'scripts']
 
 
 def test_fit_mem_budget_is_none_when_meminfo_unreadable(monkeypatch) -> None:
@@ -663,7 +637,7 @@ def test_fit_mem_budget_is_none_when_meminfo_unreadable(monkeypatch) -> None:
 
 def test_fit_mem_estimate_uses_last_measurement_with_margin(monkeypatch) -> None:
     monkeypatch.delenv("AZOTH_MEM_PER_FIT_GB", raising=False)
-    assert suite.fit_mem_estimate_gb({"pe": 20.0}, "pe") == pytest.approx(24.0)
+    assert suite.fit_mem_estimate_gb({"pe": 20.0}, "pe") == pytest.approx(22.0)
     # Never measured: assume the heaviest known fit, as the old clamp did.
     assert suite.fit_mem_estimate_gb({"pe": 20.0}, "lua") == 28.0
 
@@ -705,32 +679,41 @@ def test_fit_mem_file_round_trips_and_tolerates_garbage(tmp_path) -> None:
 
 
 @pytest.mark.skipif(not Path("/proc/self/status").exists(), reason="needs Linux /proc")
-def test_tree_rss_counts_the_fit_and_its_workers() -> None:
+def test_tree_anon_counts_the_fit_and_its_workers(tmp_path) -> None:
     import os
     import subprocess
     import sys
 
-    def rss_kb(pid: int) -> int:
+    def anon_kb(pid: int) -> int:
         with open(f"/proc/{pid}/status") as status:
-            return next(int(line.split()[1]) for line in status if line.startswith("VmRSS:"))
+            return next(int(line.split()[1]) for line in status if line.startswith("RssAnon:"))
 
     worker = subprocess.Popen(
         [sys.executable, "-c", "import time; b = bytearray(64 << 20); time.sleep(10)"],
     )
     try:
         for _ in range(50):  # wait for the worker to allocate
-            if rss_kb(worker.pid) > 60 << 10:
+            if anon_kb(worker.pid) > 60 << 10:
                 break
             __import__("time").sleep(0.1)
-        total = suite._tree_rss_kb(os.getpid())
-        assert total >= rss_kb(os.getpid()) + (60 << 10)
+        total = suite._tree_anon_kb(os.getpid())
+        assert total >= anon_kb(os.getpid()) + (60 << 10)
         # Only the fixed slice of workers counts toward a route's slot.
-        assert suite._tree_rss_kb(os.getpid(), largest_descendants=1) >= rss_kb(os.getpid()) + (60 << 10)
-        assert suite._tree_rss_kb(os.getpid(), largest_descendants=0) < total - (50 << 10)
+        assert suite._tree_anon_kb(os.getpid(), largest_descendants=1) >= anon_kb(os.getpid()) + (60 << 10)
+        assert suite._tree_anon_kb(os.getpid(), largest_descendants=0) < total - (50 << 10)
     finally:
         worker.kill()
         worker.wait()
-    assert suite._tree_rss_kb(worker.pid) == 0  # gone: counts nothing
+    assert suite._tree_anon_kb(worker.pid) == 0  # gone: counts nothing
+    # A mapped file is page cache the kernel can evict: it is not part of a route's slot.
+    import mmap
+
+    path = tmp_path / "matrix"
+    path.write_bytes(bytes(64 << 20))
+    before = suite._tree_anon_kb(os.getpid(), largest_descendants=0)
+    with path.open("rb") as source, mmap.mmap(source.fileno(), 0, prot=mmap.PROT_READ) as mapped:
+        assert sum(mapped[i] for i in range(0, len(mapped), 4096)) == 0  # touch every page
+        assert suite._tree_anon_kb(os.getpid(), largest_descendants=0) < before + (16 << 10)
 
 
 def test_allowlist_family_entry_admits_discovered_tiered_quadgrams():

@@ -6,6 +6,7 @@ makes simultaneous admissions atomic; PID start times reject stale leases.
 """
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import wraps
 import fcntl
 import gc
@@ -14,6 +15,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import threading
 import time
 import uuid
 
@@ -95,50 +97,6 @@ def _locked(directory):
         temporary = path / 'fits.json.tmp'
         temporary.write_text(json.dumps(entries))
         os.replace(temporary, state)
-
-
-def claim_oversize_admission(holder):
-    """Atomically take the run's single oversize-admission ticket.
-
-    Concurrent training chains each admit fits against their share of RAM. A
-    fit larger than any share would otherwise wait until the sibling chain
-    exits (on 2026-11-04, PE waited 5h; on 2026-11-02, 41h). The ticket lets
-    one idle suite at a time admit such a fit against the whole box instead,
-    so two suites never claim the same undivided headroom at once. Returns
-    False when another live process holds it, or when no resource directory
-    coordinates the run.
-    """
-    directory = os.getenv('COLLIMATOR_FIT_RESOURCE_DIR')
-    if not directory:
-        return False
-    me = _process(os.getpid())
-    if me is None:
-        return False
-    with _locked(directory):
-        path = Path(directory) / 'oversize.json'
-        try:
-            current = json.loads(path.read_text())
-        except (FileNotFoundError, ValueError):
-            current = None
-        if current and current.get('pid') != os.getpid() and _live([current]):
-            return False
-        temporary = path.with_name(f'oversize.json.tmp.{os.getpid()}')
-        temporary.write_text(json.dumps(dict(pid=os.getpid(), start=me[0], holder=holder)))
-        os.replace(temporary, path)
-    return True
-
-
-def release_oversize_admission():
-    directory = os.getenv('COLLIMATOR_FIT_RESOURCE_DIR')
-    if not directory:
-        return
-    with _locked(directory):
-        path = Path(directory) / 'oversize.json'
-        try:
-            if json.loads(path.read_text()).get('pid') == os.getpid():
-                path.unlink()
-        except (FileNotFoundError, ValueError):
-            pass
 
 
 def reserved_headroom_gb():
@@ -362,7 +320,35 @@ def _diagnosis():
         return 'diagnosis unavailable'
 
 
-def _fit_shape(matrix, config):
+def can_spill(matrix, config):
+    """Whether a fit of ``matrix`` could keep its rows on disk (train._row_files).
+
+    Only a single fit of a disk-backed CSR matrix gathers its rows once into
+    a copy of its own, and only that copy can go to disk.
+    """
+    return (config is not None and config.n_folds < 2 and hasattr(matrix, 'indptr')
+            and getattr(matrix.data, 'filename', None) is not None)
+
+
+_ROWS_ON_DISK = ContextVar('rows_on_disk', default=False)
+
+
+def rows_on_disk():
+    """True inside a fit admitted only because its rows go to disk."""
+    return _ROWS_ON_DISK.get()
+
+
+@contextmanager
+def spilling(on=True):
+    """Within this block, fits keep their gathered rows on disk."""
+    token = _ROWS_ON_DISK.set(on)
+    try:
+        yield
+    finally:
+        _ROWS_ON_DISK.reset(token)
+
+
+def _fit_shape(matrix, config, spilled=False):
     """(kind, matrix GiB, histogram GiB, default multiplier) of one fit."""
     if hasattr(matrix, 'indptr'):
         size = sum(a.nbytes for a in (matrix.data, matrix.indices, matrix.indptr))
@@ -373,10 +359,18 @@ def _fit_shape(matrix, config):
     # Bound an additional 256-bin gradient/hessian workspace per feature/thread.
     threads = max(1, getattr(config, 'num_threads', None) or 8)
     histogram = matrix.shape[1] * 256 * 16 * threads / 2**30
+    if cv:
+        return 'cv', size / 2**30, histogram, 3.5
+    if spilled:
+        # Rows on disk leave LightGBM: 2.6 KiB a row for its dataset and 1.9 KiB more while
+        # training on fold javascript (1.8M-row sample, 2026-12-14), together 1.0x the
+        # extracted matrix, plus the holdout's copy. Its own kind: peaks of fits that held
+        # their rows say nothing about these.
+        return 'single-mapped', size / 2**30, histogram, 1.4
     # A single fit holds its rows once, with 4-byte column indices (train._fit_rows), beside
     # LightGBM's dataset and working memory: prod javascript, 54.5 GiB extracted, peaked at
     # 97.5 GiB (1.8x) on 2026-12-12. It was 2.5 while the rows were also held unmasked.
-    return ('cv' if cv else 'single'), size / 2**30, histogram, (3.5 if cv else 2.0)
+    return 'single', size / 2**30, histogram, 2.0
 
 
 # Learning the multiplier from measured peaks. Matrices below this size are
@@ -432,41 +426,64 @@ def learned_multiplier(kind, default):
     return min(default, max(_HISTORY_FLOOR, max(ratios[-_HISTORY_RECENT:]) * _HISTORY_SAFETY))
 
 
-def estimate_fit_gb(matrix, config):
+def estimate_fit_gb(matrix, config, spilled=False):
     # The original matrix is already accounted for by current memory usage.
     # Budget another split, native learner storage, and temporary work. CV
     # needs an extra subset. Never use row count alone for sparse matrices.
-    kind, size, histogram, default = _fit_shape(matrix, config)
+    kind, size, histogram, default = _fit_shape(matrix, config, spilled)
     return 2.0 + learned_multiplier(kind, default) * size + histogram
 
 
-def _reset_peak():
-    """Restart this process's peak-RSS counter; its current RSS in GiB, or None."""
-    try:
-        Path('/proc/self/clear_refs').write_text('5')
-        return _status_gib('VmRSS:')
-    except OSError:
-        return None
+_PEAK_SAMPLE_SECONDS = 1.0
 
 
-def _status_gib(field):
-    try:
-        for line in Path('/proc/self/status').read_text().splitlines():
-            if line.startswith(field):
-                return int(line.split()[1]) / 2**20
-    except (OSError, ValueError, IndexError):
-        pass
-    return None
+class _AnonymousPeak:
+    """How far this process's anonymous memory rose over a block, in GiB.
+
+    Sampled, because the kernel keeps a high-water mark only for all resident
+    pages (VmHWM), and those include mapped files: a fit reading a disk-backed
+    matrix showed up to that matrix's size more than it allocated (prod
+    javascript 128 GiB for 98 on 2026-12-13), and every estimate learned from
+    such peaks asked for memory the fit never needed.
+    """
+
+    def __enter__(self):
+        self.base = self.peak = self._now()
+        self._done = threading.Event()
+        self._watcher = threading.Thread(target=self._watch, daemon=True)
+        self._watcher.start()
+        return self
+
+    @staticmethod
+    def _now():
+        process = _process(os.getpid())
+        return None if process is None else process[1]
+
+    def _sample(self):
+        now = self._now()
+        if now is not None and self.peak is not None:
+            self.peak = max(self.peak, now)
+
+    def _watch(self):
+        while not self._done.wait(_PEAK_SAMPLE_SECONDS):
+            self._sample()
+
+    def __exit__(self, *exc):
+        self._done.set()
+        self._watcher.join()
+        self._sample()
+
+    @property
+    def growth(self):
+        return None if self.base is None or self.peak is None else max(0.0, self.peak - self.base)
 
 
-def _record_peak(matrix, config, estimate, base):
+def _record_peak(matrix, config, estimate, growth, spilled=False):
     """Log a finished fit's measured peak growth and add it to the history."""
-    peak = _status_gib('VmHWM:')
-    if base is None or peak is None:
+    if growth is None:
         return
-    kind, size, histogram, _ = _fit_shape(matrix, config)
-    growth = max(0.0, peak - base)
-    log.info('fit peak: %.1f GiB above its starting RSS; budgeted %.1f GiB (%s fit, %.1f GiB matrix)',
+    kind, size, histogram, _ = _fit_shape(matrix, config, spilled)
+    log.info('fit peak: %.1f GiB anonymous above its start; budgeted %.1f GiB (%s fit, %.1f GiB matrix)',
              growth, estimate, kind, size)
     path = _history_path()
     if path is None:
@@ -484,11 +501,18 @@ def _record_peak(matrix, config, estimate, base):
 
 
 @contextmanager
-def fit_reservation(need):
+def fit_reservation(need, spill_need=None):
+    """Wait until ``need`` GiB is free and hold it for the block.
+
+    With ``spill_need`` (the same fit with its rows on disk), take ``need``
+    whenever it fits, so a fit is never slowed while memory is free, and
+    ``spill_need`` only when that alone fits. Yields True for the latter.
+    """
     directory = os.getenv('COLLIMATOR_FIT_RESOURCE_DIR')
     if not directory:
-        yield
+        yield False
         return
+    least = need if spill_need is None else min(need, spill_need)
     release_unused_memory('before fit admission')
     token = uuid.uuid4().hex
     started = time.monotonic()
@@ -504,7 +528,9 @@ def fit_reservation(need):
             with _locked(directory) as entries:
                 headroom = _available()
                 reserved = _unspent(entries)
-                admitted = need <= max(0, headroom - reserved)
+                free = max(0, headroom - reserved)
+                spilled = need > free and least < need and least <= free
+                admitted = need <= free or spilled
                 # Nothing else holds a reservation: waiting cannot free
                 # memory a fit would return, only memory idle workers retain.
                 now = time.monotonic()
@@ -512,18 +538,21 @@ def fit_reservation(need):
                 if (not admitted and quiet_since is not None and stall_seconds() > 0
                         and now - quiet_since >= stall_seconds()):
                     hard = _hard_headroom()
-                    if hard is not None and need <= hard:
+                    if hard is not None and least <= hard:
                         admitted = escaped = True
+                        spilled = least < need and need > hard
                 if admitted:
                     process = _process(os.getpid())
                     if process is None:
                         raise RuntimeError('cannot identify process for fit reservation')
+                    taken = least if spilled else need
                     entries.append(dict(token=token, pid=os.getpid(), start=process[0],
-                                        base_anon=process[1], need=need))
+                                        base_anon=process[1], need=taken))
             if admitted:
-                log.info('fit admitted: %.1f GiB additional budget, %.1f GiB headroom, '
-                         '%.1f GiB reserved by other fits; waited %.1fs',
-                         need, headroom, reserved, time.monotonic() - started)
+                log.info('fit admitted: %.1f GiB additional budget%s, %.1f GiB headroom, '
+                         '%.1f GiB reserved by other fits; waited %.1fs', taken,
+                         f' with its rows on disk ({need:.1f} GiB with them in memory)' if spilled else '',
+                         headroom, reserved, time.monotonic() - started)
                 if escaped:
                     log.warning('fit admitted past the soft limit after %.0fs with no fit in flight; '
                                 'hard headroom still covers it: %s',
@@ -531,19 +560,19 @@ def fit_reservation(need):
                 break
             elapsed = time.monotonic() - started
             if elapsed >= timeout:
-                raise MemoryError(f'fit needs {need:.1f} GiB additional RAM; only '
+                raise MemoryError(f'fit needs {least:.1f} GiB additional RAM; only '
                                   f'{max(0, headroom - reserved):.1f} GiB available after '
                                   f'{elapsed:.0f}s. Reduce overlapping stages or the matrix footprint.')
             if elapsed - last_log >= 30:
                 log.warning('fit waiting BEFORE allocation: needs %.1f GiB additional, '
                             '%.1f GiB headroom, %.1f GiB reserved by fits; '
                             'host reserve %.1f GiB; %.0fs elapsed; %s; %s',
-                            need, headroom, reserved, host_reserve_gb(), elapsed,
+                            least, headroom, reserved, host_reserve_gb(), elapsed,
                             'no admission deadline' if math.isinf(timeout) else
                             f'explicit admission deadline {timeout:.0f}s', _diagnosis())
                 last_log = elapsed
             time.sleep(min(max(.1, interval), timeout - elapsed))
-        yield
+        yield spilled
     finally:
         with _locked(directory) as entries:
             entries[:] = [entry for entry in entries if entry['token'] != token]
@@ -553,14 +582,15 @@ def budgeted_fit(fn):
     @wraps(fn)
     def wrapped(X, y, config=None, *args, **kwargs):
         estimate = estimate_fit_gb(X, config)
-        with fit_reservation(estimate):
-            base = _reset_peak()
+        spill = estimate_fit_gb(X, config, spilled=True) if can_spill(X, config) else None
+        with fit_reservation(estimate, spill) as spilled:
             try:
-                result = fn(X, y, config, *args, **kwargs)
+                with spilling(spilled), _AnonymousPeak() as peak:
+                    result = fn(X, y, config, *args, **kwargs)
             finally:
                 if os.getenv('COLLIMATOR_FIT_RESOURCE_DIR'):
                     release_unused_memory('after fit')
             # Only a fit that finished says what a fit of this size needs.
-            _record_peak(X, config, estimate, base)
+            _record_peak(X, config, spill if spilled else estimate, peak.growth, spilled)
             return result
     return wrapped

@@ -155,6 +155,59 @@ def test_estimate_scales_with_matrix_threads_and_cv():
                                      SimpleNamespace(n_folds=0, num_threads=8)) > small
 
 
+def _disk_backed(tmp_path, rows=2000, columns=50):
+    import numpy as np
+    import scipy.sparse as sp
+    X = sp.random(rows, columns, density=0.2, format='csr', dtype=np.float32, random_state=0)
+    mapped = sp.csr_matrix(X.shape, dtype=np.float32)
+    X.data.tofile(tmp_path / 'data')
+    mapped.data = np.memmap(tmp_path / 'data', dtype=np.float32, mode='r')
+    mapped.indices, mapped.indptr = X.indices, X.indptr
+    return X, mapped
+
+
+def test_rows_on_disk_are_budgeted_as_their_own_kind(tmp_path):
+    from types import SimpleNamespace
+    config = SimpleNamespace(n_folds=0, num_threads=8)
+    X, mapped = _disk_backed(tmp_path)
+    assert not resources.can_spill(X, config)
+    assert resources.can_spill(mapped, config)
+    assert not resources.can_spill(mapped, SimpleNamespace(n_folds=5, num_threads=8))
+    assert resources._fit_shape(mapped, config)[::3] == ('single', 2.0)
+    # Its own history: peaks of fits that hold their rows in memory say nothing about these.
+    assert resources._fit_shape(mapped, config, spilled=True)[::3] == ('single-mapped', 1.4)
+    assert resources.estimate_fit_gb(mapped, config, spilled=True) < resources.estimate_fit_gb(mapped, config)
+
+
+def test_a_fit_spills_its_rows_only_when_they_would_not_fit(tmp_path, monkeypatch):
+    import numpy as np
+    from types import SimpleNamespace
+    monkeypatch.setenv('COLLIMATOR_FIT_RESOURCE_DIR', str(tmp_path / 'state'))
+    monkeypatch.setenv('COLLIMATOR_FIT_HISTORY_FILE', str(tmp_path / 'history.jsonl'))
+    config = SimpleNamespace(n_folds=0, num_threads=1)
+    _, mapped = _disk_backed(tmp_path, rows=200_000, columns=500)
+    in_memory = resources.estimate_fit_gb(mapped, config)
+    on_disk = resources.estimate_fit_gb(mapped, config, spilled=True)
+    seen = []
+
+    @resources.budgeted_fit
+    def fit(X, y, config):
+        seen.append(resources.rows_on_disk())
+
+    monkeypatch.setattr(resources, '_available', lambda: in_memory + 1)
+    fit(mapped, np.zeros(mapped.shape[0]), config)
+    monkeypatch.setattr(resources, '_available', lambda: (in_memory + on_disk) / 2)
+    fit(mapped, np.zeros(mapped.shape[0]), config)
+    assert seen == [False, True]
+    assert not resources.rows_on_disk()  # only for the fit's own block
+    kinds = [json.loads(line)['kind'] for line in (tmp_path / 'history.jsonl').read_text().splitlines()]
+    assert kinds == ['single', 'single-mapped']
+    # Without a coordinated run nothing is measured, and rows stay in memory.
+    monkeypatch.delenv('COLLIMATOR_FIT_RESOURCE_DIR')
+    fit(mapped, np.zeros(mapped.shape[0]), config)
+    assert seen[-1] is False
+
+
 def _history(path, *records):
     path.write_text(''.join(json.dumps(dict(kind='cv', histogram_gb=1.0, estimate_gb=0, time=0) | r) + '\n'
                             for r in records))
@@ -198,24 +251,33 @@ def test_history_is_off_when_disabled_and_for_ad_hoc_fits(monkeypatch):
     assert resources._history_path().name == 'fit-history.jsonl'
 
 
-@pytest.mark.skipif(not Path('/proc/self/clear_refs').exists(), reason='peaks are measured through /proc')
+@pytest.mark.skipif(not Path('/proc/self/status').exists(), reason='peaks are measured through /proc')
 def test_a_finished_fit_records_its_measured_peak(tmp_path, monkeypatch):
+    import mmap
+    import time
     import numpy as np
     from types import SimpleNamespace
     path = tmp_path / 'fit-history.jsonl'
     monkeypatch.setenv('COLLIMATOR_FIT_HISTORY_FILE', str(path))
     monkeypatch.setenv('COLLIMATOR_FIT_RESOURCE_DIR', str(tmp_path / 'state'))
     monkeypatch.setattr(resources, '_available', lambda: 100)
+    monkeypatch.setattr(resources, '_PEAK_SAMPLE_SECONDS', 0.01)
+    matrix = tmp_path / 'matrix'
+    matrix.write_bytes(bytes(256 * 2**20))
 
     @resources.budgeted_fit
     def fit(X, y, config):
         workspace = np.ones(64 * 2**20 // 8)  # 64 MiB, touched
-        return float(workspace.sum())
+        # A mapped file four times that size is page cache, not memory the fit needs.
+        with matrix.open('rb') as source, mmap.mmap(source.fileno(), 0, prot=mmap.PROT_READ) as mapped:
+            read = sum(mapped[i] for i in range(0, len(mapped), 4096))
+            time.sleep(0.2)
+        return float(workspace.sum()) + read
 
     fit(np.zeros((100, 20), dtype=np.float32), np.zeros(100), SimpleNamespace(n_folds=5, num_threads=1))
     record = json.loads(path.read_text())
     # Kernel RSS counters are batched per CPU, so small peaks read a little low.
-    assert record['kind'] == 'cv' and record['peak_gb'] >= 0.03
+    assert record['kind'] == 'cv' and 0.03 <= record['peak_gb'] < 0.15
     assert record['estimate_gb'] > record['peak_gb']
 
     @resources.budgeted_fit
@@ -309,31 +371,6 @@ def test_fit_cleanup_preserves_returned_arrays_and_releases_reservation(tmp_path
     np.testing.assert_array_equal(matrix, X * 2)
     np.testing.assert_array_equal(labels, y)
     assert json.loads((tmp_path / 'fits.json').read_text()) == []
-
-
-def test_oversize_ticket_is_exclusive_across_live_processes(tmp_path, monkeypatch):
-    monkeypatch.setenv('COLLIMATOR_FIT_RESOURCE_DIR', str(tmp_path))
-    holder = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
-    try:
-        start = resources._process(holder.pid)[0]
-        (tmp_path / 'oversize.json').write_text(json.dumps(dict(pid=holder.pid, start=start)))
-        assert not resources.claim_oversize_admission('pe')
-        # Releasing someone else's ticket is a no-op.
-        resources.release_oversize_admission()
-        assert (tmp_path / 'oversize.json').exists()
-    finally:
-        holder.kill()
-        holder.wait()
-    # A dead holder's ticket is stale and can be taken over.
-    assert resources.claim_oversize_admission('pe')
-    assert resources.claim_oversize_admission('pe')  # re-entrant for the holder
-    resources.release_oversize_admission()
-    assert not (tmp_path / 'oversize.json').exists()
-
-
-def test_oversize_ticket_needs_a_coordinated_run(monkeypatch):
-    monkeypatch.delenv('COLLIMATOR_FIT_RESOURCE_DIR', raising=False)
-    assert not resources.claim_oversize_admission('pe')
 
 
 def _stalled(tmp_path, monkeypatch, *, hard, soft=1):
