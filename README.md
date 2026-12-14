@@ -242,9 +242,10 @@ the normal confirmation/publishing checks. Concurrent route cycles default
 to two independently of calibration parallelism. While awaiting a complete
 LLM response, autocollie logs a waiting heartbeat every 30 seconds; that
 heartbeat does not imply token generation is progressing.
-Make-driven autocollie runs use `http://elrond:8000/v1` for proposals by default;
-set `AUTOCOLLIE_OPENAI_BASE_URL` to override the endpoint. The model remains
-`Qwen/Qwen3.8-27B`. Compact prompts retain accepted settings, measured research
+Autocollie proposals use the same LLM endpoints as `../postdoc` by default (in the opposite order)
+and whichever model the answering endpoint lists first; set
+`AUTOCOLLIE_OPENAI_BASE_URL` to a comma-separated chain to override the
+endpoints. Compact prompts retain accepted settings, measured research
 history, knob constraints, and deployment rules. Initial endpoint probes took
 27–45 seconds for Gem, C, and OOXML; this is a latency observation, not a
 guarantee of proposal quality or full-sweep runtime.

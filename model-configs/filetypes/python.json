@@ -1,31 +1,35 @@
 {
   "schema": "azoth.model_config.v1",
   "route": "filetypes/python",
-  "experiment_key": "327393377691a482",
-  "updated_at": "2026-12-11T17:43:46.577915+00:00",
+  "experiment_key": "623dbdc8c2acbba4",
+  "updated_at": "2026-12-13T21:35:10.229177+00:00",
   "train_config": {
     "benign_filetype_weights": {},
     "beta": 1.25,
     "boosting_type": "gbdt",
     "colsample_bytree": 0.8,
     "device": "auto",
+    "early_stopping_metric": "binary_logloss",
     "early_stopping_rounds": 25,
     "extra_trees": false,
     "gamma": 0.0,
-    "hard_negative_fraction": 0.2,
+    "hard_negative_fraction": 0.0,
     "hard_negative_weight": 5.0,
     "holdout_fraction": 0.12,
-    "learning_rate": 0.05,
-    "max_depth": 12,
-    "min_child_samples": 100,
-    "min_child_weight": 5,
-    "n_estimators": 800,
+    "learning_rate": 0.08,
+    "max_delta_step": 4.0,
+    "max_depth": 16,
+    "min_boost_rounds": 300,
+    "min_child_samples": 20,
+    "min_child_weight": 0.1,
+    "n_estimators": 300,
     "n_folds": 0,
-    "num_leaves": 96,
+    "num_leaves": 128,
     "reg_alpha": 0.0,
-    "reg_lambda": 1.0,
-    "scale_pos_weight_mult": 1.0,
-    "subsample": 0.8,
+    "reg_lambda": 0.2,
+    "scale_pos_weight_mult": 0.05,
+    "seed": 42,
+    "subsample": 0.85,
     "threshold_fpr_target": null,
     "threshold_mode": "fbeta"
   },
@@ -49,6 +53,8 @@
     "COLLIMATOR_EXTENDED_METRICS_INCLUDE": "",
     "COLLIMATOR_EXTENSION_MISMATCH_SIGNAL": "",
     "COLLIMATOR_EXTREME_FEATURES": "1",
+    "COLLIMATOR_FEATURE_SPEC_FILE": "model-vocabularies/filetypes/python/1099cbd7570097c57eafcb846c7f473ab2b12d2f88e395ad374b0c575cbf8510.json",
+    "COLLIMATOR_FEATURE_SPEC_SHA256": "1099cbd7570097c57eafcb846c7f473ab2b12d2f88e395ad374b0c575cbf8510",
     "COLLIMATOR_FILETYPE_INTERACTIONS": "0",
     "COLLIMATOR_FILE_SEVERITY_DISTRIBUTION": "1",
     "COLLIMATOR_FOREIGN_BINARY_SIGNAL": "",
@@ -156,6 +162,33 @@
         },
         "evidence": "dev recall at 1 FP (scored subset) 63.3% -> 74.3%, AP 0.978 -> 0.995; test untouched"
       }
+    },
+    "recall_tuning": {
+      "base_key": "327393377691a482",
+      "previous": {
+        "early_stopping_metric": null,
+        "min_boost_rounds": null,
+        "hard_negative_fraction": 0.2,
+        "min_child_samples": 100,
+        "min_child_weight": 5,
+        "scale_pos_weight_mult": 1.0,
+        "max_delta_step": null,
+        "learning_rate": 0.05,
+        "num_leaves": 96,
+        "reg_lambda": 1.0,
+        "subsample": 0.8,
+        "max_depth": 12,
+        "n_estimators": 800,
+        "seed": null
+      },
+      "selection": "SHA development buckets 32 through 63, frozen test excluded",
+      "snapshot_max_id": 12032830644,
+      "vocabulary": "Previously trained route vocabulary"
     }
-  }
+  },
+  "ensemble_seeds": [
+    42,
+    43,
+    44
+  ]
 }

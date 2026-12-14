@@ -37,7 +37,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "src"))
 
-from collimator import data, ladder, model_bounds, policy, thresholds  # noqa: E402
+from collimator import data, ladder, model_bounds, policy, recall_blend, thresholds  # noqa: E402
 
 # The default level (user, 2026-12-07): start at the strictest grid level whose cross-fitted dev recall reaches
 # RECALL_GOAL, then step to stricter levels while each step pays for itself: every point of recall given up must
@@ -467,13 +467,25 @@ def fit_filetype_offsets(held: dict[str, ladder.HeldOut], folds: dict[str, np.nd
     else:
         done = [_fit_without_fold(held, folds, units, weights, f, kwargs) for f in fits]
     per_fold, final = done[:k], done[k]
+    return apply_fold_offsets(held, folds, units, per_fold), {u: v for u, v in final.items() if v}, per_fold
+
+
+def apply_fold_offsets(held, folds, units, per_fold):
+    """Apply either the original offsets or the sparse per-fold report saved by the ladder."""
     owner_of = {ft: u for u, fts in units.items() for ft in fts}
     adjusted = {}
     for ft, h in held.items():
         u = owner_of.get(ft)
-        o = np.zeros(h.labels.size) if u is None else np.array([fold_offsets[u] for fold_offsets in per_fold])[folds[ft]]
+        o = np.zeros(h.labels.size) if u is None else np.array([fold_offsets.get(u, 0.) for fold_offsets in per_fold])[folds[ft]]
         adjusted[ft] = ladder.HeldOut(h.labels, h.m0 + o, h.m25 + o, h.row_ids)
-    return adjusted, {u: v for u, v in final.items() if v}, per_fold
+    return adjusted
+
+
+def set_bases(policies: dict) -> None:
+    for entry in policies["routes"].values():
+        levels = entry.get("levels") or []
+        entry["ladder_base"] = {"l0": ladder.decision_only(ladder.entry_decision(levels, 0)),
+                                "sweep": ladder.decision_only(ladder.sweep_decision(levels, 25))}
 
 
 def offset_bases(policies: dict, offsets: dict[str, float]) -> None:
@@ -516,8 +528,60 @@ def rung_decision(rung: ladder.Rung, d0: dict, d25: dict) -> dict:
     return ladder.shift_decision(d0 if rung.phase == 1 else d25, rung.delta)
 
 
+def parse_blend(value: str) -> tuple[str, float]:
+    name, _, raw = value.partition("=")
+    try:
+        target = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected FILETYPE=RECALL") from exc
+    if not name or not .1 < target < .95:
+        raise argparse.ArgumentTypeError("expected a filetype and a recall between 0.1 and 0.95")
+    return name, target
+
+
+def fit_recall_blends(table: dict, policies: dict, held: dict[str, ladder.HeldOut],
+                      weights: dict[str, float], targets: dict[str, float], folds: int,
+                      max_rate: float, *, costs_at_90: dict[str, dict] | None = None) -> dict[str, dict]:
+    """Align the dev scores to the cached out-of-fold rows, preserving the ordinary policy as fallback."""
+    routes = list(table["route_names"])
+    buckets = table["sha_bucket"]
+    dev = np.flatnonzero((buckets >= data.TEST_BUCKET_MAX) & (buckets < data.DEV_BUCKET_MAX))
+    dev_types = table["file_types"][dev]
+    fitted = {}
+    for ft, target in targets.items():
+        entry = policies["routes"].get(f"filetypes/{ft}", {})
+        names = entry.get("models", [])
+        if ft not in held or len(names) != 3 or len(set(names)) != 3 or not all(name in routes for name in names):
+            continue
+        h = held[ft]
+        idx = dev[dev_types == ft]
+        if h.row_ids is None or len(idx) != len(h.row_ids):
+            raise ValueError(f"{ft}: expected the complete dev roster for recall blending")
+        idx = idx[np.argsort(table["row_ids"][idx])]
+        pos = np.searchsorted(table["row_ids"][idx], h.row_ids)
+        if (np.any(pos >= len(idx)) or len(np.unique(pos)) != len(idx)
+                or not np.array_equal(table["row_ids"][idx[pos]], h.row_ids)):
+            raise ValueError(f"{ft}: held-out row IDs differ from dev")
+        idx = idx[pos]
+        if not np.array_equal(table["labels"][idx], h.labels):
+            raise ValueError(f"{ft}: held-out labels differ from dev")
+        scores = {name: policy.table_logits(table)[routes.index(name), idx] for name in names}
+        if costs_at_90 is not None and weights.get(ft, 0.) > 0.:
+            fp = recall_blend.minimum_fp(scores, h.labels, .90)
+            if fp is not None:
+                costs_at_90[ft] = {"fp": fp, "benign": h.benign,
+                                   "per_100M": fp * weights[ft] * ladder.PER / h.benign}
+        result = recall_blend.cross_fit(scores, h, (buckets[idx] - data.TEST_BUCKET_MAX) % folds,
+                                       folds, weights.get(ft, 0.), target=target, max_rate=max_rate)
+        if result is not None:
+            held[ft], base = result
+            if base:
+                fitted[ft] = base
+    return fitted
+
+
 def apply(policies: dict, config: dict, rungs: list[ladder.Rung], upper: dict[str, float] | None = None,
-          offsets: dict[str, float] | None = None) -> None:
+          offsets: dict[str, float] | None = None, blends: dict | None = None) -> None:
     """Write each rung into every filetype's grid and into the config's per-route fallback thresholds.
 
     ``upper`` is each route's largest reachable log-odds: a fallback cut shifted past it can never fire and
@@ -531,6 +595,10 @@ def apply(policies: dict, config: dict, rungs: list[ladder.Rung], upper: dict[st
         offset = (offsets or {}).get(entry.get("filetype"), 0.0)
         if offset:
             d0, d25 = ladder.shift_decision(d0, -offset), ladder.shift_decision(d25, -offset)
+        base = (blends or {}).get(entry.get("filetype"))
+        if base:
+            entry["ladder_base"] = base
+            d0, d25 = base["l0"], base["sweep"]
         for item in levels:
             rung = by_level.get(int(item["level"]))
             if rung is None:
@@ -567,10 +635,7 @@ def level_curve(policies: dict, config: dict, curve: ladder.Curve) -> dict:
     ``apply`` rewrites the grid. Writes ``ladder_base`` into each filetype route and returns the config
     block.
     """
-    for entry in policies["routes"].values():
-        levels = entry.get("levels") or []
-        entry["ladder_base"] = {"l0": ladder.decision_only(ladder.entry_decision(levels, 0)),
-                                "sweep": ladder.decision_only(ladder.sweep_decision(levels, 25))}
+    set_bases(policies)
     # Filetypes without a usable grid take Scan's general fallback (``policy.routing_levels``): the general
     # route's cut at each level applied to every route's score, so the bases are the L0 cut and the loosest
     # cut at or below L25.
@@ -645,6 +710,12 @@ def main() -> int:
     parser.add_argument("--offset-fit-level", type=float, default=OFFSET_FIT_LEVEL)
     parser.add_argument("--offset-shrink", type=float, default=OFFSET_SHRINK)
     parser.add_argument("--offset-min-malware", type=int, default=OFFSET_MIN_MALWARE)
+    parser.add_argument("--recall-blend", action="append", default=[], metavar="FILETYPE=RECALL", type=parse_blend,
+                        help="cross-fit a recall-targeted blend for this filetype (repeatable)")
+    parser.add_argument("--recall-comparison-dir", type=Path,
+                        help="write a separate blend candidate here and keep the ordinary release policy")
+    parser.add_argument("--blend-max-rate", type=float, default=220.,
+                        help="maximum fit contribution per blended filetype per 100M")
     parser.add_argument("--offset-max-loss", type=float, default=OFFSET_MAX_LOSS,
                         help="recall (fraction) the offsets may cost any filetype with enough malware against the "
                              "shared shift at L500/L1000/L1500; negative turns the guard off")
@@ -652,7 +723,14 @@ def main() -> int:
                         help="cache of the cross-fitted margins: read when present, else written "
                              "(for reruns on the same bundle; never shared across bundles)")
     args = parser.parse_args()
+    if not np.isfinite(args.blend_max_rate) or args.blend_max_rate < 0:
+        parser.error("--blend-max-rate must be finite and nonnegative")
+    targets = dict(args.recall_blend)
+    if len(targets) != len(args.recall_blend):
+        parser.error("duplicate --recall-blend filetype")
     root = args.azoth_root
+    if args.recall_comparison_dir and args.recall_comparison_dir.resolve() == root.resolve():
+        parser.error("the recall comparison must be outside the release bundle")
     if args.work_dir is None:
         # Beside the bundle, never in it: a crashed run must not leave fold tables where a deploy copies from.
         args.work_dir = root.resolve().parent
@@ -670,7 +748,9 @@ def main() -> int:
         table = {key: npz[key] for key in npz.files}
     identity = held_out_identity(root, args.score_table or root / "score_table.npz", args.folds)
     if args.held_out and args.held_out.exists():
-        held, _ = load_held_out(args.held_out)
+        held, saved = load_held_out(args.held_out)
+        if saved and "recall_blends" in saved:
+            parser.error("--held-out expects the raw fold margins, before offsets and recall blends")
         print(f"held-out margins from {args.held_out}")
     else:
         held = cross_fit(table, config, args)
@@ -679,10 +759,7 @@ def main() -> int:
     scale = (args.folds - 1) / args.folds
     offsets, offset_report = {}, None
     if args.filetype_offsets:
-        for entry in policies["routes"].values():  # the bases the curve will use, before offsets
-            levels = entry.get("levels") or []
-            entry["ladder_base"] = {"l0": ladder.decision_only(ladder.entry_decision(levels, 0)),
-                                    "sweep": ladder.decision_only(ladder.sweep_decision(levels, 25))}
+        set_bases(policies)
         weights, _ = ladder.weights_for(held, mix)
         started = time.monotonic()
         held, offsets, per_fold = fit_filetype_offsets(
@@ -696,25 +773,64 @@ def main() -> int:
                          "per_fold": [{u: v for u, v in f.items() if v} for f in per_fold]}
         print(f"filetype offsets: {len(offsets)} filetypes moved, {time.monotonic() - started:.0f}s: "
               + ", ".join(f"{ft} {v:+.3f}" for ft, v in sorted(offsets.items(), key=lambda x: -abs(x[1]))[:12]))
-    if args.save_held_out:
+    # Comparison is dev-only. Fit both choices against the same fold decisions.
+    # A comparison never changes the primary policy or the cache consumed by triage.
+    if targets and args.recall_comparison_dir:
+        comparison = args.recall_comparison_dir
+        comparison.mkdir(parents=True, exist_ok=True)
+        print(f"recall comparison in {comparison}")
+        write_ladder(args, comparison, json.loads((root / "route_policies.base.json").read_text()),
+                     json.loads((root / "config.base.json").read_text()), table, held.copy(), mix,
+                     offset_report, targets)
+        targets = {}
+        print(f"release ladder in {root}")
+    write_ladder(args, root, policies, config, table, held, mix, offset_report, targets, identity)
+    return 0
+
+
+def write_ladder(args, root, policies, config, table, held, mix, offset_report, targets, identity=None):
+    """Freeze a ladder. Only the release ladder owns the downstream margin cache."""
+    grid = [int(item["level"]) for item in config["levels"]]
+    scale = (args.folds - 1) / args.folds
+    offsets = (offset_report or {}).get("offsets", {})
+    blends, blend_report = {}, None
+    if targets:
+        weights, _ = ladder.weights_for(held, mix)
+        costs_at_90 = {}
+        blends = fit_recall_blends(table, policies, held, weights, targets, args.folds, args.blend_max_rate,
+                                   costs_at_90=costs_at_90)
+        print(f"recall blends fitted on dev: {sorted(blends)}")
+        blend_report = {"targets": targets, "fitted": sorted(blends), "max_rate": args.blend_max_rate,
+                        "margin_scale": recall_blend.MARGIN_SCALE, "sweep_shift": recall_blend.SWEEP_SHIFT}
+    if identity is not None and args.save_held_out:
+        if blend_report:
+            identity = {**identity, "recall_blends": blend_report, "filetype_offsets": offset_report}
         save_held_out(args.save_held_out, held, identity)
-    rungs, curve = ladder.choose_ladder(held, mix, grid, scale=scale)
+    rungs, curve = ladder.choose_ladder(held, mix, grid, scale=scale,
+                                       a_last=recall_blend.ENTRY_FLOOR if blends else 0.)
     curve_block = level_curve(policies, config, curve)
     offset_bases(policies, offsets)
     by_filetype = filetype_recalls(held, rungs, curve.a_last)
     choice = choose_default(rungs, args.recall_goal, args.recall_floor, args.trade_per_point,
                             args.default_level, by_filetype, args.collapse_points, args.collapse_min_malware)
     default = choice["level"]
+    recall_at_default = {
+        ft: {"recall": by_filetype[default][ft][0], "malware": by_filetype[default][ft][1]}
+        for ft in targets if ft in by_filetype[default]
+    }
+    if recall_at_default:
+        print(f"cross-fitted dev recall at L{default}: " + ", ".join(
+            f"{ft} {m['recall']:.1%}" for ft, m in recall_at_default.items()))
 
     upper = {}
     for route in {r for item in config["levels"] for r in (item.get(SEVERITY) or {}).get("thresholds") or {}}:
         try:
-            bounds = model_bounds.logit_bounds(root / route)
+            bounds = model_bounds.logit_bounds(args.azoth_root / route)
         except (ValueError, OSError):
             bounds = None
         if bounds is not None:
             upper[route] = float(bounds[1])
-    apply(policies, config, rungs, upper, offsets)
+    apply(policies, config, rungs, upper, offsets, blends)
     config["default_severity_level"] = default
     config["level_semantics"] = "population_rate_per_100M_v1"
     config["level_curve"] = curve_block
@@ -730,6 +846,16 @@ def main() -> int:
         "weights": curve.weights,  # population weight of each measurable filetype
         "filetype_offsets": offset_report,
     }
+    if blend_report:
+        report.update(recall_blends=blend_report, recall_at_default=recall_at_default)
+        # Report separately from the policy and cache identity. No operating point uses this estimate.
+        missing = sorted(targets.keys() - costs_at_90.keys())
+        total = None if missing else sum(row["per_100M"] for row in costs_at_90.values())
+        report["dev_grid_minimum_at_90"] = {"by_filetype": costs_at_90, "missing": missing,
+                                           "total_per_100M": total}
+        if total is not None:
+            print(f"Optimistic dev estimate for 90% recall on the requested types alone "
+                  f"is {total:.1f} false positives per 100M before cross-fitting")
     policies["budget_semantics"] = "population_rate_per_100M_v1"
     policies["level_ladder"] = report
     _write_json(root / "route_policies.json", policies)
@@ -748,7 +874,6 @@ def main() -> int:
     for r in rungs:
         print(f"L{r.level:<6} {r.phase:>5} {r.delta:>+7.2f} {r.rate:>9.1f} {r.raw_rate:>9.1f} {r.events:>6} "
               f"{100 * r.recall:>6.1f}%  {r.basis}")
-    return 0
 
 
 if __name__ == "__main__":

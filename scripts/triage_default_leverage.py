@@ -118,6 +118,10 @@ def main(argv: list[str] | None = None) -> int:
     with np.load(table_path) as npz:
         table = {key: npz[key] for key in npz.files}
     identity = step.held_out_identity(root, table_path, folds)
+    blends = report.get("recall_blends") or {}
+    offsets = report.get("filetype_offsets")
+    if blends:
+        identity.update(recall_blends=blends, filetype_offsets=offsets)
     held = None
     if args.held_out.exists():
         cached, cached_identity = step.load_held_out(args.held_out)
@@ -131,6 +135,13 @@ def main(argv: list[str] | None = None) -> int:
                                       work_dir=args.work_dir or root.resolve().parent,
                                       policy_search_arg=args.policy_search_arg)
         held = step.cross_fit(table, base_config, fit_args)
+        if offsets:
+            step.set_bases(base_policies)
+            units = step.offset_units(held, ladder.curve_bases(base_policies))
+            held = step.apply_fold_offsets(held, step.row_folds(table, held, folds), units, offsets["per_fold"])
+        if blends.get("targets"):
+            step.fit_recall_blends(table, base_policies, held, report["weights"], blends["targets"],
+                                   folds, blends["max_rate"])
         step.save_held_out(args.held_out, held, identity)
 
     a_last, a_max, l0_t, knots = curve["a_last"], curve.get("a_max", ladder.A_MAX), curve["l0_t"], curve["knots"]
@@ -159,6 +170,10 @@ def main(argv: list[str] | None = None) -> int:
             misses.append({"row_id": int(h.row_ids[i]), "filetype": ft, "channel": "miss",
                            "points": point_per_catch, "gap": float(t_cut - t[i])})
 
+        # A positive quantile sets a recall blend's cut. Removing one of
+        # the benign extremes below would not move that cut.
+        if ft in blends.get("fitted", []):
+            continue
         # Cut setters: margins of every dev row of this filetype against the full-dev families.
         idx = np.flatnonzero(dev & (table["file_types"] == ft))
         if not idx.size or ft not in {str(r.get("filetype")) for r in base_policies["routes"].values()}:

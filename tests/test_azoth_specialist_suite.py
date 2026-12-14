@@ -381,8 +381,8 @@ def test_parse_train_overrides_coerces_every_float_train_config_field() -> None:
 
     floats = [f.name for f in dataclasses.fields(TrainConfig) if f.type in (float, "float", "float | None")]
     assert "scale_pos_weight_mult" in floats
-    parsed = suite._parse_train_overrides([f"filetypes/rust:{name}=4" for name in floats])["filetypes/rust"]
-    assert {name for name, value in parsed.items() if not isinstance(value, (int, float))} == set()
+    parsed = suite._parse_train_overrides([f"filetypes/rust:{name}=0.1" for name in floats])["filetypes/rust"]
+    assert parsed == dict.fromkeys(floats, 0.1)
 
 
 def test_parse_train_overrides_rejects_unknown_train_config_field() -> None:

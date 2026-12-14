@@ -1001,11 +1001,11 @@ def _coerce_train_override(field_name: str, raw: str) -> Any:
         "n_estimators",
         "max_depth",
         "early_stopping_rounds",
-        "min_child_weight",
         "min_child_samples",
         "num_leaves",
     }
     float_fields = {
+        "min_child_weight",
         "holdout_fraction",
         "learning_rate",
         "colsample_bytree",

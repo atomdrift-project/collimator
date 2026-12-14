@@ -1,31 +1,35 @@
 {
   "schema": "azoth.model_config.v1",
   "route": "filetypes/go",
-  "experiment_key": "30f70ca56f4afa49",
-  "updated_at": "2026-07-13T02:31:06.005269148Z",
+  "experiment_key": "c88fedcc676da94e",
+  "updated_at": "2026-12-13T21:30:59.430471+00:00",
   "train_config": {
     "benign_filetype_weights": {},
     "beta": 1.25,
     "boosting_type": "gbdt",
     "colsample_bytree": 0.8,
     "device": "auto",
+    "early_stopping_metric": "binary_logloss",
     "early_stopping_rounds": 25,
     "extra_trees": false,
     "gamma": 0.0,
-    "hard_negative_fraction": 0.2,
+    "hard_negative_fraction": 0.0,
     "hard_negative_weight": 5.0,
     "holdout_fraction": 0.12,
-    "learning_rate": 0.05,
-    "max_depth": 12,
-    "min_child_samples": 100,
-    "min_child_weight": 5,
-    "n_estimators": 400,
+    "learning_rate": 0.08,
+    "max_delta_step": 4.0,
+    "max_depth": 10,
+    "min_boost_rounds": 300,
+    "min_child_samples": 20,
+    "min_child_weight": 0.1,
+    "n_estimators": 300,
     "n_folds": 0,
-    "num_leaves": 96,
+    "num_leaves": 64,
     "reg_alpha": 0.0,
     "reg_lambda": 1.0,
-    "scale_pos_weight_mult": 1.0,
-    "subsample": 0.8,
+    "scale_pos_weight_mult": 0.012,
+    "seed": 42,
+    "subsample": 0.85,
     "threshold_fpr_target": null,
     "threshold_mode": "fbeta"
   },
@@ -49,6 +53,8 @@
     "COLLIMATOR_EXTENDED_METRICS_INCLUDE": "",
     "COLLIMATOR_EXTENSION_MISMATCH_SIGNAL": "",
     "COLLIMATOR_EXTREME_FEATURES": "1",
+    "COLLIMATOR_FEATURE_SPEC_FILE": "model-vocabularies/filetypes/go/d5f55d52ca84c4868e51afa707b9a73c77876a1fdfa53e0046a6e43d81949382.json",
+    "COLLIMATOR_FEATURE_SPEC_SHA256": "d5f55d52ca84c4868e51afa707b9a73c77876a1fdfa53e0046a6e43d81949382",
     "COLLIMATOR_FILETYPE_INTERACTIONS": "0",
     "COLLIMATOR_FILE_SEVERITY_DISTRIBUTION": "1",
     "COLLIMATOR_FOREIGN_BINARY_SIGNAL": "",
@@ -151,6 +157,32 @@
         },
         "evidence": "dev recall at 0 FP (scored subset) 37.2% -> 78.6%, AP 0.929 -> 0.995; on go projects absent from training 3.6% -> ~65%; test untouched"
       }
+    },
+    "recall_tuning": {
+      "base_key": "30f70ca56f4afa49",
+      "previous": {
+        "early_stopping_metric": null,
+        "min_boost_rounds": null,
+        "hard_negative_fraction": 0.2,
+        "min_child_samples": 100,
+        "min_child_weight": 5,
+        "scale_pos_weight_mult": 1.0,
+        "max_delta_step": null,
+        "learning_rate": 0.05,
+        "num_leaves": 96,
+        "subsample": 0.8,
+        "max_depth": 12,
+        "n_estimators": 400,
+        "seed": null
+      },
+      "selection": "SHA development buckets 32 through 63, frozen test excluded",
+      "snapshot_max_id": 12032830644,
+      "vocabulary": "Previously trained route vocabulary"
     }
-  }
+  },
+  "ensemble_seeds": [
+    42,
+    43,
+    44
+  ]
 }

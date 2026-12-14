@@ -387,9 +387,21 @@ AZOTH_SCOPED_FILEGROUP_ROUTES_ARG = $(if $(AZOTH_SCOPED_FILEGROUP_ROUTES),--scop
 # cross-fitted dev recall >= 84% (LEVEL_PLAN.md, Goals and release rule). Never reads test.
 # The cross-fitted margins are kept beside the build (never in the bundle) for `make triage-leverage`.
 LEVEL_HELD_OUT ?= out/level_ladder/held_out.npz
+# Development recall anchors. The population ladder still sets the shared FPR.
+# The release keeps ordinary decisions. Evaluate blends in a sibling directory.
+# Set AZOTH_RECALL_BLENDS= to skip comparison, or AZOTH_RECALL_COMPARISON_DIR=
+# for a gated build with blends as the primary policy.
+AZOTH_RECALL_COMPARISON_DIR ?= $(dir $(LEVEL_HELD_OUT))recall-comparison
+AZOTH_COMPARE_DIR = $(if $(strip $(AZOTH_RECALL_BLENDS)),$(AZOTH_RECALL_COMPARISON_DIR))
+AZOTH_COMPARE_METRICS = $(if $(AZOTH_COMPARE_DIR),$(PYTHON) scripts/azoth_policy_global_metrics.py \
+	--config $(AZOTH_COMPARE_DIR)/config.json --policy $(AZOTH_COMPARE_DIR)/route_policies.json \
+	--score-table $(AZOTH_SCORE_TABLE) --output $(AZOTH_COMPARE_DIR)/global_policy_metrics.json \
+	--markdown $(AZOTH_COMPARE_DIR)/global_policy_metrics.md)
+AZOTH_RECALL_BLENDS ?= go=.80 rust=.79 python=.75 c=.80 whl=.75 go_module=.80 javascript=.81 npm=.77
 AZOTH_LEVEL_LADDER = $(PYTHON) scripts/azoth_level_ladder.py --azoth-root $(AZOTH_ROOT) \
 	--score-table $(AZOTH_SCORE_TABLE) --db $(DB) --parallelism $(AZOTH_POLICY_PARALLELISM) \
-	--save-held-out $(LEVEL_HELD_OUT) \
+	--save-held-out $(LEVEL_HELD_OUT) $(foreach spec,$(AZOTH_RECALL_BLENDS),--recall-blend $(spec)) \
+	$(if $(AZOTH_COMPARE_DIR),--recall-comparison-dir $(AZOTH_COMPARE_DIR)) \
 	$(if $(AZOTH_SCOPED_FILEGROUP_ROUTES),--policy-search-arg=--scoped-filegroup-routes --policy-search-arg=$(AZOTH_SCOPED_FILEGROUP_ROUTES),)
 AZOTH_SPECIALIST_PARALLELISM ?= $(shell expr $(NPROC) / $(EXP_LGBM_THREADS))
 WORKERS ?= $(NPROC)
@@ -1429,6 +1441,7 @@ azoth-validate: azoth-calibrate
 		--output $(AZOTH_GLOBAL_POLICY_METRICS) \
 		--markdown $(AZOTH_GLOBAL_POLICY_METRICS_MD) \
 		$(AZOTH_BUDGET_GATE_ARGS)
+	$(AZOTH_COMPARE_METRICS)
 	$(PYTHON) scripts/compute_routed_metrics.py --azoth-root $(AZOTH_ROOT) --db $(DB) $(AZOTH_VALIDATE_ROUTED_METRICS_ARGS) $(AZOTH_ROUTED_METRICS_ARGS)
 	$(PYTHON) scripts/azoth_route_policy_eval.py \
 		--score-table $(AZOTH_ROOT)/score_table.npz \
@@ -1664,6 +1677,7 @@ azoth-deploy: azoth-calibrate
 		--output $(AZOTH_GLOBAL_POLICY_METRICS) \
 		--markdown $(AZOTH_GLOBAL_POLICY_METRICS_MD) \
 		$(AZOTH_BUDGET_GATE_ARGS)
+	$(AZOTH_COMPARE_METRICS)
 	$(PYTHON) scripts/compute_routed_metrics.py --azoth-root $(AZOTH_ROOT) --db $(DB) $(AZOTH_PREVIOUS_BUNDLE_ARG) $(AZOTH_ROUTED_METRICS_ARGS)
 	$(PYTHON) scripts/azoth_route_policy_eval.py \
 		--score-table $(AZOTH_ROOT)/score_table.npz \
@@ -2486,8 +2500,9 @@ verify-litmus:
 
 AUTOCOLLIE_DIR ?= ../autocollie
 AUTOCOLLIE_BIN := $(AUTOCOLLIE_DIR)/bin/autocollie
-# Shared proposal endpoint; command-line/environment overrides remain supported.
-export AUTOCOLLIE_OPENAI_BASE_URL ?= http://elrond:8000/v1
+# The proposal endpoints and model are autocollie's own defaults (the
+# endpoints ../postdoc uses, in the opposite order); AUTOCOLLIE_OPENAI_BASE_URL in the environment
+# overrides them.
 EXPERIMENTS ?= 12
 AUTOCOLLIE_LLM_TIMEOUT ?= 15m
 AUTOCOLLIE_SCREEN_TIMEOUT ?= 90m

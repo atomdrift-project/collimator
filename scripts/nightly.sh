@@ -255,14 +255,19 @@ if [ "$mode" = autocollie ]; then
   fi
   wait_for_azoth_memory "${AZOTH_SINGLE_MIN_AVAILABLE_GB:-96}" || exit 1
   passes="${NIGHTLY_PASSES:-0}"
-  # NIGHTLY_LOW_HANGING_FRUIT=1: each pass runs only the routes with the most malware to win per hour
-  # (autocollie --low-hanging-fruit) instead of every route in random order.
-  order=(SHUFFLE_ROUTES=1)
-  scope="every route"
-  if [[ ${NIGHTLY_LOW_HANGING_FRUIT:-0} == 1 ]]; then
-    order=(LOW_HANGING_FRUIT=1)
-    scope="low-hanging fruit"
+  # Each pass runs the routes with the most malware to win per hour (autocollie --low-hanging-fruit).
+  # NIGHTLY_LOW_HANGING_FRUIT=0 walks every route in random order instead; a uniform walk spent most of
+  # its time on routes that were saturated or too small to resolve a gain.
+  order=(LOW_HANGING_FRUIT=1)
+  scope="low-hanging fruit"
+  if [[ ${NIGHTLY_LOW_HANGING_FRUIT:-1} == 0 ]]; then
+    order=(SHUFFLE_ROUTES=1)
+    scope="every route"
   fi
+  # A cycle asks the same corpus question once per training budget and again for every proposal that
+  # changes the profile: 13.5 minutes each on filegroups/archives (2026-12-13). Within a sweep pass the
+  # pin is fixed, so the first answer serves the rest (collimator.data, pruned after 3 days).
+  export COLLIMATOR_CORPUS_PASS_CACHE_DIR="${COLLIMATOR_CORPUS_PASS_CACHE_DIR:-out/cache/corpus-passes}"
   echo "== autocollie sweep ($scope, $experiments experiment(s) each," \
        "$([ "$passes" = 0 ] && echo 'looping until preempted' || echo "$passes pass(es)")) =="
   make autocollie "${order[@]}" PASSES="$passes" \
