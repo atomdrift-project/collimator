@@ -163,3 +163,49 @@ def test_run_json_digests_round_trip_and_refuse_a_misaligned_array():
         int.from_bytes(bytes(range(8)), "little")] * 2
     with pytest.raises(ValueError, match="disagree"):
         features.evaluation_digest_prefixes(b"\x00" * 31, 1)
+
+
+
+@pytest.mark.skipif(__import__("collimator.rust_extract").rust_extract.binary() is None,
+                    reason="collimator-extract-rows is not built (make rust)")
+def test_capture_takes_scan_extracted_training_rows(tmp_path, monkeypatch):
+    """Training rows come back extracted by scan, evaluation rows decoded: both are kept, as Python keeps them."""
+    from tests.test_bounded_fetch import _corpus  # noqa: PLC0415
+
+    monkeypatch.setattr(features, "MIN_PATH_FREQ", 1)  # scan refuses a spec without presence paths
+    monkeypatch.setenv("COLLIMATOR_DISABLE_FEATURE_GROUPS", "clusters")
+    features.feature_config_from_env.cache_clear()
+    monkeypatch.setattr(features, "_feature_batch_size", lambda _: 7)
+    try:
+        path, ids, by_id = _corpus(tmp_path)
+        labels = [(rid, by_id[rid]) for rid in ids]
+        training, evaluation = labels[::2], labels[1::2]
+        spec = features.build_vocab_from_db(path, training, n_workers=1)
+        spec.bind_metric_contract()
+        native_rows = []
+        real = features._stream_native_rows
+
+        def counted(*args, **kwargs):
+            for row, item in real(*args, **kwargs):
+                native_rows.append(features.NATIVE_FEATURES in item)
+                yield row, item
+
+        monkeypatch.setattr(features, "_stream_native_rows", counted)
+        outputs = {}
+        for mode in ("0", "1"):
+            monkeypatch.setenv("COLLIMATOR_RUST_EXTRACTION", mode)
+            identity = {}
+            matrices = features.extract_partitioned_from_db(path, training, evaluation, spec, n_workers=1,
+                                                            identity=identity)
+            outputs[mode] = (matrices, identity)
+        features._close_rust_extractors()
+        assert any(native_rows) and not all(native_rows)  # training read by scan, evaluation decoded
+        (python, python_identity), (native, native_identity) = outputs["0"], outputs["1"]
+        for a, b in zip(python, native, strict=True):
+            a, b = (x.toarray() if hasattr(x, "toarray") else np.asarray(x) for x in (a, b))
+            np.testing.assert_allclose(a, b, rtol=1e-6)
+        for key in ("train_row_ids", "test_row_ids", "test_row_digests"):
+            np.testing.assert_array_equal(python_identity[key], native_identity[key])
+        assert python_identity["evaluation_revision"] == native_identity["evaluation_revision"]
+    finally:
+        features.feature_config_from_env.cache_clear()

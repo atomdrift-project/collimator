@@ -3,6 +3,13 @@
 N-grams use packed token IDs rather than repeating long taxonomy paths in every
 SQLite key. Workers own disjoint documents; their files are merged by token
 identity. No frequency counts are discarded under memory pressure.
+
+Combination families (bigram, trigram, tiered n-grams) are kept as each
+document's token sets, never expanded while counting: a malware PE row alone
+holds about 150,000 triples, almost none of which can rank. Their counts are
+made when a query needs them, by collimator-combinations (see combinations.py):
+every combination counted at least ``floor`` times, exactly, with the floor set
+so the query is answered; a query that needs more lowers the floor.
 """
 
 from __future__ import annotations
@@ -16,23 +23,22 @@ import logging
 import os
 import sqlite3
 import struct
-import threading
 import time
 from collections import OrderedDict
 from collections.abc import Iterable
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, wait, FIRST_COMPLETED
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from functools import lru_cache
-from itertools import chain, combinations, islice, repeat
-from math import comb
-import multiprocessing
+from itertools import combinations, islice
 from pathlib import Path
-import tempfile
 import uuid
 
-_SIGNATURE_REDUCE_KEYS = 262_144
-_PARALLEL_MATERIALIZE_KEYS = 1_000_000
+# Separates the sets of a multi-set document in its packed key; never a token id.
+_SEPARATOR = 0xFFFFFFFF
+# Orders kept as token sets and counted by collimator-combinations; others count directly.
+_SET_ORDERS = (2, 3, 4)
+# Combinations a set family's counts hold at least, when a query asks for fewer:
+# the trigram shortlist pages through 4096 + 8192 + 16384 + 32768 of them.
+_COMBINE_RANK = 65_536
 
 
 def _token_hash(token: str) -> int:
@@ -145,14 +151,17 @@ class CountView:
     def items(self):
         db = sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True)
         try:
-            if db.execute("SELECT 1 FROM sqlite_master WHERE name='signatures'").fetchone() and db.execute(
-                "SELECT 1 FROM signatures LIMIT 1"
-            ).fetchone():
-                raise ValueError("deferred vocabulary must be materialized before reading counts")
             tokens = dict(db.execute("SELECT id, token FROM tokens"))
             state = db.execute("SELECT value FROM state WHERE key='readonly_sources'").fetchone()
             sources = [dict(alias="main", key="token", reverse=None, families={})]
             sources += _attach_count_sources(db, {token:i for i,token in tokens.items()}, json.loads(state[0]) if state else [])
+            set_sources = _set_sources(db, sources, {token: i for i, token in tokens.items()})
+            inputs = _set_inputs(db, set_sources, self.family)
+            if inputs is not None:
+                _, found = _combine(db, set_sources, tokens, self.family, inputs, 1, None)
+                for key, n in found:
+                    yield _name(bytes(key), tokens), int(n)
+                return
             query,args = _frequency_query(db, sources, self.family)
             for key, n in db.execute(query,args):
                 yield _name(key, tokens), n
@@ -160,73 +169,79 @@ class CountView:
             db.close()
 
 
-def _materialize_partition(source: str, output: str, partition: int, partitions: int, marker: str):
-    """Expand a disjoint signature partition into an independently written DB."""
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
-    cache_mib = int(os.getenv("COLLIMATOR_VOCAB_REDUCE_CACHE_MIB", "256"))
-    if not 1 <= cache_mib <= 1024:
-        raise ValueError("COLLIMATOR_VOCAB_REDUCE_CACHE_MIB must be between 1 and 1024")
-    with sqlite3.connect(Path(source).resolve().as_uri() + "?mode=ro", uri=True) as db:
-        with VocabularyCounts(output, cache_size_mib=cache_mib) as counts:
-            counts.tokens = dict(db.execute("SELECT id, token FROM tokens"))
-            counts.token_ids = {token: i for i, token in counts.tokens.items()}
-            counts.db.executemany("INSERT INTO tokens VALUES (?,?)", counts.tokens.items())
-            strategy = os.getenv("COLLIMATOR_VOCAB_REDUCER", "sorted")
-            if strategy not in ("upsert", "sorted"):
-                raise ValueError("COLLIMATOR_VOCAB_REDUCER must be upsert or sorted")
-            started = last_progress = time.monotonic()
-            expanded = selected = 0
-            counts._reduce_keys = int(os.getenv("COLLIMATOR_VOCAB_REDUCE_KEYS", "1048576"))
-            if not 1 <= counts._reduce_keys <= 4194304:
-                raise ValueError("COLLIMATOR_VOCAB_REDUCE_KEYS must be between 1 and 4194304")
-            counts._expansion_progress = (partition, partitions, started)
-            if strategy == "sorted":
-                from .vocabulary_runs import SignatureRuns
-                counts._signature_runs = SignatureRuns(Path(output).parent)
-            for family, order, packed, n in db.execute("SELECT family, gram_order, token, n FROM signatures"):
-                bucket = int.from_bytes(hashlib.blake2s(
-                    family.encode() + bytes([order]) + packed, digest_size=4).digest(), "big") % partitions
-                if bucket != partition:
-                    continue
-                selected += 1
-                expanded += comb(len(packed) // 4, order)
-                counts.signatures[family, order, packed] = n
-                counts.signature_size += len(packed) + 256
-                counts.signature_documents += n
-                if counts.signature_size >= counts.signature_bytes:
-                    counts.flush_signatures()
-                    now = time.monotonic()
-                    if now - last_progress >= 30:
-                        logging.getLogger(__name__).info(
-                            "vocab expansion partition %d/%d: %d sets, %d combinations, %.1fs elapsed",
-                            partition + 1, partitions, selected, expanded, now - started)
-                        last_progress = now
-            counts.flush()
-            if counts._signature_runs is not None:
-                counts._signature_runs.finish(counts.db)
-                counts._signature_runs.close()
-                counts._signature_runs = None
-            counts.record_batch(marker, None, 0)
-            logging.getLogger(__name__).info(
-                "vocab expansion partition %d/%d complete: %d sets, %d combinations, %.1fs elapsed",
-                partition + 1, partitions, selected, expanded, time.monotonic() - started)
-    return CountView(output, "")
+def _set_sources(db, sources, token_ids):
+    """Each source's alias and its token id -> this database's id (None when identical)."""
+    out = []
+    for source in sources:
+        alias = source["alias"]
+        if alias == "main":
+            out.append((alias, None))
+            continue
+        mapping = {old: token_ids[token] for old, token in db.execute(f"SELECT id, token FROM {alias}.tokens")}
+        out.append((alias, None if all(old == new for old, new in mapping.items()) else mapping))
+    return out
 
 
-# Keys of one flush window that are held as packed arrays before they are
-# reduced and written; ~12 bytes each for trigrams, so this is ~100 MB.
-_BULK_FLUSH_KEYS = 8_000_000
-# Raw combinations of one document held before they are reduced to distinct ones.
-_BULK_DOCUMENT_KEYS = 4_000_000
+def _in_token_order(family: str, tokens: Iterable[str]) -> list[str]:
+    """A set's tokens, which must be distinct and sorted: combination keys follow that order."""
+    tokens = list(tokens)
+    if any(a >= b for a, b in zip(tokens, tokens[1:])):
+        raise ValueError(f"{family} token sets must list each token once, in sorted order: {tokens[:4]}")
+    return tokens
 
 
-@lru_cache(maxsize=256)
-def _combination_indices(size: int, order: int):
-    """Every index combination of ``size`` items, in itertools.combinations order."""
+def _has_table(db, alias, table):
+    return db.execute(f"SELECT 1 FROM {alias}.sqlite_master WHERE type='table' AND name=?",
+                      (table,)).fetchone() is not None
+
+
+def _set_inputs(db, sources, family):
+    """A set family's order and the size of its stored token sets, or None for other families."""
+    orders, fingerprint, documents = set(), [], 0
+    for alias, _ in sources:
+        for table in ("signatures", "documents"):
+            if not _has_table(db, alias, table):
+                fingerprint.append([0, 0])
+                continue
+            rows = db.execute(f"SELECT gram_order, count(*), sum(n) FROM {alias}.{table} WHERE family=?"
+                              " GROUP BY gram_order", (family,)).fetchall()
+            orders.update(row[0] for row in rows)
+            fingerprint.append([sum(row[1] for row in rows), sum(row[2] for row in rows)])
+            documents += sum(row[1] for row in rows)
+    if not orders:
+        return None
+    if len(orders) != 1:
+        raise ValueError(f"{family} token sets have several orders: {sorted(orders)}")
+    return dict(order=orders.pop(), documents=documents, fingerprint=fingerprint)
+
+
+def _combine(db, sources, tokens, family, inputs, minimum, rank):
+    """(threshold, counts) of ``family``'s combinations; see combinations.count."""
     import numpy as np
+    from . import combinations as native
 
-    return np.fromiter(chain.from_iterable(combinations(range(size), order)),
-                       dtype=np.int16, count=comb(size, order) * order).reshape(-1, order)
+    def sets(blob, mapping):
+        ids = np.frombuffer(blob, dtype=">u4")
+        if mapping is not None:
+            ids = np.fromiter((_SEPARATOR if i == _SEPARATOR else mapping[i] for i in ids.tolist()),
+                              dtype=">u4", count=len(ids))
+        cuts = np.flatnonzero(ids == _SEPARATOR)
+        return np.split(ids, cuts + 1) if len(cuts) else [ids]
+
+    def documents():
+        for alias, mapping in sources:
+            for table in ("signatures", "documents"):
+                if not _has_table(db, alias, table):
+                    continue
+                rows = db.execute(f"SELECT token, n FROM {alias}.{table} WHERE family=?", (family,))
+                for blob, n in rows:
+                    parts = [ids[ids != _SEPARATOR] for ids in sets(blob, mapping)]
+                    yield native.encode(n, parts)
+
+    order = sorted(tokens, key=tokens.__getitem__)
+    with profile("vocab-combine"):
+        return native.count(inputs["order"], minimum, 2**62 if rank is None else rank, order,
+                            inputs["documents"], documents())
 
 
 class VocabularyCounts:
@@ -241,33 +256,20 @@ class VocabularyCounts:
                  *, check_same_thread: bool = True, durable: bool = False,
                  resume: bool = False, cache_size_mib: int = 32,
                  signature_bytes: int = 8 * 1024 * 1024,
-                 bulk_signatures: bool = True, stable_token_ids: bool = True,
-                 defer_signatures: bool = False, materialize_workers: int = 1,
-                 materialize_merge_size: int = 1) -> None:
+                 stable_token_ids: bool = True) -> None:
         self.path = path
-        self._signature_runs = None
-        self._reduce_keys = _SIGNATURE_REDUCE_KEYS
-        self._expansion_progress = None
-        self._expanded_combinations = 0
-        self._last_expansion_log = time.monotonic()
         self.buffer_size = max(1, buffer_size)
         # Per key: count, first document, last document since the last write.
         self.pending: OrderedDict[tuple[str, bytes], list] = OrderedDict()
-        # Distinct per-document combinations awaiting one bulk write, per family.
-        self._bulk: dict[tuple[str, int], list] = {}
-        self._bulk_keys = 0
-        # Retain compact token-set signatures across fetch batches. Expanding
-        # one repeated set once is much cheaper than aggregating its millions
-        # of repeated combinations. This cache is independent of report size.
+        # A set family's documents, as token sets, by (family, order, packed sets):
+        # single-set documents in `signatures`, multi-set ones in `documents`, each
+        # with how many documents it stands for. Repeated sets are stored once.
         self.signatures: dict[tuple[str, int, bytes], int] = {}
+        self.documents: dict[tuple[str, int, bytes], int] = {}
         self.signature_bytes = max(0, signature_bytes)
         self.signature_size = 0
         self.signature_documents = 0
-        self.bulk_signatures = bulk_signatures
         self.stable_token_ids = stable_token_ids
-        self.defer_signatures = defer_signatures
-        self.materialize_workers = max(1, materialize_workers)
-        self.materialize_merge_size = max(1, min(8, materialize_merge_size))
         self._readonly_sources = None
         self._qualified_frequencies = {}
         self.token_ids: dict[str, int] = {}
@@ -285,10 +287,11 @@ class VocabularyCounts:
         )
         self.db.execute(f"{create} batches (id TEXT PRIMARY KEY, summary TEXT, n_rows INTEGER)")
         self.db.execute(f"{create} state (key TEXT PRIMARY KEY, value TEXT)")
-        self.db.execute(
-            f"{create} signatures (family TEXT, gram_order INTEGER, token BLOB, n INTEGER NOT NULL,"
-            " PRIMARY KEY (family, gram_order, token)) WITHOUT ROWID"
-        )
+        for table in ("signatures", "documents"):
+            self.db.execute(
+                f"{create} {table} (family TEXT, gram_order INTEGER, token BLOB, n INTEGER NOT NULL,"
+                " PRIMARY KEY (family, gram_order, token)) WITHOUT ROWID"
+            )
         if resume:
             self.tokens = dict(self.db.execute("SELECT id, token FROM tokens"))
             self.token_ids = {token: i for i, token in self.tokens.items()}
@@ -317,9 +320,6 @@ class VocabularyCounts:
     def __exit__(self, *exc) -> None:
         if exc[0] is not None:
             self.db.close()
-            if self._signature_runs is not None:
-                self._signature_runs.close()
-                self._signature_runs = None
             return
         self.close()
 
@@ -337,7 +337,7 @@ class VocabularyCounts:
             # or external sort. A hash is only an allocation hint: retain full
             # strings and resolve collisions, never conflate their counts.
             index = _token_hash(token) if self.stable_token_ids else len(self.token_ids)
-            while index in self.tokens:
+            while index in self.tokens or index == _SEPARATOR:
                 index = (index + 1) & 0xFFFFFFFF
             self.token_ids[token] = index
             self.tokens[index] = token
@@ -366,276 +366,63 @@ class VocabularyCounts:
                                         order: int, document: int | None = None) -> None:
         """Count one document: each distinct combination once, however many sets list it.
 
-        ``token_sets`` are all of the document's token tuples (one per file). This is
-        exactly ``increment_combinations`` for each set with the same ``document``,
-        whose per-key bookkeeping already counted a key once per document, but it
-        forms the distinct keys in numpy and writes a whole window of documents with
-        one upsert instead of making a Python call per combination per set.
-        ``document`` is accepted for symmetry; distinctness is within this call.
+        ``token_sets`` are all of the document's token tuples (one per file), each in
+        token order. The document is kept as its distinct sets (one set is kept as a
+        signature) and combined when counts are read. ``document`` is accepted for
+        symmetry; distinctness is within this call.
         """
-        import numpy as np
-
-        ids_by_token: dict[str, int] = {}
-        parts, pending_keys = [], 0
-        for tokens in token_sets:
-            ids = []
-            for token in tokens:
-                index = ids_by_token.get(token)
-                if index is None:
-                    index = ids_by_token[token] = self._token_id(token)
-                ids.append(index)
-            if len(ids) < order:
-                continue
-            picked = np.asarray(ids, dtype=np.uint32)[_combination_indices(len(ids), order)]
-            # Big-endian, as struct.pack(">{order}I", ...), one opaque row per key.
-            parts.append(np.ascontiguousarray(picked.astype(">u4")).view(
-                np.dtype((np.void, 4 * order))).reshape(-1))
-            pending_keys += len(picked)
-            if pending_keys >= _BULK_DOCUMENT_KEYS:
-                parts = [np.unique(np.concatenate(parts))]
-                # The reduced union can exceed the window size by itself.
-                # Wait for another window of new keys before sorting it again.
-                pending_keys = 0
-        if not parts:
+        if order not in _SET_ORDERS:
+            for tokens in token_sets:
+                self.increment_combinations(family, tokens, order, document)
             return
-        keys = np.unique(np.concatenate(parts))
-        self._bulk.setdefault((family, order), []).append(keys)
-        self._bulk_keys += len(keys)
-        if self._bulk_keys >= _BULK_FLUSH_KEYS:
-            self._flush_bulk()
-
-    def _flush_bulk(self) -> None:
-        """Reduce the window's per-document keys to document frequencies and write them."""
-        if not self._bulk:
+        packed = sorted({struct.pack(f">{len(ids)}I", *ids) for ids in (
+            [self._token_id(token) for token in _in_token_order(family, tokens)]
+            for tokens in token_sets) if len(ids) >= order})
+        if len(packed) <= 1:
+            for key in packed:
+                self._queue(self.signatures, (family, order, key), 1)
             return
-        import numpy as np
+        self._queue(self.documents, (family, order, struct.pack(">I", _SEPARATOR).join(packed)), 1)
 
-        windows, self._bulk, self._bulk_keys = self._bulk, {}, 0
-        for (family, _order), arrays in windows.items():
-            keys, counts = np.unique(np.concatenate(arrays), return_counts=True)
-            self.db.executemany(
-                "INSERT INTO counts VALUES (?, ?, ?, NULL, NULL)"
-                " ON CONFLICT(family, token) DO UPDATE SET n=n+excluded.n,"
-                " first_document=NULL, document=NULL",
-                ((family, key.tobytes(), int(n)) for key, n in zip(keys, counts.tolist())),
-            )
-        self.db.commit()
-
-    def group_combinations(self, family: str, tokens: Iterable[str], order: int,
-                           *, n: int = 1) -> None:
-        """Queue n distinct single-set documents; multi-file unions stay explicit."""
-        ids = tuple(self._token_id(token) for token in tokens)
-        if len(ids) < order:
-            return
-        packed = struct.pack(f">{len(ids)}I", *ids)
-        key = family, order, packed
-        if key not in self.signatures:
+    def _queue(self, table: dict, key: tuple[str, int, bytes], n: int) -> None:
+        if key not in table:
             # Includes dict/tuple/bytes/int overhead, with conservative slack.
-            self.signature_size += len(packed) + 256
-        self.signatures[key] = self.signatures.get(key, 0) + n
+            self.signature_size += len(key[2]) + 256
+        table[key] = table.get(key, 0) + n
         self.signature_documents += n
         if self.signature_size >= self.signature_bytes:
             self.flush_signatures()
 
+    def group_combinations(self, family: str, tokens: Iterable[str], order: int,
+                           *, n: int = 1) -> None:
+        """Count n documents holding this one token set (in token order)."""
+        if order not in _SET_ORDERS:
+            self.increment_combinations(family, tokens, order, None, n=n)
+            return
+        ids = tuple(self._token_id(token) for token in _in_token_order(family, tokens))
+        if len(ids) < order:
+            return
+        self._queue(self.signatures, (family, order, struct.pack(f">{len(ids)}I", *ids)), n)
+
     @timed("vocabulary.signatures")
     def flush_signatures(self) -> None:
-        if not self.signatures:
+        if not self.signatures and not self.documents:
             return
         event("vocabulary.signatures", "counts", documents=self.signature_documents,
-              signatures=len(self.signatures), estimated_bytes=self.signature_size)
-        if self.defer_signatures:
-            if self.state("materialization"):
-                raise ValueError("finish interrupted materialization before adding signatures")
-            # A signature represents complete, distinct single-set documents.
-            # Merge these weights globally before expanding any combinations.
+              signatures=len(self.signatures) + len(self.documents), estimated_bytes=self.signature_size)
+        for table, queued in (("signatures", self.signatures), ("documents", self.documents)):
             self.db.executemany(
-                "INSERT INTO signatures VALUES (?, ?, ?, ?) ON CONFLICT(family, gram_order, token)"
+                f"INSERT INTO {table} VALUES (?, ?, ?, ?) ON CONFLICT(family, gram_order, token)"
                 " DO UPDATE SET n=n+excluded.n",
-                ((*key, n) for key, n in self.signatures.items()),
+                ((*key, n) for key, n in queued.items()),
             )
-            self.db.commit()
-            self.signatures.clear()
-            self.signature_size = self.signature_documents = 0
-            return
-        if self.bulk_signatures:
-            self._flush_pending()
-            self._reduce_signatures()
-            self.signature_size = self.signature_documents = 0
-            return
-        while self.signatures:
-            (family, order, packed), n = self.signatures.popitem()
-            pack = struct.Struct(f">{order}I").pack
-            for parts in combinations(_ids(packed), order):
-                self._increment_key((family, pack(*parts)), n, None)
+            queued.clear()
+        self.db.commit()
         self.signature_size = self.signature_documents = 0
 
-    def _reduce_signatures(self, *, commit: bool = True) -> None:
-        """Expand and sort bounded packed arrays in native code, then bulk UPSERT.
-
-        Each queued signature represents complete, distinct documents. Explicit
-        multi-file unions have already been flushed, so adding these weights
-        must not participate in the last-document deduplication bookkeeping.
-        """
-        import numpy as np
-
-        limit = self._reduce_keys
-        families = sorted({(family, order) for family, order, _ in self.signatures})
-        for family, order in families:
-            arrays, weights, buffered = [], [], 0
-
-            def write():
-                nonlocal arrays, weights, buffered
-                if not buffered:
-                    return
-                keys = np.concatenate(arrays)
-                values = np.concatenate(weights)
-                permutation = np.argsort(keys)
-                keys, values = keys[permutation], values[permutation]
-                starts = np.r_[0, np.flatnonzero(keys[1:] != keys[:-1]) + 1]
-                totals = np.add.reduceat(values, starts)
-                self._expanded_combinations += buffered
-                if self._expansion_progress is not None and time.monotonic() - self._last_expansion_log >= 30:
-                    part, parts, started = self._expansion_progress
-                    logging.getLogger(__name__).info(
-                        "vocab expansion partition %d/%d: %d combinations reduced, %.1fs elapsed",
-                        part + 1, parts, self._expanded_combinations, time.monotonic() - started)
-                    self._last_expansion_log = time.monotonic()
-                if self._signature_runs is not None:
-                    self._signature_runs.add(family, keys[starts], totals)
-                    arrays, weights, buffered = [], [], 0
-                    return
-                self.db.executemany(
-                    "INSERT INTO counts VALUES (?, ?, ?, NULL, NULL)"
-                    " ON CONFLICT(family, token) DO UPDATE SET n=n+excluded.n,"
-                    " first_document=NULL, document=NULL",
-                    zip(repeat(family), keys[starts].tolist(), totals.tolist()),
-                )
-                if commit:
-                    self.db.commit()
-                arrays, weights, buffered = [], [], 0
-
-            # Copy only signature references, never the expanded combinations.
-            for key in [key for key in self.signatures if key[:2] == (family, order)]:
-                n = self.signatures.pop(key)
-                ids = _ids(key[2])
-                remaining = comb(len(ids), order)
-                parts = combinations(ids, order)
-                while remaining:
-                    size = min(remaining, limit - buffered)
-                    array = np.fromiter(islice(parts, size), dtype=np.dtype((">u4", order)), count=size)
-                    arrays.append(array.view(f"V{4 * order}").reshape(-1))
-                    weights.append(np.full(size, n, dtype=np.int64))
-                    buffered += size
-                    remaining -= size
-                    if buffered == limit:
-                        write()
-            write()
-
-    @timed("vocabulary.materialize")
     def materialize(self) -> None:
-        """Expand globally reduced signatures, with atomic recovery per batch.
-
-        Count increments and removal of their source signatures commit together.
-        A killed expansion can therefore be repeated without double counting.
-        Explicit multi-file document unions remain on the existing exact path.
-        """
+        """Write everything queued. Combination counts are made when read (see ``complete``)."""
         self.flush()
-        total, documents = self.db.execute("SELECT count(*), COALESCE(sum(n),0) FROM signatures").fetchone()
-        if not total:
-            return
-        event("vocabulary.materialize", "counts", signatures=total, documents=documents)
-        plan = self.state("materialization")
-        expansion_keys = sum(comb(size // 4, order) for size, order in self.db.execute(
-            "SELECT length(token), gram_order FROM signatures"))
-        if plan or (self.path and self.materialize_workers > 1 and expansion_keys >= _PARALLEL_MATERIALIZE_KEYS):
-            self._materialize_parallel(plan, total, documents)
-            return
-        completed, last_log = 0, 0.0
-        while available := self.db.execute(
-            "SELECT family, gram_order, token, n FROM signatures ORDER BY 1,2,3 LIMIT 256"
-        ).fetchall():
-            batch, combinations_pending = [], 0
-            for row in available:
-                batch.append(row)
-                combinations_pending += comb(len(row[2]) // 4, row[1])
-                if combinations_pending >= _SIGNATURE_REDUCE_KEYS:
-                    break
-            self.signatures = {(family, order, key): n for family, order, key, n in batch}
-            try:
-                self.db.execute("BEGIN")
-                self._reduce_signatures(commit=False)
-                self.db.executemany("DELETE FROM signatures WHERE family=? AND gram_order=? AND token=?",
-                                    (row[:3] for row in batch))
-                self.db.commit()
-                completed += len(batch)
-                now = time.monotonic()
-                if now - last_log >= 30 or completed == total:
-                    logging.getLogger(__name__).info(
-                        "vocab signature expansion: %d/%d unique sets (%d document occurrences)",
-                        completed, total, documents)
-                    last_log = now
-            except BaseException:
-                self.db.rollback()
-                raise
-            finally:
-                self.signatures.clear()
-                self.signature_size = self.signature_documents = 0
-
-    def _materialize_parallel(self, plan, total, documents):
-        if not plan:
-            plan = {"id": uuid.uuid4().hex, "partitions": min(total, self.materialize_workers)}
-            self.set_state("materialization", plan)
-        parts = plan["partitions"]
-        markers = {part: f"materialize:{plan['id']}:{part}" for part in range(parts)}
-        remaining = [part for part, marker in markers.items()
-                     if not self.db.execute("SELECT 1 FROM batches WHERE id=?", (marker,)).fetchone()]
-        logging.getLogger(__name__).info(
-            "vocab parallel expansion: %d sets (%d document occurrences), %d/%d partitions remaining",
-            total, documents, len(remaining), parts)
-        if remaining:
-            # Persistent signatures are retained until every partition commits.
-            # Each final merge atomically records its unique receipt with counts.
-            with tempfile.TemporaryDirectory(prefix="materialize-", dir=Path(self.path).resolve().parent) as scratch:
-                from .worker_guard import exit_with_parent
-                with ProcessPoolExecutor(max_workers=min(self.materialize_workers, len(remaining)),
-                                         initializer=exit_with_parent,
-                                         mp_context=multiprocessing.get_context("spawn")) as pool:
-                    jobs = {pool.submit(_materialize_partition, self.path, str(Path(scratch)/f"{part}.sqlite"),
-                                        part, parts, markers[part]): part for part in remaining}
-                    ready = []
-                    pending = set(jobs)
-                    committed = parts - len(remaining)
-                    started = time.monotonic()
-                    while pending:
-                        done, pending = wait(pending, timeout=30, return_when=FIRST_COMPLETED)
-                        if not done:
-                            logging.getLogger(__name__).info(
-                                "vocab expansion: %d/%d partitions checkpointed; %d running/queued, %.1fs elapsed",
-                                committed, parts, len(pending), time.monotonic() - started)
-                        for job in done:
-                            ready.append(job.result())
-                            if len(ready) == self.materialize_merge_size:
-                                logging.getLogger(__name__).info(
-                                    "vocab expansion: merging %d completed partitions (%d/%d checkpointed)",
-                                    len(ready), committed, parts)
-                                self.merge_many(ready)
-                                committed += len(ready)
-                                logging.getLogger(__name__).info(
-                                    "vocab expansion: %d/%d partitions checkpointed, %.1fs elapsed",
-                                    committed, parts, time.monotonic() - started)
-                                ready.clear()
-                    if ready:
-                        logging.getLogger(__name__).info(
-                            "vocab expansion: merging %d completed partitions (%d/%d checkpointed)",
-                            len(ready), committed, parts)
-                        self.merge_many(ready)
-                        committed += len(ready)
-                        logging.getLogger(__name__).info(
-                            "vocab expansion: %d/%d partitions checkpointed, %.1fs elapsed",
-                            committed, parts, time.monotonic() - started)
-        self.db.execute("DELETE FROM signatures")
-        self.db.execute("DELETE FROM state WHERE key='materialization'")
-        self.db.commit()
 
     def _increment_key(self, key: tuple[str, bytes], n: int, document: int | None) -> None:
         pending = self.pending.get(key)
@@ -652,7 +439,6 @@ class VocabularyCounts:
             self._flush_pending(max(1, self.buffer_size // 4))
 
     def flush(self, limit: int | None = None) -> None:
-        self._flush_bulk()
         self.flush_signatures()
         self._flush_pending(limit)
 
@@ -681,14 +467,8 @@ class VocabularyCounts:
         return {_name(key, self.tokens): n for _,key,n in self.iter_counts(family)}
 
     @timed("vocabulary.merge")
-    def merge(self, view: CountView, *, consume: bool = True, key_range=None, receipts: bool = True) -> None:
-        """Add a closed shard's counts to this file.
-
-        ``key_range`` is ``(low, high)``, each a ``(family, token)`` pair or None:
-        only keys with low <= key < high are taken (RangedMerge gives each of its
-        writers one slice). ``receipts=False`` leaves the shard's signatures and
-        batch receipts for the writer that owns them.
-        """
+    def merge(self, view: CountView, *, consume: bool = True) -> None:
+        """Add a closed shard's counts, token sets and batch receipts to this file."""
         self.flush()
         self.db.execute("ATTACH DATABASE ? AS vocab_batch",
                         (Path(view.path).resolve().as_uri() + "?mode=ro",))
@@ -696,7 +476,7 @@ class VocabularyCounts:
             state = self.db.execute("SELECT value FROM vocab_batch.state WHERE key='readonly_sources'").fetchone()
             if state and json.loads(state[0]):
                 raise ValueError("cannot merge a composite count view; attach its original sources")
-            incoming = list(self.db.execute("SELECT id FROM vocab_batch.batches")) if receipts else []
+            incoming = list(self.db.execute("SELECT id FROM vocab_batch.batches"))
             seen = sum(self.db.execute("SELECT 1 FROM batches WHERE id=?", row).fetchone()
                        is not None for row in incoming)
             if seen:
@@ -716,40 +496,30 @@ class VocabularyCounts:
             # Different worker dictionaries need a sort after remapping so
             # destination B-tree pages are visited sequentially. SQLite spills
             # the sort to disk instead of materializing it in Python.
-            predicate, bounds = "true", []
-            low, high = key_range or (None, None)
-            if low is not None:
-                predicate += f" AND (family, {key}) >= (?, ?)"
-                bounds.extend(low)
-            if high is not None:
-                predicate += f" AND (family, {key}) < (?, ?)"
-                bounds.extend(high)
             self.db.execute(
                 "INSERT INTO counts"
                 f" SELECT family, {key} AS mapped, n, NULL, NULL"
-                f" FROM vocab_batch.counts WHERE {predicate} ORDER BY {ordering}"
+                f" FROM vocab_batch.counts WHERE true ORDER BY {ordering}"
                 " ON CONFLICT(family, token) DO UPDATE SET n=n+excluded.n,"
                 " first_document=NULL, document=NULL",
-                bounds,
             )
-            if receipts and self.db.execute(
-                "SELECT 1 FROM vocab_batch.sqlite_master WHERE type='table' AND name='signatures'"
-            ).fetchone():
-                if self.state("materialization") and self.db.execute(
-                    "SELECT 1 FROM vocab_batch.signatures LIMIT 1"
-                ).fetchone():
-                    raise ValueError("finish interrupted materialization before merging signatures")
-                signature_order = "family, gram_order, token" if key == "token" else "family, gram_order, mapped"
+            if key != "token":
+                self.db.create_function("vocab_remap_sets", 1, _packed_remapper(
+                    {**mapping, _SEPARATOR: _SEPARATOR}), deterministic=True)
+            for table in ("signatures", "documents"):
+                if not _has_table(self.db, "vocab_batch", table):
+                    continue
+                mapped = "token" if key == "token" else "vocab_remap_sets(token)"
+                order = "family, gram_order, token" if key == "token" else "family, gram_order, mapped"
                 self.db.execute(
-                    "INSERT INTO signatures"
-                    f" SELECT family, gram_order, {key} AS mapped, n FROM vocab_batch.signatures"
-                    f" WHERE true ORDER BY {signature_order}"
+                    f"INSERT INTO {table}"
+                    f" SELECT family, gram_order, {mapped} AS mapped, n FROM vocab_batch.{table}"
+                    f" WHERE true ORDER BY {order}"
                     " ON CONFLICT(family, gram_order, token) DO UPDATE SET n=n+excluded.n"
                 )
             # Counts and their completion markers commit together. A killed
             # merge rolls both back, so a restart can safely repeat its batch.
-            if receipts:
-                self.db.execute("INSERT INTO batches SELECT * FROM vocab_batch.batches")
+            self.db.execute("INSERT INTO batches SELECT * FROM vocab_batch.batches")
             self.db.commit()
             event("vocabulary.merge", "counts", batches=len(incoming),
                   phase=incoming[0][0].split(":")[0] if incoming else "unknown",
@@ -761,6 +531,7 @@ class VocabularyCounts:
         finally:
             self.db.execute("DETACH DATABASE vocab_batch")
             self.db.create_function("vocab_remap", 1, None)
+            self.db.create_function("vocab_remap_sets", 1, None)
         if consume:
             Path(view.path).unlink()
 
@@ -779,7 +550,8 @@ class VocabularyCounts:
                 continue
             self.flush()
             attached, functions, consumed = [], [], []
-            selections, signatures, receipts = [], [], []
+            selections, receipts = [], []
+            sets = {"signatures": [], "documents": []}
             incoming_ids = set()
             try:
                 for i, view in enumerate(batch):
@@ -801,30 +573,30 @@ class VocabularyCounts:
                     incoming_ids.update(ids)
                     mapping = {old: self._token_id(token) for old, token in self.db.execute(
                         f"SELECT id, token FROM {alias}.tokens")}
-                    key = "token"
+                    key = set_key = "token"
                     if any(old != new for old, new in mapping.items()):
                         function = f"vocab_group_remap_{i}"
                         self.db.create_function(function, 1, _packed_remapper(mapping), deterministic=True)
-                        functions.append(function)
-                        key = f"{function}(token)"
+                        self.db.create_function(f"{function}_sets", 1, _packed_remapper(
+                            {**mapping, _SEPARATOR: _SEPARATOR}), deterministic=True)
+                        functions += [function, f"{function}_sets"]
+                        key, set_key = f"{function}(token)", f"{function}_sets(token)"
                     selections.append(f"SELECT family,{key} AS token,n FROM {alias}.counts")
                     receipts.append(alias)
-                    if self.db.execute(f"SELECT 1 FROM {alias}.sqlite_master WHERE name='signatures'").fetchone():
-                        if self.state("materialization") and self.db.execute(
-                            f"SELECT 1 FROM {alias}.signatures LIMIT 1"
-                        ).fetchone():
-                            raise ValueError("finish interrupted materialization before merging signatures")
-                        signatures.append(f"SELECT family,gram_order,{key} AS token,n FROM {alias}.signatures")
+                    for table, selected in sets.items():
+                        if _has_table(self.db, alias, table):
+                            selected.append(f"SELECT family,gram_order,{set_key} AS token,n FROM {alias}.{table}")
                 if selections:
                     self.db.execute(
                         "INSERT INTO counts SELECT family,token,sum(n),NULL,NULL FROM (" +
                         " UNION ALL ".join(selections) + ") WHERE true GROUP BY family,token "
                         "ON CONFLICT(family,token) DO UPDATE SET n=n+excluded.n,first_document=NULL,document=NULL")
-                if signatures:
-                    self.db.execute(
-                        "INSERT INTO signatures SELECT family,gram_order,token,sum(n) FROM (" +
-                        " UNION ALL ".join(signatures) + ") WHERE true GROUP BY family,gram_order,token "
-                        "ON CONFLICT(family,gram_order,token) DO UPDATE SET n=n+excluded.n")
+                for table, selected in sets.items():
+                    if selected:
+                        self.db.execute(
+                            f"INSERT INTO {table} SELECT family,gram_order,token,sum(n) FROM (" +
+                            " UNION ALL ".join(selected) + ") WHERE true GROUP BY family,gram_order,token "
+                            "ON CONFLICT(family,gram_order,token) DO UPDATE SET n=n+excluded.n")
                 for alias in receipts:
                     self.db.execute(f"INSERT INTO batches SELECT * FROM {alias}.batches")
                 self.db.commit()
@@ -868,9 +640,7 @@ class VocabularyCounts:
         try:
             state = source.execute("SELECT value FROM state WHERE key='readonly_sources'").fetchone()
             if state and json.loads(state[0]):
-                raise ValueError("shared count source must be materialized")
-            if source.execute("SELECT 1 FROM signatures LIMIT 1").fetchone():
-                raise ValueError("shared count source must be materialized")
+                raise ValueError("a shared count source must not itself attach sources")
             receipts = source.execute("SELECT id,summary,n_rows FROM batches ORDER BY id").fetchall()
             if not receipts or any(self.db.execute("SELECT 1 FROM batches WHERE id=?", (r[0],)).fetchone() for r in receipts):
                 raise ValueError("overlapping shared count sources")
@@ -894,13 +664,63 @@ class VocabularyCounts:
         # family-presence test. Shared sources are immutable.
         return [dict(alias="main", key="token", reverse=None, families={})] + self._readonly_sources
 
+    def _combined(self, family: str, minimum: int, rank: int | None) -> dict | None:
+        """Make ``family``'s counts answer a query over counts >= ``minimum``.
+
+        ``rank``: the query takes the ``rank`` most frequent (None: all of them).
+        Families counted directly hold all their counts; this returns None for them.
+        For a set family, main.counts then holds exactly the combinations counted at
+        least ``floor`` times, and this returns the state {floor, stored, inputs}. A
+        query is answered exactly when floor <= minimum, or when it takes no more than
+        the ``stored`` most frequent: callers lower the floor (``complete``) otherwise.
+        """
+        self.flush()
+        minimum = max(1, int(minimum))
+        sources = _set_sources(self.db, self._sources(), self.token_ids)
+        inputs = _set_inputs(self.db, sources, family)
+        if inputs is None:
+            return None
+        state_key = f"combined:{family}"
+        state = self.state(state_key)
+        if state is not None and state["inputs"] == inputs["fingerprint"] and (
+                state["floor"] <= minimum or (rank is not None and state["stored"] >= rank)):
+            return state
+        if state is None and self.db.execute("SELECT 1 FROM counts WHERE family=? LIMIT 1", (family,)).fetchone():
+            raise ValueError(f"{family} has both direct counts and token sets")
+        started = time.monotonic()
+        threshold, found = _combine(self.db, sources, self.tokens, family, inputs, minimum,
+                                    None if rank is None else max(rank, _COMBINE_RANK))
+        try:
+            self.db.execute("DELETE FROM counts WHERE family=?", (family,))
+            self.db.executemany("INSERT INTO counts VALUES (?, ?, ?, NULL, NULL)",
+                                ((family, packed.tobytes(), int(n)) for packed, n in found))
+            state = dict(floor=int(threshold), stored=len(found), inputs=inputs["fingerprint"])
+            self.db.execute("INSERT OR REPLACE INTO state VALUES (?, ?)", (state_key, json.dumps(state)))
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+        for cached in [k for k in self._qualified_frequencies if k[0] == family]:
+            self.db.execute(f"DROP TABLE {self._qualified_frequencies.pop(cached)}")
+        _log.info("vocab %s: %d documents -> %d combinations counted at least %d times (minimum %d) in %.1fs",
+                  family, inputs["documents"], len(found), threshold, minimum, time.monotonic() - started)
+        return state
+
+    def complete(self, family: str, minimum: int) -> None:
+        """Hold every count of ``family`` that is at least ``minimum``."""
+        self._combined(family, minimum, None)
+
     def iter_counts(self, family=None):
         """Read the logical counts, including attached sources, for inspection."""
         self.materialize()
         sources = self._sources()
         families = [family] if family is not None else sorted({row[0] for source in sources
-            for row in self.db.execute(f"SELECT DISTINCT family FROM {source['alias']}.counts")})
+            for row in self.db.execute(f"SELECT DISTINCT family FROM {source['alias']}.counts")} | {
+            row[0] for alias, _ in _set_sources(self.db, sources, self.token_ids)
+            for table in ("signatures", "documents") if _has_table(self.db, alias, table)
+            for row in self.db.execute(f"SELECT DISTINCT family FROM {alias}.{table}")})
         for name in families:
+            self.complete(name, 1)
             query, args = _frequency_query(self.db, sources, name)
             for token,n in self.db.execute(query, args):
                 yield name,token,n
@@ -1013,7 +833,7 @@ class VocabularyCounts:
             raise
 
     def count_at_least(self, family: str, minimum: int) -> int:
-        self.materialize()
+        self.complete(family, minimum)
         query,args = self._family_query(family,minimum)
         return self.db.execute(f"SELECT count(*) FROM ({query}) WHERE n>=?", (*args,minimum)).fetchone()[0]
 
@@ -1030,7 +850,14 @@ class VocabularyCounts:
         """
         if limit < 1:
             raise ValueError("ranked page size must be positive")
-        self.materialize()
+        state = self._combined(family, minimum, limit)
+        page = self._ranked_page(family, limit, minimum, after)
+        if state is not None and len(page) < limit and state["floor"] > minimum:
+            self.complete(family, minimum)  # the page reached past the stored counts
+            page = self._ranked_page(family, limit, minimum, after)
+        return page
+
+    def _ranked_page(self, family, limit, minimum, after):
         query, args = self._family_query(family, minimum)
         predicate = "n>=?"
         values = [minimum]
@@ -1055,7 +882,7 @@ class VocabularyCounts:
         return [(key, -negative) for negative, _, key in best]
 
     def at_least(self, family: str, minimum: int) -> list[str]:
-        self.materialize()
+        self.complete(family, minimum)
         query,args = self._family_query(family,minimum)
         return sorted(_name(key, self.tokens) for key, in self.db.execute(
             f"SELECT token FROM ({query}) WHERE n>=?", (*args,minimum),
@@ -1066,7 +893,17 @@ class VocabularyCounts:
         """Filter before ranking; resolve cutoff ties by names, not local IDs."""
         if limit <= 0:
             return []
-        self.materialize()
+        if benign_family:
+            # Benign counts exist only for the candidates counted when they were made.
+            self.complete(family, minimum)
+        state = self._combined(family, minimum, limit)
+        selected = self._top(family, limit, minimum, benign_family=benign_family, benign_ceiling=benign_ceiling)
+        if state is not None and len(selected) < limit and state["floor"] > minimum:
+            self.complete(family, minimum)  # fewer than limit were stored
+            selected = self._top(family, limit, minimum, benign_family=benign_family, benign_ceiling=benign_ceiling)
+        return selected
+
+    def _top(self, family, limit, minimum, *, benign_family, benign_ceiling):
         positive, positive_args = self._family_query(family,minimum)
         cte = f"WITH frequency AS ({positive})"
         base_args = positive_args
@@ -1098,345 +935,6 @@ class VocabularyCounts:
 
 
 _log = logging.getLogger(__name__)
-
-
-class TieredMerge:
-    """Merge many closed shard files into ``destination`` without upserting into its B-tree.
-
-    Merging a shard into a populated table costs about 10 us per key (measured: 86-160k
-    keys/s whatever the table's size, because every key is looked up and its page rewritten),
-    and one writer thread does it for every shard. Appending keys in sorted order to an
-    empty table runs at over 2M keys/s. So shards are combined eight at a time into fresh,
-    empty "runs" by a sorted ``UNION ALL ... GROUP BY`` (``merge_many``), runs are combined the
-    same way, and the destination is built from the last few runs. Merger threads run in
-    parallel (sqlite3 releases the GIL), every key is rewritten about log8(shards) times at the
-    fast rate instead of once at the slow one, and counts are exactly the sums a sequential
-    merge would give. Batch receipts travel with the counts into the destination.
-
-    Nothing here is durable: runs live in the destination's directory, which the caller
-    discards on failure, so use it only where the destination is scratch (no checkpoint).
-    """
-
-    MAX_FAN_IN = 8      # merge_many sorts up to eight sources per pass
-
-    def __init__(self, destination: VocabularyCounts, *, fan_in: int = 8, threads: int = 4,
-                 sorter_threads: int = 2, max_unmerged: int | None = None) -> None:
-        self.destination = destination
-        self.directory = Path(destination.path).resolve().parent
-        self.fan_in = max(2, min(self.MAX_FAN_IN, int(fan_in)))
-        self.threads = max(1, int(threads))
-        self.sorter_threads = max(0, int(sorter_threads))
-        self.max_unmerged = max_unmerged or self.fan_in * (self.threads + 1)
-        self._cond = threading.Condition()
-        self._levels: dict[int, list[CountView]] = {}
-        self._running = 0
-        self._outstanding = 0           # shards accepted but not yet merged into a run
-        self._failure: BaseException | None = None
-        self._accepted = self._merged = 0
-        self._started = time.monotonic()
-        self._last_log = self._started
-        self._pool = ThreadPoolExecutor(max_workers=self.threads, thread_name_prefix="vocab-tier")
-        self._finished = False
-
-    # -- producers -----------------------------------------------------------------
-    def add(self, view: CountView) -> None:
-        """Accept one sealed shard; blocks while too many shards await merging."""
-        with self._cond:
-            waited_since = None
-            while self._outstanding >= self.max_unmerged and self._failure is None:
-                waited_since = waited_since or time.monotonic()
-                self._cond.wait(5)
-            self._raise_failure()
-            if waited_since is not None:
-                event("vocabulary.tiered_merge", "backpressure", wall_seconds=time.monotonic() - waited_since)
-            self._outstanding += 1
-            self._accepted += 1
-            self._levels.setdefault(0, []).append(view)
-            self._schedule()
-            self._progress()
-
-    def finish(self) -> None:
-        """Wait for the tiers, then build the destination from what remains."""
-        with self._cond:
-            while self._running and self._failure is None:
-                self._cond.wait(5)
-            self._raise_failure()
-            remaining = [v for level in sorted(self._levels) for v in self._levels[level]]
-            self._levels = {}
-        started = time.monotonic()
-        remaining = self._reduce(remaining)
-        if remaining:
-            with self._bulk_load(), profile("vocab-merge"):
-                self.destination.merge_many(remaining)
-        _log.info("vocab tiered merge: %d shards -> destination in %.0fs total (final merge of %d run(s) %.0fs)",
-                  self._accepted, time.monotonic() - self._started, len(remaining), time.monotonic() - started)
-        self._shutdown()
-
-    def abort(self) -> None:
-        """Stop merging; used when counting failed. Never raises."""
-        with self._cond:
-            if self._failure is None:
-                self._failure = RuntimeError("vocabulary merge aborted")
-            self._cond.notify_all()
-        self._shutdown()
-
-    # -- internals -----------------------------------------------------------------
-    def _raise_failure(self) -> None:
-        if self._failure is not None:
-            raise self._failure
-
-    def _shutdown(self) -> None:
-        if not self._finished:
-            self._finished = True
-            self._pool.shutdown(wait=True, cancel_futures=True)
-
-    def _schedule(self) -> None:
-        """Claim full groups, lowest level first. Caller holds the lock."""
-        if self._failure is not None:
-            return
-        for level in sorted(self._levels):
-            pool = self._levels[level]
-            while len(pool) >= self.fan_in:
-                group = pool[:self.fan_in]
-                del pool[:self.fan_in]
-                self._running += 1
-                self._pool.submit(self._merge_group, level, group)
-
-    def _new_run(self, group: list[CountView], level: int) -> CountView:
-        path = self.directory / f"run-{level}-{uuid.uuid4().hex}.sqlite"
-        try:
-            run = VocabularyCounts(str(path), cache_size_mib=256)
-            try:
-                if self.sorter_threads:
-                    run.db.execute(f"PRAGMA threads={self.sorter_threads}")
-                run.merge_many(group)
-            finally:
-                run.close()
-        except BaseException:
-            for suffix in ("", "-wal", "-shm", "-journal"):
-                Path(str(path) + suffix).unlink(missing_ok=True)
-            raise
-        return CountView(str(path), "trigram")
-
-    def _merge_group(self, level: int, group: list[CountView]) -> None:
-        try:
-            started = time.monotonic()
-            with profile("vocab-merge"):
-                run = self._new_run(group, level + 1)
-            event("vocabulary.tiered_merge", "run", level=level + 1, shards=len(group),
-                  wall_seconds=time.monotonic() - started, run_bytes=Path(run.path).stat().st_size)
-            with self._cond:
-                self._running -= 1
-                self._levels.setdefault(level + 1, []).append(run)
-                if level == 0:
-                    self._outstanding -= len(group)
-                    self._merged += len(group)
-                self._schedule()
-                self._progress()
-                self._cond.notify_all()
-        except BaseException as exc:  # noqa: BLE001 - surfaced to the producer
-            with self._cond:
-                self._running -= 1
-                if self._failure is None:
-                    self._failure = exc
-                self._cond.notify_all()
-
-    def _reduce(self, views: list[CountView]) -> list[CountView]:
-        """Merge the smallest leftovers, in parallel, until at most ``fan_in`` remain."""
-        def size(view):
-            return Path(view.path).stat().st_size
-
-        level = 99
-        while len(views) > self.fan_in:
-            views = sorted(views, key=size)
-            excess = len(views) - self.fan_in
-            groups = []
-            while excess > 0:
-                take = min(self.fan_in, excess + 1)
-                groups.append(views[:take])
-                views = views[take:]
-                excess -= take - 1
-            futures = [self._pool.submit(self._new_run, group, level) for group in groups]
-            views = views + [future.result() for future in futures]
-        return views
-
-    @contextmanager
-    def _bulk_load(self):
-        """An empty destination needs no write-ahead log: appending sorted keys is its only writer."""
-        db = self.destination.db
-        if db.execute("SELECT 1 FROM counts LIMIT 1").fetchone() is not None:
-            yield
-            return
-        db.commit()
-        # Only main: an unqualified journal_mode applies to every attached database,
-        # and on a read-only WAL source (shared fold counts) it fails "disk I/O error".
-        mode = db.execute("PRAGMA main.journal_mode").fetchone()[0]
-        synchronous = db.execute("PRAGMA main.synchronous").fetchone()[0]
-        if self.sorter_threads:
-            db.execute(f"PRAGMA threads={self.sorter_threads}")
-        db.execute("PRAGMA main.journal_mode=OFF")
-        db.execute("PRAGMA main.synchronous=OFF")
-        try:
-            yield
-        finally:
-            db.execute(f"PRAGMA main.journal_mode={mode}")
-            db.execute(f"PRAGMA main.synchronous={synchronous}")
-
-    def _progress(self) -> None:
-        now = time.monotonic()
-        if now - self._last_log < 60:
-            return
-        self._last_log = now
-        levels = {level: len(views) for level, views in sorted(self._levels.items()) if views}
-        _log.info("vocab tiered merge: %d shards accepted, %d merged into runs, %d merges running, "
-                  "waiting by level %s, %.0fs elapsed", self._accepted, self._merged, self._running,
-                  levels, now - self._started)
-
-
-class RangedMerge:
-    """Merge closed shards through several writers, each owning one slice of the key space.
-
-    One writer upserting every shard into one growing file is the limit on a large count:
-    a shard's keys span the whole file, so each merge costs more as the file grows. On 54
-    real archive shards (10% sample, 224M keys, 14.9 GiB) that writer took 581 s and
-    TieredMerge 579 s, for shards counted in 115 s. Here the key space is cut into ranges
-    at the first shard's quantiles; each range has its own file and thread, and every shard
-    is read by all of them at once, each taking its slice by an index range scan. The
-    slices are disjoint and ordered, so the destination is built at the end by appending
-    them in order, which needs no lookups. Counts are exactly the sums a sequential merge
-    gives. Receipts and signatures travel through the first writer.
-
-    Like TieredMerge, nothing is durable until the final append commits: an interrupted
-    count starts over.
-    """
-
-    def __init__(self, destination: VocabularyCounts, *, ranges: int = 8, max_unmerged: int | None = None) -> None:
-        self.destination = destination
-        self.directory = Path(destination.path).resolve().parent
-        self.ranges = max(1, int(ranges))
-        self.max_unmerged = max_unmerged or 2 * self.ranges
-        self._cond = threading.Condition()
-        self._shards: list[CountView] = []
-        self._done = [0] * self.ranges        # shards each writer has finished
-        self._released = 0
-        self._closing = False
-        self._failure: BaseException | None = None
-        self._bounds: list | None = None
-        self._paths = [self.directory / f"range-{i}-{uuid.uuid4().hex}.sqlite" for i in range(self.ranges)]
-        self._threads: list[threading.Thread] = []
-        self._started = time.monotonic()
-
-    def add(self, view: CountView) -> None:
-        """Accept one sealed shard; blocks while too many shards await the writers."""
-        if self._bounds is None:
-            self._bounds = self._cut(view)
-            self._threads = [threading.Thread(target=self._write, args=(i,), name=f"vocab-range-{i}", daemon=True)
-                             for i in range(self.ranges)]
-            for thread in self._threads:
-                thread.start()
-        with self._cond:
-            waited_since = None
-            while len(self._shards) - min(self._done) >= self.max_unmerged and self._failure is None:
-                waited_since = waited_since or time.monotonic()
-                self._cond.wait(5)
-            self._raise_failure()
-            if waited_since is not None:
-                event("vocabulary.ranged_merge", "backpressure", wall_seconds=time.monotonic() - waited_since)
-            self._shards.append(view)
-            self._cond.notify_all()
-
-    def finish(self) -> None:
-        """Wait for the writers, then append their slices to the destination in key order."""
-        with self._cond:
-            self._closing = True
-            self._cond.notify_all()
-        for thread in self._threads:
-            thread.join()
-        self._raise_failure()
-        written = time.monotonic()
-        db = self.destination.db
-        empty = db.execute("SELECT 1 FROM counts LIMIT 1").fetchone() is None
-        if empty:
-            # Appending sorted, disjoint slices to an empty file needs no write-ahead log.
-            db.commit()
-            mode = db.execute("PRAGMA main.journal_mode").fetchone()[0]
-            synchronous = db.execute("PRAGMA main.synchronous").fetchone()[0]
-            db.execute("PRAGMA main.journal_mode=OFF")
-            db.execute("PRAGMA main.synchronous=OFF")
-        try:
-            with profile("vocab-merge"):
-                for path in self._paths if self._threads else ():
-                    self.destination.merge(CountView(str(path), "trigram"))
-        finally:
-            if empty:
-                db.execute(f"PRAGMA main.journal_mode={mode}")
-                db.execute(f"PRAGMA main.synchronous={synchronous}")
-        _log.info("vocab ranged merge: %d shards through %d writers in %.0fs, appended in %.0fs",
-                  len(self._shards), self.ranges, written - self._started, time.monotonic() - written)
-
-    def abort(self) -> None:
-        """Stop merging; used when counting failed. Never raises."""
-        with self._cond:
-            if self._failure is None:
-                self._failure = RuntimeError("vocabulary merge aborted")
-            self._closing = True
-            self._cond.notify_all()
-        for thread in self._threads:
-            thread.join()
-        for path in self._paths:
-            path.unlink(missing_ok=True)
-
-    def _raise_failure(self) -> None:
-        if self._failure is not None:
-            raise self._failure
-
-    def _cut(self, view: CountView) -> list:
-        """Key-range bounds for each writer, from the first shard's quantiles."""
-        db = sqlite3.connect(Path(view.path).resolve().as_uri() + "?mode=ro", uri=True)
-        try:
-            total = db.execute("SELECT count(*) FROM counts").fetchone()[0]
-            cuts = []
-            for i in range(1, self.ranges):
-                row = db.execute("SELECT family, token FROM counts ORDER BY family, token LIMIT 1 OFFSET ?",
-                                 (total * i // self.ranges,)).fetchone()
-                if row is not None and (not cuts or row != cuts[-1]):
-                    cuts.append(row)
-        finally:
-            db.close()
-        edges = [None, *cuts, None]
-        bounds = list(zip(edges, edges[1:]))
-        # A tiny first shard can give fewer cuts; the spare writers then own nothing.
-        return bounds + [(("\U0010ffff", b""), ("\U0010ffff", b""))] * (self.ranges - len(bounds))
-
-    def _write(self, index: int) -> None:
-        try:
-            part = VocabularyCounts(str(self._paths[index]), check_same_thread=False, cache_size_mib=128)
-            try:
-                position = 0
-                while True:
-                    with self._cond:
-                        while position >= len(self._shards) and not self._closing and self._failure is None:
-                            self._cond.wait(5)
-                        if self._failure is not None or position >= len(self._shards):
-                            break
-                        view = self._shards[position]
-                    with profile("vocab-merge"):
-                        part.merge(view, consume=False, key_range=self._bounds[index], receipts=index == 0)
-                    position += 1
-                    with self._cond:
-                        self._done[index] = position
-                        finished = min(self._done)
-                        while self._released < finished:   # every writer has read these shards
-                            Path(self._shards[self._released].path).unlink(missing_ok=True)
-                            self._released += 1
-                        self._cond.notify_all()
-            finally:
-                part.close()
-        except BaseException as exc:  # noqa: BLE001 - surfaced to the producer
-            with self._cond:
-                if self._failure is None:
-                    self._failure = exc
-                self._cond.notify_all()
 
 
 @dataclass(frozen=True)

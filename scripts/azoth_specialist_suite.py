@@ -433,12 +433,9 @@ def _count_rows(
     max_id: int,
     min_score: int | None,
 ) -> dict[str, int]:
-    bad = total = 0
-    for row in data.stream_corpus(
-        db_path, max_id=max_id, file_types=file_types, min_score=min_score, scores="none",
-    ):
-        bad += row.label
-        total += 1
+    counts = data.corpus_counts(db_path, max_id=max_id, file_types=file_types, min_score=min_score)
+    bad = sum(n for (_file_type, label), n in counts.items() if label)
+    total = sum(counts.values())
     return {"bad": bad, "good": total - bad, "total": total}
 
 
@@ -461,21 +458,22 @@ def _eligible_filetypes(
     # and a row stored as `xlsx` trains the same `ooxml` specialist scan routes
     # OOXML files to at scan time.
     grouped: dict[str, dict[str, Any]] = {}
-    for row in data.stream_corpus(db_path, max_id=max_id, min_score=min_score, scores="none",
-                                  file_types=file_types):
-        normalized = data.route_filetype(row.file_type)
+    counts = data.corpus_counts(db_path, max_id=max_id, file_types=file_types, min_score=min_score)
+    for (file_type, label), n in sorted(counts.items()):
+        normalized = data.route_filetype(file_type)
         if not normalized:
             continue
         entry = grouped.setdefault(
             normalized,
             {"variants": set(), "bad": 0, "good": 0, "total": 0},
         )
-        entry["variants"].add(row.file_type)
-        entry["bad"] += row.label
-        entry["good"] += 1 - row.label
-        entry["total"] += 1
+        entry["variants"].add(file_type)
+        entry["bad"] += n * label
+        entry["good"] += n * (1 - label)
+        entry["total"] += n
     out: list[dict[str, Any]] = []
-    for normalized, agg in sorted(grouped.items(), key=lambda kv: -kv[1]["total"]):
+    # Largest first; equal sizes by name, so the order never depends on how rows were read.
+    for normalized, agg in sorted(grouped.items(), key=lambda kv: (-kv[1]["total"], kv[0])):
         if normalized in RAW_COMPRESSED_FILETYPES:
             # Raw single-file compression: litmus decompresses and
             # re-routes the inner file. The wrapper itself has no
@@ -1630,8 +1628,31 @@ def _finished_since(output_dir: Path, general_spec_path: Path) -> bool:
 # Discovery asks ~18 independent read-only questions of the pinned corpus (one
 # row count per deployment group, plus one pass over every file type). Run one
 # after another they took ~100 minutes while the machine sat nearly idle; they
-# overlap freely, so the longest one (~26 minutes) sets the pace instead.
-_DISCOVERY_THREADS = 6
+# overlap freely, so the longest one sets the pace instead. Each runs in its own
+# process: from a local mirror a pass is Python reading rows, and as threads of
+# one process they took turns on one core (12-14: 10 minutes, machine 97% idle).
+# Each answers with a few counts, so nothing large crosses between processes.
+_DISCOVERY_WORKERS = 16
+
+
+def _discovery_pool(workers: int, log_level: str) -> concurrent.futures.Executor:
+    import multiprocessing  # noqa: PLC0415
+
+    return concurrent.futures.ProcessPoolExecutor(
+        max_workers=workers, mp_context=multiprocessing.get_context("spawn"),
+        initializer=_pool_init, initargs=(log_level,),
+    )
+
+
+def _discover_filetypes(db_path: str, max_id: int, min_bad: int, min_good: int,
+                        file_types: tuple[str, ...] | None) -> list[dict[str, Any]]:
+    """_eligible_filetypes in a discovery process (empty when no type is asked for)."""
+    if file_types == ():
+        return []
+    return list(_eligible_filetypes(
+        db_path, max_id=max_id, min_score=None, min_bad=min_bad, min_good=min_good,
+        **({"file_types": file_types} if file_types is not None else {}),
+    ))
 
 
 def _full_filetype_pass_cached(db_path: Path | str, max_id: int) -> bool:
@@ -1664,25 +1685,17 @@ def _targets(args: argparse.Namespace) -> list[dict[str, Any]]:
         if filetype_spellings and _full_filetype_pass_cached(args.db, args.max_id):
             LOG.info("discovery: reading the cached full file-type pass for max_id=%d", args.max_id)
             filetype_spellings = None
-    with concurrent.futures.ThreadPoolExecutor(
-        max_workers=max(1, int(os.environ.get("AZOTH_DISCOVERY_THREADS", _DISCOVERY_THREADS))),
-        thread_name_prefix="discovery",
-    ) as pool:
+    workers = max(1, int(os.environ.get("AZOTH_DISCOVERY_WORKERS", _DISCOVERY_WORKERS)))
+    with _discovery_pool(min(workers, len(filegroups) + 1), getattr(args, "log_level", "INFO")) as pool:
         # The longest pass goes first so it overlaps everything else.
         filetypes_future = pool.submit(
-            lambda: [] if filetype_spellings == () else list(_eligible_filetypes(
-                args.db,
-                max_id=args.max_id,
-                min_score=None,
-                min_bad=args.min_bad,
-                min_good=args.min_good,
-                **({"file_types": filetype_spellings} if filetype_spellings is not None else {}),
-            )),
+            _discover_filetypes, str(args.db), args.max_id, args.min_bad, args.min_good,
+            filetype_spellings,
         )
         count_futures = {
             name: pool.submit(
                 _count_rows,
-                args.db,
+                str(args.db),
                 file_types=file_types,
                 max_id=args.max_id,
                 min_score=data.sample_floor(),
@@ -1779,19 +1792,19 @@ def _fit_in_own_process(job: dict[str, Any]) -> dict[str, Any]:
     """Pool entrypoint (max_tasks_per_child=1): one fit, plus its peak memory.
 
     The peak is the largest anonymous memory of this process plus its fixed
-    slice of extraction workers (the AZOTH_EXTRACT_WORKERS_MAX largest
-    descendants), sampled every 2s for the life of the fit. It sizes this
+    slice of extraction workers (the MIN_FIT_WORKERS, or AZOTH_EXTRACT_WORKERS_MAX,
+    largest descendants), sampled every 2s for the life of the fit. It sizes this
     route's slot in the next run. Mapped file pages are left out: the
     disk-backed matrix a fit reads is page cache the kernel evicts on demand,
     and counting it put prod javascript's slot at 138.6 GiB on 2026-12-13,
-    more than this box can free. Workers an elastic pool adds beyond the slice are admitted
+    more than this box can free. Workers a pool runs beyond that slice are admitted
     against live memory as they start, so counting them here would reserve
     them twice and run the next suite more serially (2026-12-04, 3% sample:
     archives recorded 60 GB with its whole pool counted).
     """
     peak_kb = 0
     done = threading.Event()
-    slice_workers = max(1, int(os.environ.get("AZOTH_EXTRACT_WORKERS_MAX", "6")))
+    slice_workers = max(1, int(os.environ.get("AZOTH_EXTRACT_WORKERS_MAX", MIN_FIT_WORKERS)))
 
     def watch() -> None:
         nonlocal peak_kb
@@ -1854,9 +1867,12 @@ def fit_mem_headroom_gb() -> float | None:
     return features.ram_headroom_gb(float(os.environ.get("AZOTH_MEM_RESERVE_GB", "32")))
 
 
-# Most DB fetchers one suite keeps in flight: two concurrent suites plus
-# hopper's own connections must stay under postgres's max_connections (100).
-SUITE_MAX_FETCHERS = 24
+# Most DB fetchers one suite keeps in flight: 96, plus hopper's own connections,
+# stays under postgres's max_connections (200 since 2026-12-14). When two suites
+# run at once each is handed half the host's WORKERS, so the sum stays the same.
+SUITE_MAX_FETCHERS = 96
+# The fewest fetchers a fit is given; more fits than --workers / this never run at once.
+MIN_FIT_WORKERS = 6
 
 
 # A fit is admitted against the memory budget at the peak it measured last
@@ -1864,6 +1880,20 @@ SUITE_MAX_FETCHERS = 24
 # to be as heavy as full-corpus PE (AZOTH_MEM_PER_FIT_GB), which serializes
 # it exactly as the old fixed 28 GB-per-fit clamp serialized every route.
 FIT_MEM_MARGIN = 1.1
+
+
+def fit_slices(workers: int, parallelism: int, pinned: str | None = None) -> tuple[int, int]:
+    """Fetchers per fit and fits at once, for a suite handed ``workers`` fetchers.
+
+    The fits that run at once share the fetchers equally; at least MIN_FIT_WORKERS
+    each, or exactly ``pinned`` (AZOTH_EXTRACT_WORKERS_MAX) when that is set.
+    """
+    fetchers = max(1, min(workers, SUITE_MAX_FETCHERS))
+    if pinned:
+        per_fit = min(fetchers, max(1, int(pinned)))
+        return per_fit, max(1, min(parallelism, fetchers // per_fit))
+    parallelism = max(1, min(parallelism, fetchers // MIN_FIT_WORKERS))
+    return fetchers // parallelism, parallelism
 
 
 def fit_mem_estimate_gb(measured: dict[str, float], route: str) -> float:
@@ -2325,20 +2355,19 @@ def main() -> int:
             ", ".join(small_route_default_applied),
         )
 
-    # Every fit gets the same slice: AZOTH_EXTRACT_WORKERS_MAX extraction
-    # workers (DB fetchers), and up to --workers / that many fits run at once,
-    # so the suite keeps --workers fetches in flight. Fits spend most of their
-    # time waiting on those fetches, so concurrency, not per-fit CPU, is what
-    # makes a suite fast. A fixed slice also keeps each fit's measured memory
-    # valid for the next run. --workers is already this chain's share of the
-    # host (azoth_oof_pipeline.sh splits it between concurrent chains).
+    # Every fit gets an equal slice of the suite's fetchers: --workers (at most
+    # SUITE_MAX_FETCHERS) over the fits that run at once, so the suite keeps
+    # --workers fetches in flight. Vocabulary counting and extraction are most of
+    # a big route's time and scale with its fetchers; a fixed slice of 6 left
+    # archives, pe and native at 7-10 h each on 2026-12-09. Live memory admission
+    # still trims any pool RAM cannot hold. AZOTH_EXTRACT_WORKERS_MAX pins the slice
+    # (profiling does). --workers is already this chain's share of the host
+    # (azoth_oof_pipeline.sh splits it between concurrent chains).
     concurrent_suites = max(1, int(os.environ.get("AZOTH_CONCURRENT_SUITES", "1")))
     extract_workers = args.workers
     if args.workers:
-        fetchers = min(args.workers, SUITE_MAX_FETCHERS)
-        per_fit = max(1, int(os.environ.get("AZOTH_EXTRACT_WORKERS_MAX", "6")))
-        extract_workers = min(fetchers, per_fit)
-        args.parallelism = max(1, min(args.parallelism, fetchers // extract_workers))
+        extract_workers, args.parallelism = fit_slices(
+            args.workers, args.parallelism, os.environ.get("AZOTH_EXTRACT_WORKERS_MAX"))
     lgbm_threads = args.lgbm_threads
     if lgbm_threads is None and args.parallelism > 1:
         lgbm_threads = max(1, (os.cpu_count() or 1) // (concurrent_suites * args.parallelism))

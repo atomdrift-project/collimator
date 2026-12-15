@@ -2168,3 +2168,31 @@ def test_drop_feature_prefixes_removes_qualified_names_and_legacy_groups():
     reduced, pruned = drop_feature_prefixes(matrix, spec, ["struct:"])
     assert pruned.feature_names == names[2:]
     assert reduced.toarray().tolist() == [[3, 4, 5]]
+
+
+def test_extraction_gates_as_scan_does() -> None:
+    """Confidence 0.65 stored as its f32 passes the gate; a gap needs an import, not a function name."""
+    from collimator.features import MIN_CONFIDENCE, _file_import_symbols, _file_symbols  # noqa: PLC0415
+
+    assert 0.6499999761581421 >= MIN_CONFIDENCE
+    assert float(np.nextafter(np.float32(0.65), np.float32(0))) < MIN_CONFIDENCE
+    entry = {"facts": {"imp": [["libc", "connect"]], "funcs": [["socket", 10]]}}
+    assert "socket" in _file_symbols(entry)
+    assert "socket" not in _file_import_symbols(entry)
+    assert {"connect", "libc!connect"} <= _file_import_symbols(entry)
+
+
+def test_ngrams_are_capped_as_scan_caps_them() -> None:
+    """Past 128 distinct tokens only pairs are set; past 512, neither."""
+    from collimator.features import _assign_ngrams  # noqa: PLC0415
+
+    def assigned(n):
+        tokens = [f"t{i:04d}" for i in range(n)]
+        names = [f"bi:{tokens[0]} + {tokens[1]}", f"tri:{tokens[0]} + {tokens[1]} + {tokens[2]}"]
+        vec = np.zeros(2, np.float32)
+        _assign_ngrams(vec, {name: i for i, name in enumerate(names)}, tokens, "bi:", "tri:")
+        return vec.tolist()
+
+    assert assigned(128) == [1.0, 1.0]
+    assert assigned(129) == [1.0, 0.0]
+    assert assigned(513) == [0.0, 0.0]

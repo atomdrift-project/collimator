@@ -15,7 +15,7 @@ from typing import Any
 
 import numpy as np
 
-from . import data, features
+from . import cache_identity, data, features
 
 LOG = logging.getLogger(__name__)
 
@@ -138,8 +138,7 @@ def frequency_counts(args: Any) -> tuple[list[str], np.ndarray, dict[str, Any]]:
         "database": _digest(str(args.db)),  # Keep credentials out of metadata.
         "dataset": stamp,
         "feature_config": asdict(features.feature_config_from_env()),
-        "extractor": hashlib.sha256(Path(features.__file__).read_bytes()).hexdigest(),
-        "sampler": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "extractor": cache_identity.code_revision("features"),
         "filetypes": args.filetypes, "sample_per_type": args.sample_per_type, "seed": args.seed,
     }
     key = _digest(inputs)

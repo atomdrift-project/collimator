@@ -2882,3 +2882,15 @@ On two disjoint SHA-split dev halves, a zero-fit-FP agreement requirement on `pe
 
 </details>
 
+## Cycle `20261214T141000-filetypes-pe` — 2026-12-14T14:10:00Z
+
+| spec key | idea | status | PR AUC | ROC AUC | F1 | wall_s | log |
+|----------|------|--------|--------|---------|----|--------|-----|
+| `` | control | fail | — | — | — | 516 | [log](out/autocollie/runs/2026-12-14T14-12-21_20261214T141000-filetypes-pe_control.log) |
+
+<details><summary>Spec details</summary>
+
+- **`control`** `EXP_AIR_GAP_SIGNAL=1 EXP_ALLOWED_FEATURES_FILE=src/collimator/data/azoth_allowed_features_importance10k.json EXP_ATTACK_CODE_NGRAMS=1 EXP_ATTACK_FEATURES=1 EXP_ATTACK_NGRAMS=0 EXP_BETA=1.25 EXP_BIGRAM_MAX=5000 EXP_BIGRAM_MIN_FREQ=1000 …` — accepted configuration at this training budget; the reference for this cycle's screens
+
+</details>
+

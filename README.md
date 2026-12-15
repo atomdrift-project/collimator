@@ -489,51 +489,28 @@ memory admission and the 128 GiB hard scope still apply. Override with
 `PROFILE_FIT_MEMORY_GB` and `PROFILE_EXTRACT_WORKERS_PER_FIT`; larger samples
 default to the regular 28 GiB estimate and six extraction workers per fit.
 
-Vocabulary counting keeps exact document frequencies. DB workers persist compact
-token-set signatures, and the parent combines their weights across shards before
-expanding combinations. Large expansions use two independent temporary count
-writers by default; `COLLIMATOR_VOCAB_REDUCE_WORKERS=1` selects serial expansion.
-The final count-store merge remains serial, but receives one expanded store per
-reducer instead of an expanded store for every worker shard.
-`COLLIMATOR_VOCAB_MERGE_GROUP=2` optionally groups completed outputs in pairs and
-combines equal keys in a disk-backed SQL sort before updating the destination.
-The default is 1: grouped merging saves writes but costs additional sorting CPU.
-Each group commits its counts and partition receipts atomically; recovery skips
-committed groups. Parallel expansion workers use a 256 MiB SQLite cache and
-bounded NumPy batches of 1,048,576 combinations. Larger batches combine more
-repeated keys before writing, and bulk conversion avoids a Python loop per
-SQLite argument. `COLLIMATOR_VOCAB_REDUCE_CACHE_MIB` tunes each worker's SQLite
-cache (1–1024 MiB); `COLLIMATOR_VOCAB_REDUCE_KEYS` tunes its batch bound
-(1–4,194,304 keys). Serial recovery keeps smaller transaction batches.
-Multi-file archives retain
-the existing per-document union path. Candidate discovery and benign prevalence both
-combine up to 16 fetch batches per shard; workers also rotate between batches
-after 60 seconds or 512 MiB on disk. The signature cache has an 8 MiB budget,
-and only four completed shards queue behind the merge writer. These bounds do
-not discard low-frequency keys. Counts and batch completion markers still commit
-together for recovery. Deterministic token IDs let ordinary shards merge without
-per-key Python remapping or a second sort. Full token strings detect hash
-collisions; collisions and older checkpoint dictionaries use exact remapping.
-`COLLIMATOR_VOCAB_SHARD_BATCHES` overrides the batch limit
-for direct training runs. Timing files distinguish discovery and benign merges,
-and record signature reuse and shard sizes.
-Merge-queue waits are timed separately, with a log message for sustained waits.
-Expansion reports combinations processed, partition completion, and durable
-checkpoint counts. The parent emits a heartbeat every 30 seconds while waiting
-for workers and announces each final merge before it starts.
-The default `sorted` reducer uses exact external sort/reduce:
-it combines duplicate keys through bounded streaming merges before writing each
-key once per partition. This trades SQLite updates for temporary-file I/O; use
-`scripts/benchmark_vocabulary_expansion.py` to compare it against `upsert` on the
-same captured, unexpanded count database. `COLLIMATOR_VOCAB_REDUCER=upsert`
-selects the bounded-batch SQLite updater for comparison. The benchmark opens its source read-only,
-creates a separate output database, and reports timings, exact-count digests,
-and ranked vocabularies. It does not train or publish a model.
-Source signatures remain durable until every expansion partition commits its
-counts and recovery receipt. Retries skip committed partitions even if the
-worker budget or reducer changes; the original partition assignments stay fixed.
-Serial expansion commits count increments and signature
-removal in the same transaction.
+Vocabulary counting keeps exact document frequencies without expanding every
+combination. DB workers store each document's token sets: a single-file sample as
+one weighted signature, an archive as its distinct per-file sets (a combination
+its files share counts once). Shards merge sets, not combinations. When a family
+is read, `rust/combinations` (`collimator-combinations`, built by `make rust`,
+which `make venv` runs) counts its pairs, triples or quadruples on demand. A
+combination occurs in no more documents than each of its pairs, so it counts only
+combinations of tokens and pairs that reach a threshold T, where T is the highest
+count at which enough combinations qualify (never below the family's minimum).
+Every combination counted at least T times is exact; a query that needs more
+lowers T and counts again, and benign-filtered selection counts down to the
+minimum. Results are cached in the count store with the inputs they came from.
+
+Candidate discovery and benign prevalence both combine up to 16 fetch batches per
+shard; workers also rotate between batches after 60 seconds or 512 MiB on disk.
+`COLLIMATOR_VOCAB_SHARD_BATCHES` overrides the batch limit for direct training
+runs. These bounds do not discard low-frequency keys. Counts, sets and batch
+completion markers commit together for recovery. Deterministic token IDs let
+ordinary shards merge without per-key Python remapping; full token strings detect
+hash collisions, and collisions and older checkpoint dictionaries use exact
+remapping. The parent emits a heartbeat every 30 seconds while waiting for
+workers and announces each final merge before it starts.
 
 Pinned OOF pipelines also share raw **general-vocabulary discovery counts**
 between production and the two hash folds. Each selected training fold is
@@ -597,30 +574,6 @@ fresh processes/output directories with identical `--db`, saved `--cohort`,
 and experiment `--run` inputs. It records actual discovery row visits, every
 resulting vocabulary, and order-independent digests over every raw count.
 Exact-count verification time is reported separately from vocabulary timing.
-
-For local aggregation experiments, capture a bounded set of counting inputs
-from an existing model's score cohort, then replay without accessing PostgreSQL:
-
-```sh
-.venv/bin/python scripts/replay_vocabulary.py capture \
-  --model out/profiles/<run>/models/azoth/general \
-  --db "$DB" --rows 8192 --batch-size 170 --input /tmp/vocab-inputs.jsonl
-.venv/bin/python scripts/replay_vocabulary.py compare --input /tmp/vocab-inputs.jsonl
-```
-
-The comparison fixes fetch boundaries, varies aggregation windows (8/16/32
-batches), compares Python/native reducers and dense/deterministic IDs, and verifies every canonical
-key/count. It reports counting/merging time and peak RSS separately from the
-exact-count verification. This is an aggregation benchmark; it excludes database
-fetches, report decoding, benign-candidate matching, and model training.
-
-Additional replay modes are `--mode global` (serial global expansion),
-`--mode parallel` (two expansion writers), `--mode parallel-batched` (two writers
-with grouped final merging), and `--mode sorted` (an experimental
-bulk SQL sort/reduce, available only in this benchmark). All modes verify every
-canonical key/count against the same captured input. `--prefill <closed.sqlite>`
-adds a mature count-store fixture; this mode compares packed counts, and reports
-fixture-copy time separately, including its filesystem sync. CPU totals include child processes.
 
 While a nightly is active, test changes in a separate source copy with
 `PYTHONPATH` pointing at that copy. Use its own scratch/output paths and a

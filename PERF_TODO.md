@@ -316,6 +316,8 @@ Applied here and tested (218 tests across the touched areas):
   4 ranges 128 s, 8 ranges 97 s, 16 ranges 82 s, identical digest. The single writer was the
   limit on counting at 10% (59,000 rows in 126 s, the last 20,000 in 11 min) and barely visible
   at 3%. Trade-off: an interrupted fold count starts over (nothing durable until the final append).
+  *Removed 2026-12-14:* shards now merge token sets, not combinations, and `rust/combinations`
+  counts combinations when read (pe 3,000 frozen rows 811 s -> 64 s, identical spec).
 - **Fold counts summed in 16 token ranges** (`_qualified_in_ranges`,
   `COLLIMATOR_VOCAB_QUERY_RANGES`): first ranked trigram page 160 s -> 20 s, same page.
 - **Whole `archives` vocabulary build at 10%:** 1,674 s -> 610 s. Feature counts 17,597 and

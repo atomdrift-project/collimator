@@ -13,32 +13,46 @@ import json
 from functools import lru_cache
 from pathlib import Path
 
-from . import data
+from . import data, mirror, versions
 
 
-@lru_cache(maxsize=3)
+@lru_cache(maxsize=4)
 def code_revision(stage: str) -> str:
-    """Keep identities stable once captured by a running training process."""
-    root = Path(__file__).parent
-    names = {
-        "corpus": ("data.py", "filegroups.py", "experiment.py", "cache_identity.py"),
-        "features": ("features.py", "keywords.py", "matrix_store.py", "vocabulary.py", "vocabulary_runs.py", "allowlist.py", "data.py", "filegroups.py", "cache_identity.py"),
-        "training": ("train.py", "keywords.py", "fit_resources.py", "model.py", "onnx_projection.py", "experiment.py", "tail.py", "export.py", "bundle.py", "cache_identity.py"),
+    """What a stage's cached output depends on in code, as versions (see versions.py).
+
+    Captured once per process, so a running job keeps the identity it started with.
+    """
+    parts = {
+        "corpus": [f"corpus v{versions.CORPUS}"],
+        # Features are computed from the rows a pass lists.
+        "features": [f"features v{versions.FEATURES}", f"corpus v{versions.CORPUS}", _extractor_identity()],
+        "training": [f"training v{versions.TRAINING}"],
     }[stage]
-    h = hashlib.sha256()
-    for name in names:
-        h.update(name.encode())
-        h.update((root / name).read_bytes())
-    if stage == "training":
-        for path in sorted((root / "thresholds").glob("*.py")):
-            h.update(path.read_bytes())
     for package in ("numpy", "scipy", "scikit-learn", "lightgbm", "xgboost"):
         try:
             version = importlib.metadata.version(package)
         except importlib.metadata.PackageNotFoundError:
             version = "absent"
-        h.update(f"{package}={version}".encode())
-    return h.hexdigest()
+        parts.append(f"{package}={version}")
+    return "; ".join(parts)
+
+
+def _extractor_identity() -> str:
+    """Scan's feature ABI as the extractor that extracts training rows reports it."""
+    import os  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+
+    from . import rust_extract  # noqa: PLC0415
+
+    executable = rust_extract.binary() if os.getenv("COLLIMATOR_RUST_EXTRACTION", "1") != "0" else None
+    if executable is None or not Path(executable).is_file():
+        return "python extraction"
+    answer = subprocess.run([executable, "--version"], capture_output=True, text=True, check=False)
+    if answer.returncode != 0:
+        # A build from before --version: one that cannot say what it extracts.
+        return "collimator-extract-rows without a version"
+    version = json.loads(answer.stdout)
+    return f"scan model ABI {version['model_abi']}, spec {version['spec_version']}"
 
 
 def database_revision(db: Path | str) -> str:
@@ -53,6 +67,9 @@ def database_revision(db: Path | str) -> str:
                 "pg_current_snapshot()::text"
             ).fetchone()
         h.update(json.dumps(row).encode())
+    elif (built := mirror.revision(db)) is not None:
+        # A mirror never changes once built: its build revision is its content.
+        h.update(f"mirror {built}".encode())
     else:
         path = Path(db).resolve()
         h.update(str(path).encode())
@@ -88,6 +105,9 @@ def pinned_corpus_identity(db: Path | str) -> str:
     if data._is_pg(db):
         with data._connect(db) as conn:
             h.update(conn.execute("SELECT current_database()").fetchone()[0].encode())
+    elif (built := mirror.revision(db)) is not None:
+        # A rebuilt mirror of the same pin may carry moved labels: a new build is a new corpus.
+        h.update(f"mirror {built}".encode())
     else:
         h.update(str(Path(db).resolve()).encode())
     return h.hexdigest()
@@ -96,7 +116,8 @@ def pinned_corpus_identity(db: Path | str) -> str:
 def evaluation_hasher(db: Path | str):
     """Combine fixed-size row digests in sorted ID order, across any batch size."""
     h = hashlib.sha256(b"evaluation-v2\n")
-    h.update(str(db if data._is_pg(db) else Path(db).resolve()).encode())
+    built = None if data._is_pg(db) else mirror.revision(db)
+    h.update((f"mirror {built}" if built else str(db if data._is_pg(db) else Path(db).resolve())).encode())
     h.update(b"\n")
     return h
 

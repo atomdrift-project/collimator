@@ -1,4 +1,4 @@
-"""Global signature aggregation is exact and recoverable at both commit boundaries."""
+"""Token sets are stored exactly, and combination counts are made when read."""
 from collections import Counter
 from itertools import combinations
 import shutil
@@ -16,59 +16,58 @@ def test_repeated_signatures_across_shards_preserve_archive_unions(tmp_path, mon
     if collision:
         monkeypatch.setattr(vocabulary, '_token_hash', lambda _: 7)
     expected = Counter()
-    with VocabularyCounts(str(tmp_path/'master.sqlite'), defer_signatures=True) as merged:
+    with VocabularyCounts(str(tmp_path/'master.sqlite')) as merged:
         for batch in range(4):
             path = tmp_path / f'worker{batch}.sqlite'
-            with VocabularyCounts(str(path), defer_signatures=True, stable_token_ids=stable,
-                                  signature_bytes=1, buffer_size=2) as worker:
+            with VocabularyCounts(str(path), stable_token_ids=stable, signature_bytes=1, buffer_size=2) as worker:
                 worker._token_id('a' if batch%2 else 'z')
                 worker.group_combinations('trigram', ['a','b','c','d'], 3, n=batch+1)
                 expected.update({' + '.join(x):batch+1 for x in combinations('abcd',3)})
-                for tokens in ('abc', 'bce', 'abc'):
-                    worker.increment_combinations('trigram', tokens, 3, batch)
+                # One archive: a combination its files share counts once.
+                worker.increment_document_combinations('trigram', [tuple('abc'), tuple('bce'), tuple('abc')], 3, batch)
                 expected.update({'a + b + c', 'b + c + e'})
                 worker.record_batch(f'count:{batch}', None, batch+2)
             merged.merge(CountView(str(path),'trigram'))
         assert merged.db.execute('SELECT count(*),sum(n) FROM signatures').fetchone() == (1,10)
+        assert merged.db.execute('SELECT count(*),sum(n) FROM documents').fetchone() == (1,4)
         assert len(list(merged.completed_batches('count'))) == 4
         assert dict(merged.view('trigram').items()) == expected
-        assert merged.db.execute('SELECT count(*) FROM signatures').fetchone()[0] == 0
-        merged.materialize()
-        assert dict(merged.view('trigram').items()) == expected
+        # The sets stay: counts at another threshold are made from them again.
+        assert merged.db.execute('SELECT count(*) FROM signatures').fetchone()[0] == 1
+        assert merged.top('trigram', 1, 1) == ['a + b + c']
 
 
-def test_materialization_rollback_then_reopen_counts_each_signature_once(tmp_path, monkeypatch):
+def test_failed_count_write_leaves_neither_counts_nor_state(tmp_path):
     path=tmp_path/'master.sqlite'
-    with VocabularyCounts(str(path), defer_signatures=True, durable=True) as counts:
+    with VocabularyCounts(str(path), durable=True) as counts:
         counts.group_combinations('bigram', ['a','b','c'], 2, n=9)
         counts.flush()
-        original=counts._reduce_signatures
-        def fail(**kwargs):
-            original(**kwargs)
-            raise RuntimeError('interrupted after increments')
-        monkeypatch.setattr(counts,'_reduce_signatures',fail)
-        with pytest.raises(RuntimeError,match='interrupted'):
-            counts.materialize()
+        counts.db.execute("CREATE TRIGGER reject BEFORE INSERT ON counts BEGIN SELECT RAISE(ABORT,'interrupted'); END")
+        counts.db.commit()
+        with pytest.raises(sqlite3.IntegrityError,match='interrupted'):
+            counts.top('bigram', 1, 1)
         assert counts.db.execute('SELECT count(*) FROM counts').fetchone()[0] == 0
+        assert counts.state('combined:bigram') is None
         assert counts.db.execute('SELECT sum(n) FROM signatures').fetchone()[0] == 9
-    with VocabularyCounts(str(path),defer_signatures=True,durable=True,resume=True) as counts:
+    with VocabularyCounts(str(path),durable=True,resume=True) as counts:
+        counts.db.execute('DROP TRIGGER reject');counts.db.commit()
         assert dict(counts.view('bigram').items()) == {'a + b':9,'a + c':9,'b + c':9}
 
 
 def test_failed_signature_merge_keeps_counts_and_progress_atomic(tmp_path):
     path=tmp_path/'source.sqlite';master=tmp_path/'master.sqlite'
-    with VocabularyCounts(str(path),defer_signatures=True) as worker:
+    with VocabularyCounts(str(path)) as worker:
         worker.group_combinations('bigram',['a','b'],2,n=5)
         worker.record_batch('count:1',None,5)
     backup=tmp_path/'retry.sqlite';shutil.copyfile(path,backup)
-    with VocabularyCounts(str(master),defer_signatures=True,durable=True) as merged:
+    with VocabularyCounts(str(master),durable=True) as merged:
         merged.db.execute("CREATE TRIGGER reject BEFORE INSERT ON batches BEGIN SELECT RAISE(ABORT,'interrupted'); END")
         merged.db.commit()
         with pytest.raises(sqlite3.IntegrityError,match='interrupted'):
             merged.merge(CountView(str(path),'bigram'))
         assert merged.db.execute('SELECT count(*) FROM signatures').fetchone()[0] == 0
         assert list(merged.completed_batches('count')) == []
-    with VocabularyCounts(str(master),defer_signatures=True,durable=True,resume=True) as merged:
+    with VocabularyCounts(str(master),durable=True,resume=True) as merged:
         merged.db.execute('DROP TRIGGER reject');merged.db.commit()
         merged.merge(CountView(str(path),'bigram'))
         merged.merge(CountView(str(backup),'bigram'))
@@ -76,47 +75,90 @@ def test_failed_signature_merge_keeps_counts_and_progress_atomic(tmp_path):
         assert len(list(merged.completed_batches('count'))) == 1
 
 
-def test_deferred_view_refuses_partial_counts(tmp_path):
+def test_a_shard_view_counts_its_sets(tmp_path):
     path=tmp_path/'source.sqlite'
-    with VocabularyCounts(str(path),defer_signatures=True) as worker:
+    with VocabularyCounts(str(path)) as worker:
         worker.group_combinations('bigram',['a','b'],2,n=5)
-    with pytest.raises(ValueError,match='materialized'):
-        list(CountView(str(path),'bigram').items())
+    assert dict(CountView(str(path),'bigram').items()) == {'a + b': 5}
 
 
-def test_parallel_expansion_resumes_only_uncommitted_partitions(tmp_path, monkeypatch):
-    monkeypatch.setattr(vocabulary,'_PARALLEL_MATERIALIZE_KEYS',0)
-    path=tmp_path/'master.sqlite'
-    expected=Counter()
-    with VocabularyCounts(str(path),defer_signatures=True,durable=True,materialize_workers=3,
-                          materialize_merge_size=2) as counts:
-        for i in range(12):
-            tokens=[f'path/{j:03d}' for j in range(i,i+5)]
-            counts.group_combinations('trigram',tokens,3,n=i+1)
-            expected.update({' + '.join(c):i+1 for c in combinations(tokens,3)})
-        counts.flush()
-        original=counts.merge_many
-        def stop_after_commit(views):
-            original(views)
-            raise RuntimeError('stopped after partition commit')
-        monkeypatch.setattr(counts,'merge_many',stop_after_commit)
-        with pytest.raises(RuntimeError,match='partition commit'):
-            counts.materialize()
-        assert counts.db.execute("SELECT count(*) FROM batches WHERE id LIKE 'materialize:%'").fetchone()[0] == 2
-        assert counts.db.execute('SELECT count(*) FROM signatures').fetchone()[0] == 12
-        assert counts.state('materialization')['partitions'] == 3
-    # A reduced worker budget must retain the original partition assignment.
-    with VocabularyCounts(str(path),defer_signatures=True,durable=True,resume=True,materialize_workers=1) as counts:
-        assert dict(counts.view('trigram').items()) == expected
-        assert counts.state('materialization') is None
+def _ranked(counts):
+    return sorted(counts, key=lambda name: (-counts[name], name))
+
+
+def test_top_is_exact_whatever_floor_the_counts_were_made_at(tmp_path, monkeypatch):
+    # 40 tokens; token i is in documents i..39, so lower tokens and their pairs are rarer.
+    names = [f't/{i:02d}' for i in range(40)]
+    expected = Counter()
+    with VocabularyCounts(str(tmp_path/'counts.sqlite')) as counts:
+        for document in range(40):
+            tokens = names[:document + 1]
+            counts.group_combinations('bigram', tokens, 2)
+            expected.update(' + '.join(pair) for pair in combinations(tokens, 2))
+        monkeypatch.setattr(vocabulary, '_COMBINE_RANK', 10)
+        assert counts.top('bigram', 10, 1) == sorted(_ranked(expected)[:10])
+        floor = counts.state('combined:bigram')['floor']
+        assert floor > 1
+        stored = counts.db.execute("SELECT count(*) FROM counts WHERE family='bigram'").fetchone()[0]
+        assert stored == sum(n >= floor for n in expected.values())
+        # More than were stored: the floor drops until enough qualify, and the answer stays exact.
+        assert counts.top('bigram', 500, 1) == sorted(_ranked(expected)[:500])
+        assert 1 < counts.state('combined:bigram')['floor'] < floor
+        assert counts.state('combined:bigram')['stored'] >= 500
+        # Benign filtering needs every candidate counted: the floor is the minimum.
+        counts.increment('benign_bigram', ('t/38', 't/39'))
+        assert counts.top('bigram', 3, 1, benign_family='benign_bigram', benign_ceiling=0) == sorted(
+            [name for name in _ranked(expected) if name != 't/38 + t/39'][:3])
+        assert counts.state('combined:bigram')['floor'] == 1
+
+
+def test_ranked_pages_continue_past_the_stored_counts(tmp_path, monkeypatch):
+    monkeypatch.setattr(vocabulary, '_COMBINE_RANK', 5)
+    names = [f't/{i:02d}' for i in range(20)]
+    expected = Counter()
+    with VocabularyCounts(str(tmp_path/'counts.sqlite')) as counts:
+        for document in range(20):
+            tokens = names[:document + 1]
+            counts.group_combinations('trigram', tokens, 3)
+            expected.update(' + '.join(t) for t in combinations(tokens, 3))
+        pages, after = [], None
+        while page := counts.ranked_page('trigram', 50, 1, after):
+            pages += page
+            key, n = page[-1]
+            after = (n, ' + '.join(counts.token_parts(key)), key.hex())
+        assert [(' + '.join(counts.token_parts(k)), n) for k, n in pages] == [
+            (name, expected[name]) for name in _ranked(expected)]
+
+
+def test_new_sets_after_counting_are_counted_again(tmp_path):
+    with VocabularyCounts(str(tmp_path/'counts.sqlite')) as counts:
+        counts.group_combinations('bigram', ['a','b'], 2, n=2)
+        assert counts.top('bigram', 1, 1) == ['a + b']
+        counts.group_combinations('bigram', ['c','d'], 2, n=3)
+        assert counts.top('bigram', 1, 1) == ['c + d']
+
+
+def test_sets_must_be_in_token_order():
+    with VocabularyCounts() as counts:
+        with pytest.raises(ValueError, match='sorted order'):
+            counts.group_combinations('bigram', ['b','a'], 2)
+        with pytest.raises(ValueError, match='sorted order'):
+            counts.increment_document_combinations('trigram', [('a','b','c'), ('c','b','a')], 3, 1)
+
+
+def test_direct_counts_and_sets_of_one_family_are_refused():
+    with VocabularyCounts() as counts:
+        counts.increment('bigram', ('a', 'b'), n=2)
+        counts.group_combinations('bigram', ['a','b'], 2, n=3)
+        with pytest.raises(ValueError, match='both direct counts and token sets'):
+            counts.top('bigram', 1, 1)
+
+
+def test_other_orders_count_directly():
+    with VocabularyCounts() as counts:
+        counts.group_combinations('quintgram', ['a','b','c','d','e','f'], 5, n=2)
+        assert counts.view('quintgram') == {' + '.join(q): 2 for q in combinations('abcdef', 5)}
         assert counts.db.execute('SELECT count(*) FROM signatures').fetchone()[0] == 0
-        assert counts.db.execute("SELECT count(*) FROM batches WHERE id LIKE 'materialize:%'").fetchone()[0] == 3
-
-
-def test_in_memory_parallel_request_falls_back_to_serial():
-    with VocabularyCounts(defer_signatures=True,materialize_workers=2) as counts:
-        counts.group_combinations('bigram',['a','b','c'],2,n=3)
-        assert counts.view('bigram') == {'a + b':3,'a + c':3,'b + c':3}
 
 
 def test_checkpoint_owner_cleans_only_orphan_work_directories(tmp_path):
@@ -134,42 +176,3 @@ def test_checkpoint_owner_cleans_only_orphan_work_directories(tmp_path):
         assert (checkpoint/'keep/data').read_text()=='data'
         assert (outside/'keep').read_text()=='keep'
         assert (checkpoint/'materialize-link').is_symlink()
-
-
-def test_sigkill_during_expansion_rolls_back_counts_and_source_removal(tmp_path):
-    import subprocess
-    import sys
-    import time
-    path=tmp_path/'master.sqlite';marker=tmp_path/'deleting'
-    with VocabularyCounts(str(path),defer_signatures=True,durable=True) as counts:
-        counts.group_combinations('bigram',['a','b','c'],2,n=9)
-    code='''
-import sys,time
-from pathlib import Path
-from collimator.vocabulary import VocabularyCounts
-path,marker=sys.argv[1:]
-with VocabularyCounts(path,defer_signatures=True,durable=True,resume=True) as counts:
-    def hold():
-        Path(marker).touch()
-        time.sleep(60)
-        return 0
-    counts.db.create_function('hold',0,hold)
-    counts.db.execute("CREATE TRIGGER hold_delete BEFORE DELETE ON signatures BEGIN SELECT hold(); END")
-    counts.db.commit()
-    counts.materialize()
-'''
-    child=subprocess.Popen([sys.executable,'-c',code,str(path),str(marker)])
-    try:
-        deadline=time.monotonic()+15
-        while not marker.exists() and child.poll() is None and time.monotonic()<deadline:
-            time.sleep(.01)
-        assert marker.exists(),'child did not enter uncommitted signature removal'
-        child.kill();child.wait(timeout=5)
-    finally:
-        if child.poll() is None:
-            child.kill();child.wait(timeout=5)
-    with VocabularyCounts(str(path),defer_signatures=True,durable=True,resume=True) as counts:
-        assert counts.db.execute('SELECT count(*) FROM counts').fetchone()[0]==0
-        assert counts.db.execute('SELECT sum(n) FROM signatures').fetchone()[0]==9
-        counts.db.execute('DROP TRIGGER hold_delete');counts.db.commit()
-        assert dict(counts.view('bigram').items())=={'a + b':9,'a + c':9,'b + c':9}

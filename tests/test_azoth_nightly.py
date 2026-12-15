@@ -467,6 +467,8 @@ def test_nightly_logger_protection_and_snapshot_gate(shell_env, tmp_path, snapsh
             '#!/bin/bash\n'
             'if [[ $1 == scripts/prune_caches.py ]]; then echo "prune $*" >> "$TEST_EVENTS"; '
             'exit "${TEST_PRUNE_RC:-0}"; fi\n'
+            'if [[ $1 == -m && $2 == collimator.mirror ]]; then echo "mirror $*" >> "$TEST_EVENTS"; '
+            'echo "$PWD/out/mirror/hopper.mirror.sqlite"; exit 0; fi\n'
             '[[ "$2" == *"data.snapshot_max_id("* ]] || exit 97\n'
             'echo pin-query >> "$TEST_EVENTS"\n'
             f'echo {value}\n'
@@ -507,6 +509,11 @@ def test_nightly_logger_protection_and_snapshot_gate(shell_env, tmp_path, snapsh
         assert "start repin" in lines
         assert "start azoth-publish-train" in lines
         assert lines.count("pin-query") == 1
+        # One stage reads hopper: the copy of this pin, made before training, old pins pruned.
+        mirrored = [line for line in lines if line.startswith("mirror ")]
+        assert len(mirrored) == 1 and "--max-id 123456" in mirrored[0] and "--prune" in mirrored[0]
+        assert "--documents" in mirrored[0]
+        assert lines.index(mirrored[0]) < lines.index("start azoth-publish-train")
         # The retry keeps the old snapshot even if ingestion has advanced.
         python.write_text(pin_query("999999"))
         retried = subprocess.run(
@@ -550,8 +557,32 @@ def test_nightly_logger_protection_and_snapshot_gate(shell_env, tmp_path, snapsh
             text=True, capture_output=True, timeout=10,
         )
         assert candidate.returncode == 0, candidate.stdout + candidate.stderr
-        assert "azoth-publish-train AZOTH_STAGE_ONLY=1" in (tmp_path / "args").read_text()
+        calls = (tmp_path / "args").read_text().splitlines()
+        assert "azoth-publish-train PIPELINE_PART=publish AZOTH_STAGE_ONLY=1" in calls
+        # The triage table's fold models follow the publish, never precede it.
+        assert calls.index("azoth-oof-diagnostics") > calls.index(
+            "azoth-publish-train PIPELINE_PART=publish AZOTH_STAGE_ONLY=1")
         assert "git-called" not in events.read_text()
+        db_identity, pinned = (sandbox / "out/nightly/resume/last-completed-snapshot").read_text().split()
+        checkpoint = sandbox / "out/nightly/resume" / db_identity / pinned
+        assert not (checkpoint / "published").exists()
+
+        # A snapshot already shipped resumes at the diagnostics; a failure there leaves it unfinished.
+        checkpoint.mkdir(parents=True, exist_ok=True)
+        (checkpoint / "published").write_text("shipped\n")
+        (tmp_path / "args").write_text("")
+        env.update(TEST_FAIL_TARGET="azoth-oof-diagnostics")
+        resumed = subprocess.run(
+            ["bash", str(scripts / "nightly.sh"), "train"], cwd=sandbox, env=env,
+            text=True, capture_output=True, timeout=10,
+        )
+        assert resumed.returncode == 1, resumed.stdout + resumed.stderr
+        assert "already published; skipping azoth-publish-train" in resumed.stdout
+        calls = (tmp_path / "args").read_text().splitlines()
+        assert not any(call.startswith("azoth-publish-train") for call in calls)
+        assert "azoth-oof-diagnostics" in calls
+        assert (sandbox / "out/nightly/resume/snapshot").exists()
+        env.pop("TEST_FAIL_TARGET")
 
         # Scope setup happens before any training or lock acquisition.
         scope = bindir / "systemd-run"
@@ -566,3 +597,63 @@ def test_nightly_logger_protection_and_snapshot_gate(shell_env, tmp_path, snapsh
         assert "MemoryMax=160G" in events.read_text()
         assert "OOMPolicy=kill" in events.read_text()
         assert "NIGHTLY_IN_SCOPE=1" in events.read_text()
+
+
+@needs_bash_4_4
+def test_publish_part_trains_and_ships_only_the_production_bundle(shell_env, tmp_path):
+    env, _, events = shell_env
+    env.update(START_STAGE="0", STOP_STAGE="7", PIPELINE_PART="publish",
+               OUT_ROOT=str(tmp_path / "models"), AZOTH_ROOT=str(tmp_path / "models/azoth"),
+               TEST_CREATE_ARTIFACTS="1", TEST_MAKE_ARGS=str(tmp_path / "args"))
+    result = run_pipeline(env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    started = [line.split()[1] for line in events.read_text().splitlines() if line.startswith("start")]
+    assert started == ["azoth-general", "azoth-specialists", "azoth-deploy"]
+    assert "one training chain on the whole box" in result.stdout
+    specialists = next(line for line in (tmp_path / "args").read_text().splitlines()
+                       if line.startswith("azoth-specialists"))
+    assert "EXP_LGBM_THREADS=32" in specialists
+
+
+@needs_bash_4_4
+def test_diagnostics_part_trains_folds_and_scores_without_deploying(shell_env, tmp_path):
+    env, _, events = shell_env
+    root = tmp_path / "models"
+    env.update(START_STAGE="0", STOP_STAGE="9", PIPELINE_PART="diagnostics",
+               OUT_ROOT=str(root), AZOTH_ROOT=str(root / "azoth"), TEST_CREATE_ARTIFACTS="1")
+    for bundle in ("azoth", "azoth.oof-fold-a", "azoth.oof-fold-b"):
+        (root / bundle).mkdir(parents=True)
+        (root / bundle / "specialists.json").write_text("{}")
+    result = run_pipeline(env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    started = [line.split()[1] for line in events.read_text().splitlines() if line.startswith("start")]
+    assert started == [
+        "azoth-general-fold-a", "azoth-general-fold-b", "azoth-specialists-fold-a",
+        "azoth-specialists-fold-b", "azoth-oof-merge-general", "azoth-oof-route-scores",
+    ]
+
+
+@needs_bash_4_4
+def test_parts_resume_the_stages_an_earlier_run_finished(shell_env, tmp_path):
+    env, _, events = shell_env
+    env.update(THRESHOLD_MAX_ID="123", OUT_ROOT=str(tmp_path / "models"),
+               AZOTH_ROOT=str(tmp_path / "models/azoth"),
+               AZOTH_CHECKPOINT_DIR=str(tmp_path / "checkpoints"), TEST_CREATE_ARTIFACTS="1")
+    first = run_pipeline(env)  # stages 0-2 in the old two-chain layout
+    assert first.returncode == 0, first.stdout + first.stderr
+    for part in ("publish", "diagnostics"):
+        events.write_text("")
+        env["PIPELINE_PART"] = part
+        again = run_pipeline(env)
+        assert again.returncode == 0, again.stdout + again.stderr
+        assert events.read_text() == "", (part, again.stdout)
+        assert "rerunning" not in again.stdout
+
+
+def test_unknown_pipeline_part_is_refused(shell_env):
+    env, _, events = shell_env
+    env["PIPELINE_PART"] = "folds"
+    result = run_pipeline(env)
+    assert result.returncode == 2
+    assert "PIPELINE_PART must be" in result.stdout
+    assert not events.exists() or events.read_text() == ""

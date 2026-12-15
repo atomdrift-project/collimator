@@ -17,6 +17,14 @@ import azoth_calibrate_ensemble as calibrate  # noqa: E402
 import azoth_score_deployed as baseline  # noqa: E402
 import azoth_specialist_suite as suite  # noqa: E402
 import route_sample_counts as counts  # noqa: E402
+
+
+def _discover_in_threads(monkeypatch):
+    """Discovery's processes as threads, so the stubs patched here are the ones it calls."""
+    import concurrent.futures  # noqa: PLC0415
+
+    monkeypatch.setattr(suite, "_discovery_pool",
+                        lambda workers, _level: concurrent.futures.ThreadPoolExecutor(max_workers=workers))
 from collimator import data, features  # noqa: E402
 from collimator.demo import create_demo_db  # noqa: E402
 from collimator.experiment import _route_file_types, sample_partitioned_reports  # noqa: E402
@@ -36,6 +44,7 @@ def test_archive_training_and_deployment_cover_the_same_containers(monkeypatch):
         "bad": 100, "good": 100, "total": 200,
     } if "zip" in file_types else {"bad": 0, "good": 0, "total": 0})
     monkeypatch.setattr(suite, "_eligible_filetypes", lambda *_args, **_kwargs: [])
+    _discover_in_threads(monkeypatch)
     targets = suite._targets(SimpleNamespace(
         db="unused", max_id=0, min_bad=10, min_good=10, only=["archives"],
     ))
@@ -143,6 +152,7 @@ def test_registered_filegroup_has_the_same_screen_train_and_baseline_scope(tmp_p
 
     monkeypatch.setattr(suite, "_count_rows", count)
     monkeypatch.setattr(suite, "_eligible_filetypes", lambda *_args, **_kwargs: [])
+    _discover_in_threads(monkeypatch)
     targets = suite._targets(SimpleNamespace(db="unused", max_id=0, min_bad=50, min_good=50,
                                              only=["archive_recovery"]))
     assert [target["name"] for target in targets] == ["archive_recovery"]

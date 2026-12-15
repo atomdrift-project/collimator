@@ -100,6 +100,15 @@
 #   STOP_STAGE=6 scripts/azoth_oof_pipeline.sh    # build OOF assets but
 #                                                 # don't touch the deploy
 #   PARALLEL_CHAINS=0 scripts/azoth_oof_pipeline.sh   # old sequential order
+#   PIPELINE_PART=publish scripts/azoth_oof_pipeline.sh       # stages 0, 4 (prod), 7, 9
+#   PIPELINE_PART=diagnostics scripts/azoth_oof_pipeline.sh   # stages 1, 2, 4-5 (folds), 3, 6
+#
+# PIPELINE_PART splits the run so the bundle ships first: nothing deployed reads
+# the fold models or their scores (calibration refuses OOF scores), only the
+# triage table does. nightly.sh runs publish, pushes the bundle, then runs
+# diagnostics. Each part runs its one training chain alone on the whole box.
+# The name has no AZOTH_/COLLIMATOR_ prefix on purpose: the stage receipts
+# fingerprint those, and choosing a part must not rerun finished stages.
 #
 # With a pinned THRESHOLD_MAX_ID, completed training/scoring stages resume
 # automatically after their input and artifact hashes have been checked.
@@ -112,6 +121,11 @@ source scripts/azoth_resources.sh
 
 START_STAGE=${START_STAGE:-0}
 STOP_STAGE=${STOP_STAGE:-99}
+PIPELINE_PART=${PIPELINE_PART:-all}
+case $PIPELINE_PART in
+    all|publish|diagnostics) ;;
+    *) echo "ERROR: PIPELINE_PART must be all, publish or diagnostics (got $PIPELINE_PART)"; exit 2 ;;
+esac
 
 OUT_ROOT=${OUT_ROOT:-out/models}
 AZOTH_ROOT=${AZOTH_ROOT:-${OUT_ROOT}/azoth}
@@ -170,7 +184,12 @@ checkpoint_stage() {
 
 stage_active() {
     local n=$1
-    (( n >= START_STAGE && n <= STOP_STAGE ))
+    (( n >= START_STAGE && n <= STOP_STAGE )) || return 1
+    case $PIPELINE_PART in
+        publish) [[ " 0 4 7 9 " == *" $n "* ]] ;;
+        diagnostics) [[ " 1 2 3 4 5 6 " == *" $n "* ]] ;;
+        *) return 0 ;;
+    esac
 }
 
 banner() {
@@ -265,7 +284,10 @@ trap 'echo "[pipeline] interrupted — stopping any running chains."; exit 130' 
 # memory, not host RAM, is the binding constraint there and it is not shared out
 # by the clamps below. PARALLEL_FOLDS is the pre-2026-08 name; still honoured.
 REQUESTED_PARALLEL_CHAINS=${PARALLEL_CHAINS:-${PARALLEL_FOLDS:-auto}}
-if [[ -z "${PARALLEL_CHAINS:-}" ]]; then
+if [[ $PIPELINE_PART != all ]]; then
+    PARALLEL_CHAINS=0
+    echo "[pipeline] PIPELINE_PART=$PIPELINE_PART: one training chain on the whole box"
+elif [[ -z "${PARALLEL_CHAINS:-}" ]]; then
     if [[ -n "${PARALLEL_FOLDS:-}" ]]; then
         PARALLEL_CHAINS=$PARALLEL_FOLDS
         echo "[pipeline] PARALLEL_CHAINS=$PARALLEL_CHAINS (from legacy PARALLEL_FOLDS)"
@@ -369,6 +391,10 @@ if [[ "$PARALLEL_CHAINS" = "1" ]]; then
 fi
 set_memory_shares "$CONCURRENCY" || exit 1
 FIDELITY_ARGS+=("EXP_LGBM_THREADS=$GENERAL_THREADS")
+# A part's one chain gets the general-fit thread count for its specialists too: with
+# the suite's default of 4 fits at once that is 4 x 32 = all 128 cores, where make's
+# EXP_LGBM_THREADS=8 default would run 16 small fits with 6 fetchers each.
+[[ $PIPELINE_PART != all ]] && PAR_ARGS=("EXP_LGBM_THREADS=$GENERAL_THREADS")
 
 # Undo the split for stages that run alone — they should have the whole box.
 unsplit_resources() {
@@ -500,8 +526,8 @@ if stage_active 0 || stage_active 1 || stage_active 2 || stage_active 4 || stage
             exit 1
         fi
     else
-        chain_prod || { report_mem_watch; exit 1; }
-        chain_fold || { report_mem_watch; exit 1; }
+        if [[ $PIPELINE_PART != diagnostics ]]; then chain_prod || { report_mem_watch; exit 1; }; fi
+        if [[ $PIPELINE_PART != publish ]]; then chain_fold || { report_mem_watch; exit 1; }; fi
     fi
     echo "[pipeline] trainings complete; available RAM (including ZFS ARC) now $(mem_avail_gb) GiB"
 fi

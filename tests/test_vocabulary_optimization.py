@@ -12,7 +12,7 @@ import pytest
 
 from collimator import features
 from collimator.demo import write_reports
-from collimator.vocabulary import CountView, TieredMerge, VocabularyCounts, _packed_remapper
+from collimator.vocabulary import CountView, VocabularyCounts, _packed_remapper
 
 
 def test_auxiliary_vocab_sample_is_order_independent_and_stable_under_growth():
@@ -303,21 +303,12 @@ def test_parallel_vocab_matches_serial_across_shard_rotation(
         original_merge = VocabularyCounts.merge
 
         def merge(counts, view, **options):
-            # RangedMerge's writers call merge() once per slice; those are counted at add().
-            if view.family == "bigram" and "key_range" not in options and not Path(view.path).name.startswith("range-"):
+            if view.family == "bigram":
                 merges.append(view.path)
             original_merge(counts, view, **options)
 
+        # Each sealed shard must enter the merge exactly once.
         monkeypatch.setattr(VocabularyCounts, "merge", merge)
-        # Shards reach the destination through a merger instead of merge();
-        # either way each sealed shard must enter the merge exactly once.
-        from collimator.vocabulary import RangedMerge
-        for merger_class in (TieredMerge, RangedMerge):
-            def add(merger, view, original_add=merger_class.add):
-                if view.family == "bigram":
-                    merges.append(view.path)
-                original_add(merger, view)
-            monkeypatch.setattr(merger_class, "add", add)
         if reverse_results:
             original_iter = features._bounded_unordered_iter
 
@@ -339,46 +330,6 @@ def test_parallel_vocab_matches_serial_across_shard_rotation(
         features.feature_config_from_env.cache_clear()
 
 
-@pytest.mark.parametrize("fan_in", [2, 3])
-def test_tiered_merge_in_the_pipeline_builds_the_serial_vocabulary(tmp_path, monkeypatch, fan_in):
-    """One shard per batch and a tiny fan-in force several levels of runs through the real build."""
-    monkeypatch.setenv("COLLIMATOR_VOCAB_SHARD_BATCHES", "1")
-    monkeypatch.setenv("COLLIMATOR_VOCAB_MERGE_FANIN", str(fan_in))
-    monkeypatch.setenv("COLLIMATOR_VOCAB_MERGE_THREADS", "3")
-    monkeypatch.setenv("COLLIMATOR_VOCAB_MERGE_RANGES", "1")  # the ranged merger is the default path
-    for name in ("BIGRAM_MIN_FREQ", "TRIGRAM_MIN_FREQ", "TIERED_BIGRAM_MIN_FREQ", "TIERED_TRIGRAM_MIN_FREQ"):
-        monkeypatch.setenv(f"COLLIMATOR_{name}", "1")
-    for name in ("TIERED_CRIT_BIGRAMS", "TIERED_CRIT_TRIGRAMS", "EXTENDED_METRICS"):
-        monkeypatch.setenv(f"COLLIMATOR_{name}", "1")
-    monkeypatch.setenv("COLLIMATOR_VOCAB_TMPDIR", str(tmp_path / "scratch"))
-    monkeypatch.setattr(features, "_feature_batch_size", lambda _nw: 7)
-    features.feature_config_from_env.cache_clear()
-    runs = []
-    original_run = TieredMerge._new_run
-    def recording_run(merger, group, level):
-        runs.append((level, len(group)))
-        return original_run(merger, group, level)
-    monkeypatch.setattr(TieredMerge, "_new_run", recording_run)
-    try:
-        db_path = tmp_path / "reports.sqlite"
-        labels, stored = [], []
-        for rid in range(1, 234):
-            label = int(rid % 3 != 0)
-            labels.append((rid, label))
-            file = {"type": "elf", "ms": {"text": {"custom_count": rid}}, "ts": [
-                {"i": f"trait/{p}::finding", "l": 3 + p % 3, "c": 1.0} for p in range(rid % 5, rid % 5 + 5)]}
-            stored.append({"id": rid, "report": {"v": "4", "fs": [file, file]} if rid % 17 else None,
-                           "formula": "C2H6", "score": label * 5})
-        write_reports(db_path, stored)
-        serial = features.build_vocab_from_db(db_path, labels, n_workers=1)
-        parallel = features.build_vocab_from_db(db_path, labels, n_workers=2)
-        assert asdict(parallel) == asdict(serial)
-        assert any(level > 1 for level, _ in runs), runs          # runs were themselves merged
-        assert not list((tmp_path / "scratch").iterdir())
-    finally:
-        features.feature_config_from_env.cache_clear()
-
-
 def test_shard_rotation_caps_time_and_disk_between_batches(tmp_path, monkeypatch):
     monkeypatch.setenv("COLLIMATOR_VOCAB_SHARD_BATCHES", "16")
     monkeypatch.setattr(features.time, "monotonic", lambda: 120)
@@ -390,28 +341,17 @@ def test_shard_rotation_caps_time_and_disk_between_batches(tmp_path, monkeypatch
         assert features._vocab_shard_limit_reached(counts, 1, 119)
 
 
-def test_repeated_signatures_expand_once_across_batches(tmp_path, monkeypatch):
-    from collimator import vocabulary
-    expanded = []
-    original = vocabulary.combinations
-
-    def combinations_once(tokens, order):
-        expanded.append((tuple(tokens), order))
-        return original(tokens, order)
-
-    monkeypatch.setattr(vocabulary, "combinations", combinations_once)
+def test_repeated_signatures_are_stored_once_across_batches(tmp_path):
     with VocabularyCounts(str(tmp_path / "worker.sqlite")) as counts:
         for _ in range(100):
             counts.group_combinations("trigram", ["a", "b", "c", "d"], 3)
-        assert not expanded
+        counts.flush()
+        assert counts.db.execute("SELECT count(*), sum(n) FROM signatures").fetchone() == (1, 100)
         result = dict(counts.view("trigram").items())
-        assert len(expanded) == 1
-        assert result == {" + ".join(parts): 100 for parts in original("abcd", 3)}
+        assert result == {" + ".join(parts): 100 for parts in combinations("abcd", 3)}
 
 
-def test_native_reduction_counts_overlaps_across_chunk_boundaries(tmp_path, monkeypatch):
-    from collimator import vocabulary
-    monkeypatch.setattr(vocabulary, "_SIGNATURE_REDUCE_KEYS", 7)
+def test_overlapping_sets_count_exactly(tmp_path):
     paths = [f"path/{i:02d}" for i in range(16)]
     expected = {}
     with VocabularyCounts(str(tmp_path / "worker.sqlite"), buffer_size=1) as counts:
@@ -434,7 +374,7 @@ def test_stable_token_collisions_remap_exactly_and_resume_legacy_ids(tmp_path, m
     monkeypatch.setattr(vocabulary, "_token_hash", lambda _: 0xFFFFFFFF)
     master = tmp_path / "master.sqlite"
     with VocabularyCounts(str(master), durable=True, stable_token_ids=not legacy) as counts:
-        counts.increment("bigram", ("a", "b"), n=2)
+        counts.group_combinations("bigram", ["a", "b"], 2, n=2)
     for number, paths in enumerate((("z", "b", "a"), ("b", "a", "z"))):
         with VocabularyCounts(str(tmp_path / f"worker-{number}.sqlite")) as worker:
             for path in paths:

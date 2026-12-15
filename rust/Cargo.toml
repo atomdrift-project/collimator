@@ -1,0 +1,15 @@
+# Training-only native code for collimator. Build: make rust (cargo build --release here).
+[workspace]
+members = ["combinations", "extract-rows"]
+resolver = "3"
+
+[profile.release]
+codegen-units = 1
+
+# extract-rows builds scan, so it needs scan's forks of upstream crates: [patch]
+# applies only in the root of a build. Keep this block in step with scan's Cargo.toml.
+[patch.crates-io]
+regex-syntax = { git = "https://github.com/tstromberg/regex" }
+tree-sitter-bash = { git = "https://github.com/tstromberg/tree-sitter-bash" }
+tree-sitter = { git = "https://github.com/tstromberg/tree-sitter" }
+tree-sitter-language = { git = "https://github.com/tstromberg/tree-sitter" }

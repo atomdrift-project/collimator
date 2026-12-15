@@ -82,6 +82,7 @@ from __future__ import annotations
 from . import elastic_workers
 from .profiling import timed
 
+import atexit
 import collections
 import faulthandler
 import fcntl
@@ -96,10 +97,11 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 import tempfile
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
@@ -147,7 +149,12 @@ DEFAULT_TRAIT_PATH_DEPTH = 3
 
 # Minimum confidence for a finding to be included in feature extraction.
 # Low-confidence findings add noise without meaningful signal.
-MIN_CONFIDENCE = 0.65
+# cleave records confidence as an f32, and hopper's JSON keeps 0.65 as its exact
+# binary value, 0.6499999761581421, which a gate at the decimal 0.65 drops. Scan,
+# which scores in production and extracts training rows, reads each f32 as its
+# shortest decimal, so 0.65 passes there; gating at the f32 itself passes the same
+# findings here.
+MIN_CONFIDENCE = float(np.float32(0.65))
 
 # What a *missing* `conf` on a finding means: no confidence recorded. cleave
 # now always writes `conf`, so this only applies to reports from builds that
@@ -1716,28 +1723,15 @@ def _import_pair_symbols(lib: str, name: str) -> tuple[str, ...]:
     return tuple(found)
 
 
-def _file_symbols(file_entry: dict[str, Any]) -> set[str]:
-    """Return normalized import/symbol tokens from a cleave file entry.
+def _file_import_symbols(file_entry: dict[str, Any]) -> set[str]:
+    """A file's import tokens (lib!name and bare name), as _file_symbols reads them.
 
-    Sources unified under one `symbol_vocab`:
-      - imports (`ff.i` / v4 `is`) — lib!name and bare name
-      - exports (`ff.x`)
-      - functions (`ff.fn`)
-      - call targets (`ff.ct`) — filefacts `Symbol::Call` dotted paths
-      - member chains (`ff.mc`) — filefacts `Symbol::Member` paths
-
-    `ff.ct`/`ff.mc` only appear in cleave's newer (filefacts-backed)
-    schema; on older reports `facts.get("ct")` returns None and the
-    loop is a no-op. So the read is naturally graceful — no gate.
-
-    This runs once per file and each file lists ~100 symbols, so the common shapes
-    (string names, [lib, name] lists of strings) take straight-line paths; anything
-    else goes through the general code, which defines the result.
+    The [lib, name] lists of strings every current report uses take a cached
+    straight-line path; anything else goes through the general code.
     """
     symbols: set[str] = set()
     add = symbols.add
     pairs = _IMPORT_PAIR_SYMBOLS
-    normalize = _normalize_str_token
     for raw in file_imports(file_entry):
         if type(raw) is list and len(raw) > 1 and type(raw[0]) is str and type(raw[1]) is str:
             key = (raw[0], raw[1])
@@ -1761,6 +1755,30 @@ def _file_symbols(file_entry: dict[str, Any]) -> set[str]:
         sym = _normalize_vocab_token(raw)
         if len(sym) >= 2:
             add(sym)
+    return symbols
+
+
+def _file_symbols(file_entry: dict[str, Any]) -> set[str]:
+    """Return normalized import/symbol tokens from a cleave file entry.
+
+    Sources unified under one `symbol_vocab`:
+      - imports (`ff.i` / v4 `is`) — lib!name and bare name (_file_import_symbols)
+      - exports (`ff.x`)
+      - functions (`ff.fn`)
+      - call targets (`ff.ct`) — filefacts `Symbol::Call` dotted paths
+      - member chains (`ff.mc`) — filefacts `Symbol::Member` paths
+
+    `ff.ct`/`ff.mc` only appear in cleave's newer (filefacts-backed)
+    schema; on older reports `facts.get("ct")` returns None and the
+    loop is a no-op. So the read is naturally graceful — no gate.
+
+    This runs once per file and each file lists ~100 symbols, so the common shapes
+    (string names, [lib, name] lists of strings) take straight-line paths; anything
+    else goes through the general code, which defines the result.
+    """
+    symbols = _file_import_symbols(file_entry)
+    add = symbols.add
+    normalize = _normalize_str_token
     facts = file_facts(file_entry)
     for raw in _alias(facts, "exp", "x") or []:
         name = raw[0] if type(raw) is list and raw and type(raw[0]) is str else (
@@ -5138,10 +5156,10 @@ def _apply_logic_gap_features(
     vec: np.ndarray,
 ) -> None:
     """Group 19: logic gap features (imports present without behavior)."""
-    # Collect all unique imports across the report.
+    # Imports only, as scan reads them: a function or call merely named `socket` is no import.
     all_imports: set[str] = set()
     for file_entry in files:
-        all_imports.update(_file_symbols(file_entry))
+        all_imports.update(_file_import_symbols(file_entry))
 
     sample_paths = summary.sample_paths
     for cat, (imports_set, traits_set) in sorted(LOGIC_GAPS.items()):
@@ -5429,21 +5447,8 @@ def _extract_into_at_depth(
                 m = finding_mbc(finding)
                 if m:
                     mbc_codes.add(m)
-        lookup = ctx.absolute_lookup
-        sorted_a = sorted(atk_codes)
-        for i, a1 in enumerate(sorted_a):
-            for j in range(i + 1, len(sorted_a)):
-                a2 = sorted_a[j]
-                _assign(vec, lookup.get(f"atkbi:{a1} + {a2}"), 1.0)
-                for a3 in sorted_a[j + 1:]:
-                    _assign(vec, lookup.get(f"atktri:{a1} + {a2} + {a3}"), 1.0)
-        sorted_m = sorted(mbc_codes)
-        for i, m1 in enumerate(sorted_m):
-            for j in range(i + 1, len(sorted_m)):
-                m2 = sorted_m[j]
-                _assign(vec, lookup.get(f"mbcbi:{m1} + {m2}"), 1.0)
-                for m3 in sorted_m[j + 1:]:
-                    _assign(vec, lookup.get(f"mbctri:{m1} + {m2} + {m3}"), 1.0)
+        _assign_ngrams(vec, ctx.absolute_lookup, sorted(atk_codes), "atkbi:", "atktri:")
+        _assign_ngrams(vec, ctx.absolute_lookup, sorted(mbc_codes), "mbcbi:", "mbctri:")
 
     # Crit-category n-grams: vocab-based features from crit:category tokens.
     if config.include_crit_category_ngrams:
@@ -5451,13 +5456,28 @@ def _extract_into_at_depth(
         lookup = ctx.absolute_lookup
         for t in tokens:
             _assign(vec, lookup.get(f"crit:{t}"), 1.0)
-        for i, t1 in enumerate(tokens):
-            for t2 in tokens[i + 1:]:
-                _assign(vec, lookup.get(f"critbi:{t1} + {t2}"), 1.0)
-            for j in range(i + 1, len(tokens)):
-                t2 = tokens[j]
+        _assign_ngrams(vec, lookup, tokens, "critbi:", "crittri:")
+
+
+# Pairs are O(n^2) and triples O(n^3): past these many sorted, distinct tokens a
+# bloated report skips both, or triples alone. Scan's write_ngrams, which scores in
+# production, has the same caps.
+_NGRAM_MAX_TOKENS = 512
+_NGRAM_MAX_TRIPLE_TOKENS = 128
+
+
+def _assign_ngrams(vec: np.ndarray, lookup: dict[str, int], tokens: list[str], bi: str, tri: str) -> None:
+    """Set the pair (``<bi>a + b``) and triple (``<tri>a + b + c``) features over sorted, distinct tokens."""
+    if len(tokens) > _NGRAM_MAX_TOKENS:
+        return
+    triples = len(tokens) <= _NGRAM_MAX_TRIPLE_TOKENS
+    for i, t1 in enumerate(tokens):
+        for j in range(i + 1, len(tokens)):
+            t2 = tokens[j]
+            _assign(vec, lookup.get(f"{bi}{t1} + {t2}"), 1.0)
+            if triples:
                 for t3 in tokens[j + 1:]:
-                    _assign(vec, lookup.get(f"crittri:{t1} + {t2} + {t3}"), 1.0)
+                    _assign(vec, lookup.get(f"{tri}{t1} + {t2} + {t3}"), 1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -5480,18 +5500,6 @@ def _count_ngrams(paths, order, counts, family, document, benign_family="", *, n
     counts.increment_combinations(family, paths, order, document, benign_family, n=n)
 
 
-def _vocab_merge_ranges() -> int:
-    """Writers for RangedMerge: COLLIMATOR_VOCAB_MERGE_RANGES; 0 or 1 keeps the single writer.
-
-    Measured 2026-12-04 on 54 real archive shards (224M keys): single writer 581 s,
-    4 writers 128 s, 8 writers 97 s, 16 writers 82 s, identical counts.
-    """
-    try:
-        return max(0, int(os.getenv("COLLIMATOR_VOCAB_MERGE_RANGES", "16")))
-    except ValueError:
-        return 0
-
-
 @contextmanager
 def _vocabulary_counts(checkpoint_dir: Path | None = None):
     if checkpoint_dir is not None:
@@ -5508,14 +5516,7 @@ def _vocabulary_counts(checkpoint_dir: Path | None = None):
                     orphan.unlink()  # an interrupted ranged merge's slices
             with tempfile.TemporaryDirectory(prefix="workers-", dir=checkpoint_dir.resolve()) as scratch:
                 with VocabularyCounts(str(checkpoint_dir / "counts.sqlite"), durable=True,
-                                      resume=True, check_same_thread=False, cache_size_mib=256,
-                                      defer_signatures=True, materialize_workers=_vocab_reduce_workers(),
-                                      materialize_merge_size=int(os.getenv("COLLIMATOR_VOCAB_MERGE_GROUP", "8"))) as counts:
-                    # Shards reach this file through RangedMerge and one final commit, with
-                    # their receipts: an interrupted count starts over, a finished one is
-                    # published and reused. COLLIMATOR_VOCAB_MERGE_RANGES=1 restores the
-                    # single writer and its per-shard commits.
-                    counts.merge_ranges = _vocab_merge_ranges()
+                                      resume=True, check_same_thread=False, cache_size_mib=256) as counts:
                     yield counts, scratch
             if (checkpoint_dir / "feature_spec.json").is_file():
                 # The spec is sufficient for pass 2 and future retries. Keep
@@ -5529,13 +5530,7 @@ def _vocabulary_counts(checkpoint_dir: Path | None = None):
         # The merge thread uses this connection exclusively during counting;
         # the parent queries it only after the thread has joined.
         with VocabularyCounts(str(Path(scratch) / "merged.sqlite"), durable=True,
-                              check_same_thread=False, cache_size_mib=256, defer_signatures=True,
-                              materialize_workers=_vocab_reduce_workers(),
-                              materialize_merge_size=int(os.getenv("COLLIMATOR_VOCAB_MERGE_GROUP", "8"))) as counts:
-            # Scratch is discarded on failure, so shards may be combined in parallel runs
-            # that are not durable.
-            counts.tiered_merge = os.getenv("COLLIMATOR_VOCAB_TIERED_MERGE", "1") != "0"
-            counts.merge_ranges = _vocab_merge_ranges()
+                              check_same_thread=False, cache_size_mib=256) as counts:
             yield counts, scratch
 
 
@@ -5546,35 +5541,9 @@ _VOCAB_MERGE_BACKLOG = 4
 def _background_vocab_merges(counts):
     """Merge sealed shards while counting continues; yields ``submit(view)``.
 
-    Scratch destinations use ``TieredMerge``: shards are combined in parallel sorted runs and
-    the destination is built from the last few, instead of upserting every shard, one at a
-    time, into the growing destination. A checkpointed destination keeps the single durable
-    writer, which is also the faster of the two on shards with shared token ids (see
-    _vocabulary_counts). Either way every shard has been merged when the block exits.
+    Shards hold token sets and small direct counts, never expanded combinations, so one
+    writer keeps up. Every shard has been merged when the block exits.
     """
-    ranges = getattr(counts, "merge_ranges", 0)
-    if ranges > 1:
-        from .vocabulary import RangedMerge
-        merger = RangedMerge(counts, ranges=ranges)
-        try:
-            yield merger.add
-        except BaseException:
-            merger.abort()
-            raise
-        merger.finish()
-        return
-    if getattr(counts, "tiered_merge", False):
-        from .vocabulary import TieredMerge
-        merger = TieredMerge(
-            counts, fan_in=int(os.getenv("COLLIMATOR_VOCAB_MERGE_FANIN", "8")), threads=max(1, int(os.getenv("COLLIMATOR_VOCAB_MERGE_THREADS", "4"))),
-            sorter_threads=max(0, int(os.getenv("COLLIMATOR_VOCAB_SORTER_THREADS", "2"))))
-        try:
-            yield merger.add
-        except BaseException:
-            merger.abort()
-            raise
-        merger.finish()
-        return
     from .profiling import event
     pending = collections.deque()
     last_wait_log = 0.0
@@ -5917,6 +5886,73 @@ def _iter_metadata_report_batches(
         del reports_map
 
 
+_JOB_FEATURES = "job_features"
+
+
+def _job_item(item: dict[str, Any], job: int) -> dict[str, Any]:
+    """One job's view of a row _iter_native_metadata_batches yielded (others pass unchanged)."""
+    extracted = item.get(_JOB_FEATURES)
+    if extracted is None:
+        return item
+    return {NATIVE_FEATURES: extracted[job], "score": item["score"]}
+
+
+def _iter_native_metadata_batches(dsn, batch_meta, extractor):
+    """_iter_metadata_report_batches for jobs whose specs scan's extractor reads.
+
+    Each bounded group is fetched with its reports as stored and read by one
+    extractor holding every job's spec, which parses each row once and projects
+    it into each; a row it reads carries one extracted row per job
+    (``_JOB_FEATURES``, see _job_item), and a row it does not read (an older
+    stored generation) is decoded once from the same fetch for Python extraction.
+    If the extractor fails, the rest of the batch is decoded instead.
+    """
+    from . import data  # noqa: PLC0415
+    from .rust_extract import StoredFile  # noqa: PLC0415
+
+    meta_by_id = {int(row[0]): row for row in batch_meta}
+    native = True
+    # Reading documents, no report is fetched: a row the extractor refuses is fetched decoded.
+    placement = extractor.documents
+    for group, result in data.iter_cleave_result_batches(
+        dsn, list(meta_by_id), ordered=True, release_connection=True,
+        stored=data.PLACEMENT if placement else True,
+    ):
+        present = [rid for rid in group if rid in result]
+        per_job = None
+        if native and present:
+            requests = []
+            for rid in present:
+                entries = result[rid]["cleave_result"]["files"]
+                requests.append((entries[0]["depth"] == data.MEMBER_DEPTH, [
+                    StoredFile(e["id"], e["depth"], e.get("pid"), e["size"], e["path"], e["type"],
+                               e["sha"], e[data.STORED_REPORT], e[data.STORED_SAMPLE]) for e in entries]))
+            try:
+                per_job = extractor.extract_all(requests)
+            except (OSError, RuntimeError, ValueError) as error:
+                log.warning("collimator-extract-rows failed (%s): extracting the rest in Python", error)
+                _close_rust_extractors()
+                native = False
+            del requests
+        reports_map: dict[int, dict[str, Any]] = {}
+        refused = [rid for index, rid in enumerate(present)
+                   if per_job is None or any(job[index] is None for job in per_job)]
+        decoded = data.fetch_cleave_results(dsn, refused) if placement and refused else {}
+        for index, rid in enumerate(present):
+            extracted = None if per_job is None else [job[index] for job in per_job]
+            if extracted is not None and all(e is not None for e in extracted):
+                reports_map[rid] = {_JOB_FEATURES: extracted, "score": extracted[0].risk}
+                continue
+            item = decoded.get(rid) if placement else data.decode_stored(result[rid])
+            if item is None:
+                log.warning("sample %d: atomscan report is not a JSON object, skipping", rid)
+                continue
+            reports_map[rid] = item
+        del result
+        yield [meta_by_id[rid] for rid in group if rid in reports_map], reports_map
+        del reports_map
+
+
 def _extract_multi_spec_db_batch_worker(args):
     """Fetch and decode one batch of rows once, then extract it under each job's spec.
 
@@ -5944,7 +5980,11 @@ def _extract_multi_spec_db_batch_worker(args):
     kept_meta: list[LabeledMetadata] = []
     found: set[int] = set()
     fetch_sec = 0.0
-    chunks = _iter_metadata_report_batches(dsn, batch_meta)
+    extractor = _rust_multi_extractor([entry[1] for entry in accum], _documents(dsn)) if accum else None
+    if extractor is not None and len(set(ids)) == len(ids):
+        chunks = _iter_native_metadata_batches(dsn, batch_meta, extractor)
+    else:
+        chunks = _iter_metadata_report_batches(dsn, batch_meta)
     while True:
         fetch_started = time.monotonic()
         chunk = next(chunks, None)
@@ -5962,9 +6002,10 @@ def _extract_multi_spec_db_batch_worker(args):
         ]
         found.update(int(row[0]) for row in chunk_kept)
         kept_meta.extend(chunk_kept)
-        batch = [(reports_map[int(row[0])], int(row[4])) for row in chunk_kept]
-        for entry in accum:
+        for index, entry in enumerate(accum):
             _key, spec, context, env, rows, cols, vals, labels, _sec = entry
+            # A native chunk holds each job's extracted rows; rows no extractor read are decoded items.
+            batch = [(_job_item(reports_map[int(row[0])], index), int(row[4])) for row in chunk_kept]
             with _job_feature_env(env):
                 started = time.monotonic()
                 b_rows, b_cols, b_vals, b_labels = _extract_batch_worker(
@@ -5975,7 +6016,8 @@ def _extract_multi_spec_db_batch_worker(args):
             vals.extend(b_vals)
             labels.extend(b_labels)
             entry[8] += time.monotonic() - started
-        del batch, reports_map, chunk
+            del batch
+        del reports_map, chunk
 
     _check_missing_cleave_rows(ids, found)
     results = [
@@ -6147,19 +6189,6 @@ def _trim_worker_heap() -> None:
         _LIBC_MALLOC_TRIM(0)
 
 
-def _vocab_reduce_workers() -> int:
-    """Expansion partition processes: COLLIMATOR_VOCAB_REDUCE_WORKERS, within free memory.
-
-    A partition process was measured under 2.3 GiB; it is planned at 3 and never fewer
-    than one runs, as the serial path would use that much anyway.
-    """
-    try:
-        wanted = max(1, int(os.getenv("COLLIMATOR_VOCAB_REDUCE_WORKERS", "8")))
-    except ValueError:
-        wanted = 2
-    return max(1, clamp_workers_to_available_ram(wanted, log_budget=False, per_worker_gb=3.0))
-
-
 def _extract_tasks_per_worker() -> int:
     """Tasks a persistent scoring worker runs before it is replaced."""
     try:
@@ -6201,26 +6230,13 @@ def _extract_batch_worker(
     vals: list[float] = []
     labels: list[int] = []
     for i, (item, label) in enumerate(batch):
-        if isinstance(item, dict) and "cleave_result" in item:
-            raw_report = item["cleave_result"]
-            formula = item.get("formula", "")
-            elements = item.get("elements", "")
-            score = item.get("score", 0)
-            mtime = item.get("mtime", "")
-            cluster_id = item.get("cluster_id", -1)
-        else:
-            raw_report = item
-            formula, elements, score, mtime, cluster_id = "", "", 0, "", -1
-
-        report = _coerce_report(raw_report)
-        if report is None:
+        features = _row_features(item, ctx, vec)
+        if features is None:
             continue
-        vec[:] = 0.0
-        _extract_into(report, ctx, vec, formula=formula, elements=elements, score=score, mtime=mtime, cluster_id=cluster_id)
-        nz = np.nonzero(vec)[0]
+        nz, values = features
         rows.extend([offset + i] * len(nz))
-        cols.extend(nz.tolist())
-        vals.extend(vec[nz].tolist())
+        cols.extend(nz)
+        vals.extend(values)
         labels.append(label)
     return rows, cols, vals, labels
 
@@ -7296,23 +7312,10 @@ def _extract_partitioned_batch_worker(
     local_test = 0
 
     for item, label, is_test in batch:
-        if isinstance(item, dict) and "cleave_result" in item:
-            raw_report = item["cleave_result"]
-            formula = item.get("formula", "")
-            elements = item.get("elements", "")
-            score = item.get("score", 0)
-            mtime = item.get("mtime", "")
-            cluster_id = item.get("cluster_id", -1)
-        else:
-            raw_report = item
-            formula, elements, score, mtime, cluster_id = "", "", 0, "", -1
-
-        report = _coerce_report(raw_report)
-        if report is None:
+        features = _row_features(item, ctx, vec)
+        if features is None:
             continue
-        vec[:] = 0.0
-        _extract_into(report, ctx, vec, formula=formula, elements=elements, score=score, mtime=mtime, cluster_id=cluster_id)
-        nz = np.nonzero(vec)[0]
+        nz, values = features
         # Row indices are batch-LOCAL (0-based). Rows can be skipped mid-batch —
         # a report that fails to coerce (continue above), or an id dropped
         # because it was concurrently deleted before its fetch. Numbering by an
@@ -7327,15 +7330,15 @@ def _extract_partitioned_batch_worker(
             row = local_test
             local_test += 1
             test_rows.extend([row] * len(nz))
-            test_cols.extend(nz.tolist())
-            test_vals.extend(vec[nz].tolist())
+            test_cols.extend(nz)
+            test_vals.extend(values)
             test_labels.append(label)
         else:
             row = local_train
             local_train += 1
             train_rows.extend([row] * len(nz))
-            train_cols.extend(nz.tolist())
-            train_vals.extend(vec[nz].tolist())
+            train_cols.extend(nz)
+            train_vals.extend(values)
             train_labels.append(label)
 
     return (
@@ -7344,7 +7347,7 @@ def _extract_partitioned_batch_worker(
     )
 
 
-def _stream_rows(dsn, rows, key, found, **kwargs):
+def _stream_rows(dsn, rows, key, found, *, spec: FeatureSpec | None = None, **kwargs):
     """Yield ``(row, item)`` for each row that has a report, in the caller's order.
 
     Reports are rebuilt about ``COLLIMATOR_FETCH_MAX_FILES`` member files at a
@@ -7352,7 +7355,21 @@ def _stream_rows(dsn, rows, key, found, **kwargs):
     worker's peak follows that limit, not the archives in its batch. ``found``
     collects the ids that had a report. A batch that repeats an id takes the old
     whole-batch path, which serves each repeat from one lookup.
+
+    Given the ``spec`` the rows are extracted with, rows scan's extractor reads
+    come back already extracted (see _stream_native_rows); _row_features reads
+    either kind of item.
     """
+    if spec is not None:
+        extractor = _rust_extractor(spec, _documents(dsn))
+        if extractor is not None:
+            yield from _stream_native_rows(dsn, rows, key, found, extractor, **kwargs)
+            return
+    yield from _stream_decoded_rows(dsn, rows, key, found, **kwargs)
+
+
+def _stream_decoded_rows(dsn, rows, key, found, **kwargs):
+    """_stream_rows with every report decoded for Python extraction."""
     from . import data  # noqa: PLC0415 — deferred to avoid circular import in workers
 
     ids = [key(row) for row in rows]
@@ -7371,6 +7388,230 @@ def _stream_rows(dsn, rows, key, found, **kwargs):
             found.add(rid)
             item, head = head[1], next(stream, None)
             yield row, item
+
+
+# Training rows are extracted by scan's serving extractor (rust/extract-rows,
+# collimator-extract-rows) when it is built, so a model trains on the features
+# it is served, from reports that are never decoded in Python. Rows it does not
+# read (stored generations before v8, reports that do not decode) and rows whose
+# evaluation version is digested from the decoded report take the Python path.
+# COLLIMATOR_RUST_EXTRACTION=0 extracts every row in Python.
+NATIVE_FEATURES = "native_features"
+_RUST_EXTRACTORS_PER_PROCESS = 4
+_rust_extractors: OrderedDict[tuple[int, int], tuple[FeatureSpec, Any, Path]] = OrderedDict()
+_rust_missing_logged = False
+
+
+def _documents(dsn) -> Path | None:
+    """The document store extraction reads for ``dsn`` (rust_extract.documents_for), unless turned off."""
+    if os.getenv("COLLIMATOR_DOCUMENTS", "1") == "0":
+        return None
+    from . import rust_extract  # noqa: PLC0415
+
+    return rust_extract.documents_for(dsn)
+
+
+def _rust_extractor(spec: FeatureSpec, documents: Path | None = None):
+    """This thread's scan extractor for ``spec`` (reading ``documents``); None when turned off or not built."""
+    global _rust_missing_logged
+    if os.getenv("COLLIMATOR_RUST_EXTRACTION", "1") == "0":
+        return None
+    from . import rust_extract  # noqa: PLC0415
+
+    slot = (id(spec), threading.get_ident())
+    held = _rust_extractors.get(slot)
+    if held is not None and held[0] is spec and held[1].documents == (documents is not None):
+        _rust_extractors.move_to_end(slot)
+        return held[1]
+    executable = rust_extract.binary()
+    if executable is None:
+        if not _rust_missing_logged:
+            log.warning("collimator-extract-rows is not built (make rust): extracting in Python")
+            _rust_missing_logged = True
+        return None
+    directory = Path(tempfile.mkdtemp(prefix="collimator-extract-"))
+    spec.save(directory / "feature_spec.json")
+    extractor = rust_extract.RustExtractor(directory / "feature_spec.json", executable, documents)
+    if held is not None:
+        _close_rust_extractor(slot)
+    _rust_extractors[slot] = (spec, extractor, directory)
+    while len(_rust_extractors) > _RUST_EXTRACTORS_PER_PROCESS:
+        _close_rust_extractor(next(iter(_rust_extractors)))
+    return extractor
+
+
+# One extractor per thread for a stage that scores each row under several specs
+# (stage 6): (the specs it holds, extractor, its spec directory).
+_rust_multi: dict[int, tuple[list[FeatureSpec], Any, Path]] = {}
+
+
+def _rust_multi_extractor(specs: list[FeatureSpec], documents: Path | None = None):
+    """This thread's scan extractor for all ``specs`` (reading ``documents``), parsing each row once; None when off."""
+    if os.getenv("COLLIMATOR_RUST_EXTRACTION", "1") == "0":
+        return None
+    from . import rust_extract  # noqa: PLC0415
+
+    slot = threading.get_ident()
+    held = _rust_multi.get(slot)
+    if (held is not None and len(held[0]) == len(specs) and all(a is b for a, b in zip(held[0], specs))
+            and held[1].documents == (documents is not None)):
+        return held[1]
+    executable = rust_extract.binary()
+    if executable is None:
+        return _rust_extractor(specs[0], documents)  # None, logged once there
+    directory = Path(tempfile.mkdtemp(prefix="collimator-extract-"))
+    paths = []
+    for index, spec in enumerate(specs):
+        paths.append(directory / f"feature_spec-{index}.json")
+        spec.save(paths[-1])
+    extractor = rust_extract.MultiRustExtractor(paths, executable, documents)
+    if held is not None:
+        _close_rust_multi(slot)
+    _rust_multi[slot] = (list(specs), extractor, directory)
+    return extractor
+
+
+def _close_rust_multi(slot: int) -> None:
+    _specs, extractor, directory = _rust_multi.pop(slot)
+    try:
+        extractor.close()
+    except Exception:  # noqa: BLE001 — a dead extractor has nothing left to close
+        pass
+    shutil.rmtree(directory, ignore_errors=True)
+
+
+def _close_rust_extractor(slot: tuple[int, int]) -> None:
+    _spec, extractor, directory = _rust_extractors.pop(slot)
+    try:
+        extractor.close()
+    except Exception:  # noqa: BLE001 — a dead extractor has nothing left to close
+        pass
+    shutil.rmtree(directory, ignore_errors=True)
+
+
+def _close_rust_extractors() -> None:
+    for slot in list(_rust_extractors):
+        _close_rust_extractor(slot)
+    for slot in list(_rust_multi):
+        _close_rust_multi(slot)
+
+
+atexit.register(_close_rust_extractors)
+
+
+# A refused row's item, fetched decoded because its reports were not (stored=PLACEMENT).
+_DECODED = "decoded_item"
+
+
+def _stream_native_rows(dsn, rows, key, found, extractor, **kwargs):
+    """_stream_rows for rows scan's extractor reads: items carry NATIVE_FEATURES.
+
+    Rows are fetched with their reports as stored, a bounded group at a time
+    (data.iter_cleave_result_batches), extracted, and yielded before the next
+    group is read. Rows it does not read (older stored generations) are decoded
+    from the same fetch, one at a time. Rows whose evaluation version is digested
+    are fetched decoded, as before. If the extractor fails, the rest of the rows
+    are decoded and extracted in Python.
+    """
+    from . import data  # noqa: PLC0415
+    from .rust_extract import StoredFile  # noqa: PLC0415
+
+    ids = [key(row) for row in rows]
+    evaluated = kwargs.get("evaluation_labels") or {}
+    if len(set(ids)) != len(ids):
+        yield from _stream_decoded_rows(dsn, rows, key, found, **kwargs)
+        return
+    fetch_kwargs = {k: v for k, v in kwargs.items() if k != "evaluation_labels"}
+    position = {rid: i for i, rid in enumerate(ids)}
+    fallback = _stream_decoded_rows(dsn, [row for row, rid in zip(rows, ids) if rid in evaluated],
+                                    key, found, **kwargs)
+    head = next(fallback, None)
+    cursor = 0
+
+    def through(last, outcomes):
+        """Yield rows up to position ``last``: extracted, decoded here, or fetched decoded."""
+        nonlocal cursor, head
+        while cursor <= last:
+            row, rid = rows[cursor], ids[cursor]
+            cursor += 1
+            outcome = outcomes.pop(rid, None)
+            if outcome is None:
+                if head is not None and key(head[0]) == rid:
+                    yield head
+                    head = next(fallback, None)
+            elif isinstance(outcome, dict):
+                item = outcome.get(_DECODED) or data.decode_stored(outcome)
+                if item is None:
+                    log.warning("sample %d: atomscan report is not a JSON object, skipping", rid)
+                    continue
+                found.add(rid)
+                yield row, item
+            else:
+                found.add(rid)
+                yield row, {NATIVE_FEATURES: outcome, "score": outcome.risk}
+
+    # Reading documents, no report is fetched: a row the extractor refuses is fetched decoded.
+    placement = extractor is not None and extractor.documents
+    for group, result in data.iter_cleave_result_batches(
+        dsn, [rid for rid in ids if rid not in evaluated], ordered=True,
+        stored=data.PLACEMENT if placement else True, **fetch_kwargs,
+    ):
+        present = [rid for rid in group if rid in result]
+        outcomes: dict[int, Any] = {rid: result[rid] for rid in present}
+        if extractor is not None and present:
+            requests = []
+            for rid in present:
+                entries = result[rid]["cleave_result"]["files"]
+                requests.append((entries[0]["depth"] == data.MEMBER_DEPTH, [
+                    StoredFile(e["id"], e["depth"], e.get("pid"), e["size"], e["path"], e["type"],
+                               e["sha"], e[data.STORED_REPORT], e[data.STORED_SAMPLE]) for e in entries]))
+            try:
+                extracted = extractor.extract(requests)
+            except (OSError, RuntimeError, ValueError) as error:
+                log.warning("collimator-extract-rows failed (%s): extracting the rest in Python", error)
+                _close_rust_extractors()
+                extractor = None
+            else:
+                outcomes.update((rid, e) for rid, e in zip(present, extracted) if e is not None)
+            del requests
+        if placement:
+            refused = [rid for rid in present if isinstance(outcomes.get(rid), dict)]
+            if refused:
+                decoded = data.fetch_cleave_results(dsn, refused)
+                for rid in refused:
+                    outcomes[rid] = {_DECODED: decoded[rid]} if rid in decoded else None
+                    if outcomes[rid] is None:
+                        del outcomes[rid]
+        del result
+        yield from through(position[group[-1]], outcomes)
+    yield from through(len(rows) - 1, {})
+
+
+def _row_features(item: Any, ctx: _ExtractContext, vec: np.ndarray) -> tuple[list[int], list[float]] | None:
+    """One row's nonzero (columns, values): from scan's extractor, or extracted here; None to skip."""
+    if isinstance(item, dict):
+        extracted = item.get(NATIVE_FEATURES)
+        if extracted is not None:
+            if extracted.columns.size and int(extracted.columns[-1]) >= vec.size:
+                raise ValueError("collimator-extract-rows returned a column outside the feature spec")
+            return extracted.columns.tolist(), extracted.values.tolist()
+    if isinstance(item, dict) and "cleave_result" in item:
+        raw_report = item["cleave_result"]
+        formula = item.get("formula", "")
+        elements = item.get("elements", "")
+        score = item.get("score", 0)
+        mtime = item.get("mtime", "")
+        cluster_id = item.get("cluster_id", -1)
+    else:
+        raw_report = item
+        formula, elements, score, mtime, cluster_id = "", "", 0, "", -1
+    report = _coerce_report(raw_report)
+    if report is None:
+        return None
+    vec[:] = 0.0
+    _extract_into(report, ctx, vec, formula=formula, elements=elements, score=score, mtime=mtime, cluster_id=cluster_id)
+    nz = np.nonzero(vec)[0]
+    return nz.tolist(), vec[nz].tolist()
 
 
 def evaluation_digest_prefixes(digests: bytes, rows: int) -> np.ndarray:
@@ -7410,12 +7651,13 @@ def _extract_partitioned_db_batch_worker(
         def rows():
             labels = {rid: label for rid, label, test in batch_ids if test}
             for (rid, label, test), item in _stream_rows(
-                dsn, batch_ids, lambda row: row[0], found, evaluation_labels=labels,
+                dsn, batch_ids, lambda row: row[0], found, spec=spec, evaluation_labels=labels,
             ):
-                report = _coerce_report(item["cleave_result"])
-                if report is None:
-                    continue
-                item["cleave_result"] = report
+                if NATIVE_FEATURES not in item:  # scan extracted it already; else decode it here
+                    report = _coerce_report(item["cleave_result"])
+                    if report is None:
+                        continue
+                    item["cleave_result"] = report
                 kept.append((rid, label, test))
                 if test:
                     digests.append(item["evaluation_digest"])
@@ -7430,7 +7672,7 @@ def _extract_partitioned_db_batch_worker(
         )
 
     def rows():
-        for (_rid, label, is_test), item in _stream_rows(dsn, batch_ids, lambda row: row[0], found):
+        for (_rid, label, is_test), item in _stream_rows(dsn, batch_ids, lambda row: row[0], found, spec=spec):
             yield item, label, is_test
 
     return _extract_partitioned_batch_worker((train_offset, test_offset, rows(), spec))
@@ -7475,11 +7717,12 @@ def _extract_labeled_db_batch_worker(
     receives the id of every row that was extracted, in output order.
     """
     offset, dsn, batch_ids, spec = args
+    spec = _task_spec(spec)
     ids = [rid for rid, _label in batch_ids]
     found: set[int] = set()
 
     def rows():
-        for (rid, label), item in _stream_rows(dsn, batch_ids, lambda row: row[0], found):
+        for (rid, label), item in _stream_rows(dsn, batch_ids, lambda row: row[0], found, spec=spec):
             if kept_out is not None:
                 kept_out.append(rid)
             yield item, label
@@ -7557,7 +7800,7 @@ def _extract_labeled_metadata_db_batch_worker(
     def rows():
         nonlocal fetch_sec
         stream = _stream_rows(
-            dsn, batch_meta, lambda row: int(row[0]), found, release_connection=True,
+            dsn, batch_meta, lambda row: int(row[0]), found, spec=spec, release_connection=True,
         )
         while True:
             started = time.monotonic()
@@ -7809,7 +8052,7 @@ def _vocab_shard_limit_reached(counts, batches, started):
 def _active_vocab_shard(scratch):
     global _vocab_shard_counts, _vocab_shard_batches, _vocab_shard_finalizer, _vocab_shard_started
     if _vocab_shard_counts is None:
-        _vocab_shard_counts = VocabularyCounts(_batch_count_path(scratch), defer_signatures=True)
+        _vocab_shard_counts = VocabularyCounts(_batch_count_path(scratch))
         _vocab_shard_batches = 0
         _vocab_shard_started = time.monotonic()
         _vocab_shard_finalizer = Finalize(
@@ -8314,8 +8557,8 @@ def run_vocab_scans(db_path, scan_rows, flags, n_workers, counts):
     symbols and key values) each read the same sampled reports, and each used to
     fetch and decode them again in the parent: one core, minutes per scan. Every
     tally is a per-report document count, so batch order cannot change a sum.
-    The tiered quadgram family is the one shared on-disk count; its tokens come
-    back with the batch and are applied here in sampled-row order, as before.
+    The tiered quadgram family is the one shared on-disk count; each report's
+    tokens come back with the batch and are stored as one set, counted when read.
     """
     merged = {key: {} for key in _VOCAB_SCAN_KEYS}
     tasks = [(db_path, batch, flags) for batch in _batched(scan_rows, _VOCAB_SCAN_BATCH_ROWS)]
@@ -8333,8 +8576,8 @@ def run_vocab_scans(db_path, scan_rows, flags, n_workers, counts):
             target = merged[key]
             for name, n in acc[key].items():
                 target[name] = target.get(name, 0) + n
-        for rid, tokens in quads:
-            _count_ngrams(tokens, 4, counts, "tiered_quadgram", rid)
+        for _rid, tokens in quads:
+            counts.group_combinations("tiered_quadgram", tokens, 4)
     return merged
 
 
@@ -8713,6 +8956,7 @@ def _select_trigram_vocabulary(db_path, benign_ids, nw, counts, scratch, *,
         raise ValueError("trigram shortlist inputs changed; use a new checkpoint")
     while not state["complete"]:
         if state.get("fallback"):
+            counts.complete("trigram", minimum)  # every candidate gets a benign count
             _count_benign_prevalence(db_path, benign_ids, nw, counts, scratch,
                                     TrigramSource(counts.path, minimum), "benign-fallback", batch_size)
             state.update(accepted=counts.top("trigram", limit, minimum,

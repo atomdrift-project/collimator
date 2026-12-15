@@ -1,0 +1,11 @@
+[package]
+name = "collimator-combinations"
+version = "0.1.0"
+edition = "2024"
+description = "Exact document frequencies of the most frequent token pairs or triples, for vocabulary discovery"
+publish = false
+
+[dependencies]
+rayon = "1.12"
+rustc-hash = "2.1"
+

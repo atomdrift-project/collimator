@@ -2,6 +2,7 @@
 import argparse
 import importlib.util
 import threading
+import concurrent.futures
 import time
 from pathlib import Path
 
@@ -54,7 +55,10 @@ def stubbed(monkeypatch):
     monkeypatch.setattr(suite, "DEPLOYMENT_GROUPS", GROUPS)
     monkeypatch.setattr(suite, "_count_rows", count_rows)
     monkeypatch.setattr(suite, "_eligible_filetypes", eligible)
-    monkeypatch.delenv("AZOTH_DISCOVERY_THREADS", raising=False)
+    monkeypatch.delenv("AZOTH_DISCOVERY_WORKERS", raising=False)
+    # Stubs live in this process: run discovery's processes as threads here.
+    monkeypatch.setattr(suite, "_discovery_pool",
+                        lambda workers, _level: concurrent.futures.ThreadPoolExecutor(max_workers=workers))
     monkeypatch.delenv(suite.data.CORPUS_PASS_CACHE_ENV, raising=False)
     return state
 
@@ -90,7 +94,7 @@ def test_discovery_passes_overlap_instead_of_running_one_after_another(stubbed):
 
 
 def test_a_single_thread_still_works_and_matches(stubbed, monkeypatch):
-    monkeypatch.setenv("AZOTH_DISCOVERY_THREADS", "1")
+    monkeypatch.setenv("AZOTH_DISCOVERY_WORKERS", "1")
     assert suite._targets(_args()) == _expected()
     assert stubbed["peak"] == 1
 

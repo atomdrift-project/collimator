@@ -2,11 +2,12 @@
 #
 # nightly.sh — unattended Azoth pipeline, split into two preemptible jobs.
 #
-#   nightly.sh train       repin -> azoth-publish-train (trains, regression-gates,
-#                          and on success OOF-deploys the bundle into ../azoth via
-#                          the $XDG_DATA_HOME/atomdrift/scan/models/azoth symlink)
-#                          -> commit & push the azoth bundle (only if the deploy
-#                          actually happened) -> hand the box back to the sweep.
+#   nightly.sh train       repin -> azoth-publish-train PIPELINE_PART=publish (trains,
+#                          regression-gates, and on success deploys the bundle into
+#                          ../azoth via the $XDG_DATA_HOME/atomdrift/scan/models/azoth
+#                          symlink) -> commit & push the azoth bundle (only if the
+#                          deploy actually happened) -> azoth-oof-diagnostics (fold
+#                          models for the triage table) -> hand the box back to the sweep.
 #
 #   nightly.sh autocollie  indefinite shuffled autocollie walk over every known
 #                          route (general + all filegroups + all filetypes),
@@ -38,12 +39,13 @@
 #
 # Env overrides: NIGHTLY_EXPERIMENTS (default 12, minimum 12), NIGHTLY_PASSES (default 0 =
 # loop until preempted), NIGHTLY_ALLOW_REGRESSION=1 (bypass the deploy
-# regression gate), NIGHTLY_WORKERS (default 48 train / 24 sweep; caps DB-fetch
+# regression gate), NIGHTLY_WORKERS (default 96 train / 24 sweep; caps DB-fetch
 # parallelism — see the WORKERS export below), NIGHTLY_MEM_CEILING_GB (default
 # 140; admission ceiling), NIGHTLY_OOM_SCORE_ADJ (default 0), NIGHTLY_FRESH=1
 # (new snapshot, and drop caches that could repeat earlier labels),
 # NIGHTLY_CANDIDATE_ONLY=1 (preserve a validated bundle without deploying or pushing),
-# NIGHTLY_ELASTIC_WORKERS=1 (let extraction pools grow; off by default).
+# NIGHTLY_ELASTIC_WORKERS=1 (let extraction pools grow; off by default),
+# NIGHTLY_OOF=0 (skip the fold models and out-of-fold scores after the publish).
 # AZOTH_SINGLE_MIN_AVAILABLE_GB=96 / AZOTH_PARALLEL_MIN_AVAILABLE_GB=144
 # reserve host RAM before starting; AZOTH_MEMORY_WAIT_SECONDS=21600 bounds
 # deferral. Installed units additionally enforce RAM/swap limits.
@@ -177,15 +179,15 @@ make azoth-prune-experiment-cache || echo "nightly($mode): experiment-cache prun
 # default of nproc. Applies to the sweep too — `make autocollie` threads
 # WORKERS into its per-experiment --make-args.
 #
-# This is a HOST-WIDE budget, not a per-training one: the train runs two
-# chains concurrently (scripts/azoth_oof_pipeline.sh), which halves it per
-# chain. The train defaults to 48 (24 per chain): on 2026-09-26 its fits sat
-# waiting on ~2.5 DB fetches at a time with ~7 of 128 cores busy and 120 GB
-# free. 24 per chain is also where pass 1's single merging process saturates,
-# and 48 plus hopper stays under postgres's 100 connections. The sweep runs
-# one experiment at a time, so it keeps 24. The mem-aware worker clamp still
+# This is a HOST-WIDE budget, not a per-training one. The train runs one
+# training chain at a time (publish, then diagnostics), and its specialist suite
+# splits the budget over the fits it runs at once (4 x 24). 48 left the big
+# routes at 6 fetchers each for 7-10 h (archives, pe, native, 2026-12-09) with
+# ~80% of the cores idle. 96 plus hopper's own connections stays under
+# postgres's max_connections (200 since 2026-12-14). The sweep runs one
+# experiment at a time, so it keeps 24. The mem-aware worker clamp still
 # lowers either when RAM is short.
-default_workers=$([ "$mode" = train ] && echo 48 || echo 24)
+default_workers=$([ "$mode" = train ] && echo 96 || echo 24)
 if [ -n "${NIGHTLY_WORKERS-$default_workers}" ]; then
   export WORKERS="${NIGHTLY_WORKERS-$default_workers}"
   echo "nightly($mode): capping WORKERS=$WORKERS (DB-fetch parallelism)"
@@ -349,11 +351,46 @@ done
 if [ -n "$snapshot" ]; then
   # Written only when the snapshot changes: its mtime is when this snapshot was
   # taken, which prune_caches.py uses as the line between live and dead caches.
+  new_snapshot=0
   if [[ ! -f $state_dir/snapshot || $(<"$state_dir/snapshot") != "$db_identity $snapshot" ]]; then
     printf '%s %s\n' "$db_identity" "$snapshot" > "$state_dir/snapshot.tmp" || exit 1
     mv "$state_dir/snapshot.tmp" "$state_dir/snapshot" || exit 1
+    new_snapshot=1
   fi
   make repin PIN_TO="$snapshot" || exit 1
+  # Training extracts rows with collimator-extract-rows (rust/extract-rows, which
+  # compiles scan's serving extractor from ../scan as it stands when a snapshot is
+  # first trained). A resume keeps that build, so every route of one snapshot is
+  # extracted alike. Without a build, rows are extracted in Python: slower, and the
+  # same features.
+  if [[ $new_snapshot == 1 || ! -x rust/target/release/collimator-extract-rows ]]; then
+    echo "== build collimator-extract-rows (rust/extract-rows, scan from ../scan) =="
+    if ! (cd rust && cargo build --release --quiet -p collimator-extract-rows); then
+      echo "nightly($mode): collimator-extract-rows did not build — using the previous build, else Python extraction."
+    fi
+  fi
+  # The one stage that reads hopper: a local copy, at this pin, of every labeled file,
+  # every file inside them and their reports (collimator.mirror). Every stage after
+  # it reads the copy, which data.py opens as any SQLite hopper database: corpus
+  # passes and report fetches then run at local-disk speed on every core, not one
+  # PostgreSQL read at a time. A resume keeps its pin's copy; a fresh run copies
+  # again, since labels moved. A store of a resumed pin is kept with its mirror.
+  # The DB identity, the pin and the elastic-worker DSN
+  # above stay on hopper itself. NIGHTLY_MIRROR=0 trains on hopper directly.
+  if [[ ${NIGHTLY_MIRROR:-1} == 1 ]]; then
+    echo "== mirror hopper at max_id=$snapshot =="
+    # --documents: every file parsed once into the mirror's document store, which
+    # extraction then reads in place of reports (rust/extract-rows documents.rs).
+    mirror_args=(--prune --documents)
+    if [[ ${NIGHTLY_FRESH:-0} == 1 ]]; then mirror_args+=(--rebuild); fi
+    if ! mirror=$(.venv/bin/python -m collimator.mirror --db "${DB:-postgres://hopper@localhost:5432/hopper}" \
+         --max-id "$snapshot" --dir "$PWD/${NIGHTLY_MIRROR_DIR:-out/mirror}" "${mirror_args[@]}"); then
+      echo "ERROR: could not mirror hopper at max_id=$snapshot; refusing to train (NIGHTLY_MIRROR=0 reads hopper)"
+      exit 1
+    fi
+    export DB="$mirror"
+    echo "nightly($mode): stages read the mirror $DB"
+  fi
   export THRESHOLD_MAX_ID="$snapshot"
   export AZOTH_CHECKPOINT_DIR="$state_dir/$db_identity/$snapshot"
   # Matrices, scratch and checkpoints of earlier snapshots can never be read
@@ -395,14 +432,20 @@ train_args=()
 if [[ ${NIGHTLY_CANDIDATE_ONLY:-0} == 1 ]]; then
   train_args+=(AZOTH_STAGE_ONLY=1)
 fi
-if [[ ${NIGHTLY_CANDIDATE_ONLY:-0} == 1 || ${AZOTH_STAGE_ONLY:-0} == 1 || ${AZOTH_VALIDATE_ONLY:-0} == 1 ]]; then
+# The bundle ships first; the fold models behind the triage table follow
+# (diagnostics, below). A resume after a failed diagnostics part skips the
+# publish of this snapshot rather than repeat hours of calibration.
+published="$AZOTH_CHECKPOINT_DIR/published"
+if [[ -f $published ]]; then
+  echo "[resume] snapshot max_id=$snapshot already published; skipping azoth-publish-train"
+elif [[ ${NIGHTLY_CANDIDATE_ONLY:-0} == 1 || ${AZOTH_STAGE_ONLY:-0} == 1 || ${AZOTH_VALIDATE_ONLY:-0} == 1 ]]; then
   echo "== azoth-publish-train (no deployment) =="
-  if ! make azoth-publish-train "${train_args[@]}"; then
+  if ! make azoth-publish-train PIPELINE_PART=publish "${train_args[@]}"; then
     rc=1
   fi
 else
-  echo "== azoth-publish-train (trains + gated OOF-deploy into $azoth) =="
-  if make azoth-publish-train; then
+  echo "== azoth-publish-train (trains + gated deploy into $azoth) =="
+  if make azoth-publish-train PIPELINE_PART=publish; then
     echo "== commit + push =="
     git -C "$azoth" add -A || exit 1
     if git -C "$azoth" diff --cached --quiet; then
@@ -411,6 +454,8 @@ else
       git -C "$azoth" commit -m "nightly: azoth model update $(date +%F)" \
         && git -C "$azoth" push origin HEAD || rc=1
     fi
+    # Only a resume shortcut: failing to record it just means a resume publishes again.
+    if (( rc == 0 )); then mkdir -p "$AZOTH_CHECKPOINT_DIR" && date -Is > "$published"; fi
   else
     rc=1
     echo "azoth-publish-train did not deploy. Full detail is above or in azoth-nightly.service."
@@ -436,6 +481,14 @@ fi
 if [[ ${NIGHTLY_COHORTS:-1} == 1 ]]; then
   echo "== autocollie cohorts =="
   make autocollie-cohorts || echo "nightly($mode): autocollie cohorts failed — screens keep the previous ones."
+fi
+
+# The fold models and out-of-fold scores behind the triage table, after the bundle
+# shipped. A failure leaves the snapshot unfinished, so the next start resumes
+# here from the stage receipts. NIGHTLY_OOF=0 skips it.
+if (( rc == 0 )) && [[ ${NIGHTLY_OOF:-1} == 1 ]]; then
+  echo "== azoth-oof-diagnostics (fold models for the triage table) =="
+  make azoth-oof-diagnostics || rc=1
 fi
 
 if (( rc == 0 )); then

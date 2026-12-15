@@ -98,8 +98,7 @@ def _counts(path, db, ids, labels, monkeypatch, limit):
     monkeypatch.setenv("COLLIMATOR_FETCH_MAX_FILES", str(limit))
     counts = VocabularyCounts(str(path))
     result = features._count_labeled_vocab_batch(db, [(rid, labels[rid]) for rid in ids], counts)
-    counts.flush()
-    table = sorted(counts.db.execute("SELECT family, token, n FROM counts"))
+    table = sorted(counts.iter_counts())
     tokens = sorted(counts.db.execute("SELECT id, token FROM tokens"))
     counts.close()
     return result[0], result[1], result[2], result[4], result[5], result[6], table, tokens
@@ -111,3 +110,17 @@ def test_vocabulary_counts_do_not_depend_on_how_the_fetch_is_split(tmp_path, mon
     split = _counts(tmp_path / "split.sqlite", db, ids, labels, monkeypatch, 15)
     assert whole == split
     assert whole[6], "the fixture must actually produce n-gram counts"
+
+
+def test_placement_fetch_spans_several_member_chunks(tmp_path, monkeypatch):
+    """Members past one IN-list chunk: every chunk reads placements, no report."""
+    db, ids, labels = _corpus(tmp_path)
+    monkeypatch.setattr(data, "_SQLITE_CHUNK", 2)
+    full = {r: i for _, b in data.iter_cleave_result_batches(db, ids, stored=True) for r, i in b.items()}
+    bare = {r: i for _, b in data.iter_cleave_result_batches(db, ids, stored=data.PLACEMENT) for r, i in b.items()}
+    assert full.keys() == bare.keys() == set(ids)
+    for rid, item in full.items():
+        for want, got in zip(item["cleave_result"]["files"], bare[rid]["cleave_result"]["files"], strict=True):
+            assert got.pop(data.STORED_REPORT) is None
+            want.pop(data.STORED_REPORT)
+            assert got == want

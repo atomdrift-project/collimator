@@ -796,3 +796,17 @@ def test_fetched_rows_are_still_a_plain_list_of_tuples():
     rows = suite._FetchedRows()
     rows.append((1, 0, False, "go"))
     assert rows == [(1, 0, False, "go")] and suite._ids_labels(rows, test=False) == [(1, 0)]
+
+
+@pytest.mark.parametrize("workers,parallelism,pinned,expected", [
+    (96, 4, None, (24, 4)),    # nightly publish: one suite, the whole budget
+    (48, 4, None, (12, 4)),    # two concurrent suites, half each
+    (500, 4, None, (24, 4)),   # capped at SUITE_MAX_FETCHERS
+    (96, 16, None, (6, 16)),   # many fits: never fewer than MIN_FIT_WORKERS each
+    (24, 16, None, (6, 4)),
+    (4, 4, None, (4, 1)),      # fewer fetchers than one slice
+    (96, 4, "6", (6, 4)),      # a pinned slice (profiling) keeps its size
+    (24, 16, "2", (2, 12)),
+])
+def test_fits_share_the_suites_fetchers(workers, parallelism, pinned, expected):
+    assert suite.fit_slices(workers, parallelism, pinned) == expected

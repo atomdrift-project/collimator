@@ -351,8 +351,8 @@ class _Counts:
     def __init__(self):
         self.applied = []
 
-    def increment_combinations(self, family, paths, order, document, benign_family="", *, n=1):
-        self.applied.append((family, order, document))
+    def group_combinations(self, family, tokens, order, *, n=1):
+        self.applied.append((family, order, tuple(tokens), n))
 
 
 def test_fused_vocabulary_scans_do_not_depend_on_batching_or_workers(monkeypatch):
@@ -367,9 +367,11 @@ def test_fused_vocabulary_scans_do_not_depend_on_batching_or_workers(monkeypatch
     assert all(result == first for result in results.values())
     assert first["crit_uni"] and first["crit_bi"] and first["crit_bi_benign"]
     assert first["atk_bi"] and first["atk_tri"] and first["mbc_bi"] and first["mbc_bi_benign"]
-    # Tiered quadgrams reach the shared count once per malware row, in sampled-row order.
-    expected = [("tiered_quadgram", 4, rid) for rid, label in rows if label == 1]
-    assert expected and all(c.applied == expected for c in counts.values())
+    # Tiered quadgrams reach the shared count as one token set per malware row, in sampled-row order.
+    applied = counts[(7, 1)].applied
+    assert len(applied) == sum(label == 1 for _, label in rows)
+    assert all(family == "tiered_quadgram" and order == 4 and n == 1 for family, order, _, n in applied)
+    assert all(c.applied == applied for c in counts.values())
 
 
 def test_disabled_scans_are_not_run(monkeypatch):

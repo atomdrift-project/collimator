@@ -6,7 +6,7 @@ SHELL := /bin/bash
 # autocollie's csv-joined env values (e.g. `pe=0.5,zip=2.0`) back into the
 # space-separated form make's $(foreach) expects.
 _comma := ,
-.PHONY: azoth-backtest azoth-build-allowlist azoth-allowlist-monitor azoth-allowlist-tune azoth-full-train azoth-fast-train azoth-publish-train _azoth-train azoth-general azoth-general-fold-a azoth-general-fold-b azoth-oof-merge-general evaluate explain inspect errors scan traits thresholds thresholds-refresh filetype-matrix elf-model-benchmark elf-route-optimization azoth-specialists azoth-specialists-fold-a azoth-specialists-fold-b azoth-prefill-specialist-features azoth-oof-route-scores azoth-calibrate azoth-diagnostics azoth-policies azoth-deploy azoth-deploy-final azoth-deploy-last-built azoth-ship-bundle azoth-check-bundle-layout false-positives false-negatives near-false-positives near-false-negatives false-positives-archive false-negatives-archive near-false-positives-archive near-false-negatives-archive false-positives-triage false-negatives-triage near-false-positives-triage mislabeled-triage benchmark build-splits experiment ablate ablation demo-db test lint clean deploy verify-litmus venv help repin azoth-clean-bundle
+.PHONY: azoth-oof-diagnostics azoth-backtest azoth-build-allowlist azoth-allowlist-monitor azoth-allowlist-tune azoth-full-train azoth-fast-train azoth-publish-train _azoth-train azoth-general azoth-general-fold-a azoth-general-fold-b azoth-oof-merge-general evaluate explain inspect errors scan traits thresholds thresholds-refresh filetype-matrix elf-model-benchmark elf-route-optimization azoth-specialists azoth-specialists-fold-a azoth-specialists-fold-b azoth-prefill-specialist-features azoth-oof-route-scores azoth-calibrate azoth-diagnostics azoth-policies azoth-deploy azoth-deploy-final azoth-deploy-last-built azoth-ship-bundle azoth-check-bundle-layout false-positives false-negatives near-false-positives near-false-negatives false-positives-archive false-negatives-archive near-false-positives-archive near-false-negatives-archive false-positives-triage false-negatives-triage near-false-positives-triage mislabeled-triage benchmark build-splits experiment ablate ablation demo-db test lint clean deploy verify-litmus venv rust help repin azoth-clean-bundle
 
 VENV_DIR ?= .venv
 PYTHON ?= $(VENV_DIR)/bin/python
@@ -649,7 +649,30 @@ check-db-fresh: check-db
 		exit 1 ; \
 	fi
 
-venv: $(VENV_DIR)/.deps.stamp
+# The extractor is order-only here: a training target builds it when missing but
+# never rebuilds it mid-run, so one snapshot is extracted by one build. `make rust`
+# rebuilds it after ../scan changes; scripts/nightly.sh does once per new snapshot.
+venv: $(VENV_DIR)/.deps.stamp $(RUST_COMBINATIONS) | $(RUST_EXTRACTOR)
+
+# Training-only native code in rust/. Vocabulary discovery needs the combination
+# counter, rebuilt when its sources change. Training extracts rows with
+# collimator-extract-rows (scan's serving extractor, compiled from ../scan) and
+# falls back to Python without it, so a failed build is only a warning. make
+# builds it when missing; `make rust` rebuilds it when rust/extract-rows or ../scan
+# changes, and scripts/nightly.sh once for each new snapshot. The feature cache key
+# hashes the binary, so caches always match the build that extracted them.
+RUST_COMBINATIONS := rust/target/release/collimator-combinations
+RUST_EXTRACTOR := rust/target/release/collimator-extract-rows
+SCAN_SOURCES := $(wildcard ../scan/Cargo.toml ../scan/Cargo.lock) $(shell find ../scan/src -name '*.rs' 2>/dev/null)
+rust: $(RUST_COMBINATIONS) $(RUST_EXTRACTOR)
+
+$(RUST_COMBINATIONS): rust/Cargo.toml rust/Cargo.lock rust/combinations/Cargo.toml $(wildcard rust/combinations/src/*.rs)
+	cd rust && cargo build --release --quiet -p collimator-combinations
+	touch $@
+
+$(RUST_EXTRACTOR): rust/Cargo.toml rust/Cargo.lock rust/extract-rows/Cargo.toml $(wildcard rust/extract-rows/src/*.rs) $(SCAN_SOURCES)
+	(cd rust && cargo build --release --quiet -p collimator-extract-rows && touch ../$@) \
+	  || echo "warning: collimator-extract-rows did not build; training extracts rows in Python" >&2
 
 $(VENV_DIR)/bin/python:
 	# A venv can be left with a dangling interpreter symlink after its base
@@ -788,19 +811,34 @@ azoth-profile: venv check-db
 # it per chain, and $(WORKERS) here is the resolved value whether it came from
 # the environment, the command line, or the nproc default — none of which the
 # script could see on its own when the setting arrived via MAKEFLAGS.
+#
+# PIPELINE_PART=publish trains and ships only the production bundle; the fold models and
+# their out-of-fold scores (the triage table's input) follow with azoth-oof-diagnostics.
+# The default, all, runs both in one invocation as before.
+PIPELINE_PART ?= all
+# Read once: edits during hours of training must not shift Bash's file offset.
+define run_azoth_pipeline
+@pipeline=$$(cat scripts/azoth_oof_pipeline.sh) && \
+bash -n <<< "$$pipeline" && \
+PIPELINE_PART=$(1) \
+WORKERS=$(WORKERS) \
+PUBLISH_TRAIN_SAMPLES=$(DEPLOY_TRAIN_SAMPLES_FULL) \
+PUBLISH_MAX_TEST_SAMPLES=$(DEPLOY_MAX_TEST_SAMPLES_FULL) \
+bash -c "$$pipeline" scripts/azoth_oof_pipeline.sh
+endef
 azoth-publish-train: AUTOCOLLIE_RESEARCH_RUNS_DIR = $(AZOTH_AUTOCOLLIE_RUNS_DIR)
 azoth-publish-train: venv check-db autocollie-import-package-research
-	@echo "azoth-publish-train: starting full k=2 OOF run (general + specialists)."
-	@echo "  3x general + 3x specialists (folds skip benchmark) + OOF merge/route-scores + calibrate + deploy."
-	@# Read once: edits during hours of training must not shift Bash's file offset.
-	@pipeline=$$(cat scripts/azoth_oof_pipeline.sh) && \
-	bash -n <<< "$$pipeline" && \
-	WORKERS=$(WORKERS) \
-	PUBLISH_TRAIN_SAMPLES=$(DEPLOY_TRAIN_SAMPLES_FULL) \
-	PUBLISH_MAX_TEST_SAMPLES=$(DEPLOY_MAX_TEST_SAMPLES_FULL) \
-	bash -c "$$pipeline" scripts/azoth_oof_pipeline.sh
+	@echo "azoth-publish-train: starting (PIPELINE_PART=$(PIPELINE_PART))."
+	$(call run_azoth_pipeline,$(PIPELINE_PART))
 	@echo "azoth-publish-train: complete (validation-only=$(or $(AZOTH_VALIDATE_ONLY),0))."
-	@echo "azoth-publish-train: archived fold bundles at out/models/azoth.oof-fold-{a,b}/"
+
+# The fold models and out-of-fold scores behind the triage table (score_table_oof.npz),
+# for the bundle azoth-publish-train PIPELINE_PART=publish already shipped. Same pinned
+# snapshot and stage receipts, so a resume skips finished folds.
+azoth-oof-diagnostics: venv check-db
+	@echo "azoth-oof-diagnostics: fold models + out-of-fold scores for the triage table."
+	$(call run_azoth_pipeline,diagnostics)
+	@echo "azoth-oof-diagnostics: complete; fold bundles at out/models/azoth.oof-fold-{a,b}/"
 
 # azoth-general: train the general model at deploy fidelity, promote it
 # into the source bundle slot, and rebuild threshold_scores against the
@@ -2521,7 +2559,10 @@ MAX_CPU_THREADS ?= $(NPROC)
 AUTOCOLLIE_WORKER_ARG = $(if $(filter command line environment override,$(origin EXP_WORKERS)),EXP_WORKERS=$(EXP_WORKERS),$(if $(filter command line environment override,$(origin WORKERS)),EXP_WORKERS=$(WORKERS),))
 # Autocollie defaults to the local Hopper replica. Using the bare `hopper`
 # hostname can resolve through public DNS and burn screen slots on timeouts.
-AUTOCOLLIE_DB ?= postgres://hopper@localhost:5432/hopper
+# Screens read the newest local mirror the nightly built (collimator.mirror): the
+# same frozen corpus for every screen and its control, at local-disk speed. Labels
+# move only when the next nightly mirrors again. Hopper itself when there is none.
+AUTOCOLLIE_DB ?= $(or $(lastword $(sort $(wildcard $(CURDIR)/out/mirror/hopper-*.mirror.sqlite))),postgres://hopper@localhost:5432/hopper)
 # ROUTES is comma-separated, e.g. ROUTES=filetypes/javascript,filegroups/scripts
 # ROUTE (singular) is accepted as a convenience.
 ROUTES ?= $(ROUTE)

@@ -115,7 +115,7 @@ def test_where_the_corpus_pass_cache_lives_does_not_invalidate_finished_stages(m
     monkeypatch.setenv("THRESHOLD_MAX_ID", "123")
     before = checkpoint.fingerprint(["make", "azoth-general"], [])
     monkeypatch.setenv("COLLIMATOR_CORPUS_PASS_CACHE_DIR", "out/cache/corpus-passes")
-    monkeypatch.setenv("AZOTH_DISCOVERY_THREADS", "6")
+    monkeypatch.setenv("AZOTH_DISCOVERY_WORKERS", "6")
     assert checkpoint.fingerprint(["make", "azoth-general"], [])["environment"] == before["environment"]
     # ...while a setting that changes what is learned still does.
     monkeypatch.setenv("COLLIMATOR_TRIGRAM_MAX", "9")

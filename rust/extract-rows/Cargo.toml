@@ -1,0 +1,18 @@
+[package]
+name = "collimator-extract-rows"
+version = "0.1.0"
+edition = "2024"
+description = "Training features from reports as hopper stores them, computed by scan's serving extractor"
+publish = false
+
+[dependencies]
+scan = { package = "atomdrift-scan", path = "../../../scan" }
+cleave = { git = "https://github.com/atomdrift-project/cleave.git" }
+serde_json = "1"
+zstd = "0.13"
+anyhow = "1"
+# The document store (src/documents.rs): read the mirror, keep each file's summary.
+postcard = { version = "1", features = ["use-std"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+memmap2 = "0.9"
+rayon = "1"

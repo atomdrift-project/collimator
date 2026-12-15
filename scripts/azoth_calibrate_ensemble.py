@@ -36,6 +36,7 @@ from collimator import (
     features,
     policy,
     thresholds,
+    versions,
 )
 from collimator.profiling import initialize_worker, timed
 from collimator.corpus_snapshot import DATABASE_ENV, SNAPSHOT_ENV
@@ -177,7 +178,7 @@ def _shared_score_context(db_path, row_ids, labels, score_partitions):
         "host": platform.node(),
         "feature_revision": cache_identity.code_revision("features"),
         "inference_revision": cache_identity.code_revision("training"),
-        "calibration_source": _file_sha256(Path(__file__)),
+        "calibration": versions.CALIBRATION,
         "onnxruntime": version("onnxruntime"),
         "pipeline": cache_identity.pipeline_version(),
         "row_index": _hash_ints(row_ids),
@@ -438,8 +439,16 @@ def _capture_row_fingerprints(db_path, rows):
     The selected label is part of the digest, exactly as in extraction. A zero
     digest denotes a missing report and is never eligible for paired reuse.
     """
-    if not data._is_pg(db_path):
+    pg = data._is_pg(db_path)
+    if not pg and not str(db_path).endswith(data.MIRROR_SUFFIX):
         return None
+    # A mirror never changes, and has no xmin: its report digest is the version.
+    query = ('SELECT s.id, s.xmin::text, v.digest FROM samples s '
+             'JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = %s '
+             'WHERE s.id = ANY(%s) AND v.detail IS NOT NULL') if pg else (
+        "SELECT s.id, '', v.digest FROM samples s "
+        'JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = ? '
+        'WHERE s.id IN (SELECT value FROM json_each(?)) AND v.detail IS NOT NULL')
     result = np.zeros(len(rows), dtype='V32')
     with data._connect(db_path, repeatable_read=True) as conn:
         for start in range(0, len(rows), 2000):
@@ -448,10 +457,7 @@ def _capture_row_fingerprints(db_path, rows):
                          for i, (rid, label) in enumerate(selected)}
             # A report is a verdict row of the scanner (the samples row no longer carries one); the
             # verdict's digest is part of the version so a re-run report changes the fingerprint.
-            versions = conn.execute(
-                'SELECT s.id, s.xmin::text, v.digest FROM samples s '
-                'JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = %s '
-                'WHERE s.id = ANY(%s) AND v.detail IS NOT NULL', (data.ATOMSCAN, list(positions)))
+            versions = conn.execute(query, (data.ATOMSCAN, list(positions) if pg else json.dumps(list(positions))))
             for rid, version, digest in versions:
                 position, label = positions[int(rid)]
                 result[position] = np.void(cache_identity.evaluation_row_digest(

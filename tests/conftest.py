@@ -21,6 +21,15 @@ def _no_repository_cohorts(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _python_extraction(monkeypatch):
+    """Extract rows in Python: most tests stub reports as dicts, which scan's extractor never sees.
+
+    Tests of the Rust path (tests/test_rust_extract.py) turn it back on.
+    """
+    monkeypatch.setenv("COLLIMATOR_RUST_EXTRACTION", "0")
+
+
+@pytest.fixture(autouse=True)
 def _iteration_follows_a_patched_fetch(monkeypatch):
     """Tests stub the database by patching ``data.fetch_cleave_results``.
 
@@ -29,13 +38,15 @@ def _iteration_follows_a_patched_fetch(monkeypatch):
     otherwise they use the real implementations.
     """
     def iterate_batches(dsn, ids, *, evaluation_labels=None, stats=None, ordered=False,
-                        release_connection=False):
+                        release_connection=False, stored=False):
         fetch = data.fetch_cleave_results
         if fetch is _REAL_FETCH:
             return _REAL_ITER_BATCHES(
                 dsn, ids, evaluation_labels=evaluation_labels, stats=stats, ordered=ordered,
-                release_connection=release_connection,
+                release_connection=release_connection, stored=stored,
             )
+        if stored:
+            raise AssertionError("a patched fetch serves decoded reports only")
         kwargs = {} if evaluation_labels is None else {"evaluation_labels": evaluation_labels}
         group = list(dict.fromkeys(ids)) if ordered else sorted(set(ids))
         items = fetch(dsn, list(ids), **kwargs)

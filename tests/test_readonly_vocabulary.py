@@ -21,7 +21,7 @@ def source(path, part, stable):
 
 @pytest.mark.parametrize("stable", [False,True])
 @pytest.mark.parametrize("collision", [False,True])
-def test_sum_before_threshold_and_top_k_without_copying_counts(tmp_path,monkeypatch,stable,collision):
+def test_sum_before_threshold_and_top_k(tmp_path,monkeypatch,stable,collision):
     if collision:
         monkeypatch.setattr(vocabulary,"_token_hash",lambda _:7)
     views=[source(tmp_path/f"source{i}.sqlite",i,stable) for i in range(2)]
@@ -34,10 +34,8 @@ def test_sum_before_threshold_and_top_k_without_copying_counts(tmp_path,monkeypa
         assert counts.count_at_least("trigram",10)==3
         assert counts.at_least("trigram",11)==["a + b + c"]
         assert dict(counts.view("trigram").items())=={"a + b + c":12,"a + b + x":10,"a + b + y":10}
-        assert counts.db.execute("SELECT count(*) FROM counts").fetchone()[0]==0
         counts.increment("benign_trigram",("a","b","c"),n=1)
         assert counts.top("trigram",1,10,benign_family="benign_trigram")==["a + b + x"]
-        assert counts.db.execute("SELECT count(*) FROM counts WHERE family='trigram'").fetchone()[0]==0
         index=DiskTrigramCandidates(TrigramSource(str(target),10),cache_bytes=128)
         try:
             assert set(index.matches(["a","b","c","x","y"]))=={
@@ -123,8 +121,6 @@ def test_bulk_merge_into_a_consumer_of_read_only_wal_sources(tmp_path):
     with VocabularyCounts(str(tmp_path/"consumer.sqlite"),durable=True) as counts:
         counts.attach_shared(CountView(str(published),"trigram"))
         assert counts.top("trigram",1,1)==["a + b + c"]  # reading attaches the source
-        merge = vocabulary.TieredMerge(counts)
-        merge.add(CountView(str(shard),"benign_trigram"))
-        merge.finish()
+        counts.merge(CountView(str(shard),"benign_trigram"))
         assert dict(counts.view("benign_trigram").items())=={"a + b + c":2}
         assert counts.db.execute("PRAGMA main.journal_mode").fetchone()[0]=="wal"

@@ -190,7 +190,10 @@ def population_mix(path: Path, dsn: str, percent: float, refresh: bool) -> dict[
         return json.loads(path.read_text())["counts"]
     import psycopg  # noqa: PLC0415
 
-    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+    from collimator.mirror import live_dsn  # noqa: PLC0415
+
+    # The unlabeled population is not in a mirror: ask the database it was copied from.
+    with psycopg.connect(live_dsn(dsn)) as conn, conn.cursor() as cur:
         cur.execute("SET statement_timeout = '1800s'")
         cur.execute("SELECT coalesce(file_type, '(null)'), count(*) FROM verdict.samples"
                     f" TABLESAMPLE SYSTEM ({float(percent)}) WHERE label = 'unknown' GROUP BY 1")

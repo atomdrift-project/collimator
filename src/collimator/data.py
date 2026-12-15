@@ -73,6 +73,7 @@ from typing import Any, NamedTuple
 import orjson
 import zstandard
 
+from . import versions
 from .profiling import timed
 
 # Pure-compression suffixes — formats with no multi-file container of
@@ -359,9 +360,14 @@ MAX_REPORT_BYTES = 64 << 20
 MAX_REPORT_DEPTH = 16
 MAX_REPORT_FILES = 20_000
 
-# Ids per lookup: SQLite's bound-parameter limit, or one PostgreSQL array.
-_SQLITE_CHUNK = 500
+# Ids per lookup: SQLite's bound-parameter limit (32766 from 3.32), or one PostgreSQL array.
+_SQLITE_CHUNK = 5000 if sqlite3.sqlite_version_info >= (3, 32) else 500
 _PG_CHUNK = 5000
+
+# A mirror (mirror.py) never changes once built, so it is opened immutable (no
+# locking or change checks) and read through a memory map shared by every process.
+MIRROR_SUFFIX = ".mirror.sqlite"
+_MIRROR_MMAP_BYTES = 1 << 40
 
 
 def _is_pg(dsn: Path | str) -> bool:
@@ -530,7 +536,10 @@ def _connect(dsn: Path | str, *, repeatable_read: bool = False, snapshot: str = 
         db_path = Path(str(dsn))
         if not db_path.exists():
             raise FileNotFoundError(f"Database not found: {db_path}")
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        mirror = db_path.name.endswith(MIRROR_SUFFIX)
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro{'&immutable=1' if mirror else ''}", uri=True)
+        if mirror:
+            conn.execute(f"PRAGMA mmap_size = {_MIRROR_MMAP_BYTES}")
         # PostgreSQL's md5() and encode(bytea, 'hex'), so one statement serves both.
         conn.create_function("md5", 1, lambda value: hashlib.md5(value.encode()).hexdigest(),
                              deterministic=True)
@@ -668,6 +677,26 @@ def _molecule(report: dict[str, Any]) -> str:
 _SUBSCRIPTS = str.maketrans("", "", "₀₁₂₃₄₅₆₇₈₉")
 
 
+def report_facts(detail: bytes | memoryview | None) -> tuple[bool, bool, bool, int]:
+    """What a corpus pass reads from a stored report: (readable, stub, filler, risk).
+
+    ``stub`` is _molecule_only and ``filler`` _benign_archive_item, whatever the
+    row's label or scan; the pass applies them where they hold. A report that
+    does not decode is (False, False, False, 0).
+    """
+    report = decode_report(detail)
+    if report is None:
+        return False, False, False, 0
+    return True, _molecule_only(report), _benign_archive_item(report), _risk(report)
+
+
+def _is_mirror(conn: Any) -> bool:
+    """Whether this is a local mirror of hopper built by mirror.py (it has `corpus`)."""
+    if _pg_conn(conn):
+        return False
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'corpus'").fetchone() is not None
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -758,6 +787,12 @@ LABELED_WHERE = (
 )
 if SAMPLE_PREDICATE:
     LABELED_WHERE += f" AND ({SAMPLE_PREDICATE})"
+# LABELED_WHERE over a mirror's `corpus s` (see _corpus): `usable` is an ok
+# atomscan verdict with a report.
+MIRROR_LABELED_WHERE = (
+    "s.label IN ('bad', 'good') AND s.usable AND COALESCE(s.label_source, '') <> 'conflict'"
+    + (f" AND ({SAMPLE_PREDICATE})" if SAMPLE_PREDICATE else "")
+)
 
 # The newest place a file is held on disk, as hopper's prism shows it
 # (store.newestLocation); locations_sample serves it.
@@ -812,7 +847,11 @@ def _corpus(
     caller can report the slices as one pass.
     """
     mark = _marker(conn)
-    where = [LABELED_WHERE]
+    # A local mirror (mirror.py) lists the corpus from its `corpus` table: one narrow
+    # row per labeled sample, with what the rules below read from its report
+    # computed once when the report was copied. No report is read to list.
+    mirror = _is_mirror(conn)
+    where = [MIRROR_LABELED_WHERE if mirror else LABELED_WHERE]
     params: list[Any] = []
     buckets = {"test": (0, TEST_BUCKET_MAX), "dev": (TEST_BUCKET_MAX, DEV_BUCKET_MAX),
                "train": (DEV_BUCKET_MAX, 256)}
@@ -858,40 +897,54 @@ def _corpus(
     # is always read, for _molecule_only and _benign_archive_item.
     if min_score is not None or max_score is not None:
         scores = "all"
+    unscanned = "NOT s.scanned" if mirror else "sc.sample_id IS NULL"
     read = {
         "all": "1 = 1",
-        "bad": "s.label = 'bad' OR sc.sample_id IS NULL",
-        "none": "sc.sample_id IS NULL",
+        "bad": f"s.label = 'bad' OR {unscanned}",
+        "none": unscanned,
     }[scores]
     path = _NEWEST_PATH if with_path or path_substr else "NULL"
-    query = (
-        "SELECT s.id, s.sha256, s.label, s.file_type, sc.sample_id IS NOT NULL,"
-        f" CASE WHEN {read} THEN v.detail END, length(v.detail), {path}"
-        f" FROM {CORPUS_FROM} WHERE {' AND '.join(where)}"
-        + (" ORDER BY s.id" if ordered or limit > 0 else "")
-    )
+    if mirror:
+        query = (
+            f"SELECT s.id, s.sha256, s.label, s.file_type, s.scanned, CASE WHEN {read} THEN 1 END,"
+            f" s.readable, s.stub, s.filler, s.risk, s.detail_bytes, {path}"
+            f" FROM corpus s WHERE {' AND '.join(where)}"
+        )
+    else:
+        query = (
+            "SELECT s.id, s.sha256, s.label, s.file_type, sc.sample_id IS NOT NULL,"
+            f" CASE WHEN {read} THEN v.detail END, length(v.detail), {path}"
+            f" FROM {CORPUS_FROM} WHERE {' AND '.join(where)}"
+        )
+    query += " ORDER BY s.id" if ordered or limit > 0 else ""
     counts = {"rows": 0, "stub": 0, "filler": 0, "unreadable": 0, "score": 0}
     started = time.monotonic()
     try:
         for row in _stream(conn, query, params):
-            row_id, sha256, label, file_type, scanned, detail, size, row_path = row
+            if mirror:
+                (row_id, sha256, label, file_type, scanned, was_read, readable, stub, filler, risk,
+                 size, row_path) = row
+            else:
+                row_id, sha256, label, file_type, scanned, detail, size, row_path = row
+                was_read = detail is not None
+                if was_read:
+                    readable, stub, filler, risk = report_facts(detail)
             digest = bytes(sha256).hex()
             if restrict and not pushdown and partition_of(digest) not in selected:
                 continue
             score = 0
-            if detail is not None:
-                report = decode_report(detail)
-                if report is None:
+            if was_read:
+                if not readable:
                     counts["unreadable"] += 1
                     log.warning("sample %s: atomscan report is not a JSON object, skipping", row_id)
                     continue
-                if not scanned and _molecule_only(report):
+                if not scanned and stub:
                     counts["stub"] += 1
                     continue
-                if label == "bad" and not scanned and _benign_archive_item(report):
+                if label == "bad" and not scanned and filler:
                     counts["filler"] += 1
                     continue
-                score = _risk(report)
+                score = risk
             if (min_score is not None and score < min_score) or (
                 max_score is not None and score > max_score
             ):
@@ -910,6 +963,45 @@ def _corpus(
                 tally[name] = tally.get(name, 0) + count
         else:
             _log_corpus_pass(max_id, file_types, scores, counts, time.monotonic() - started)
+
+
+def corpus_counts(
+    db_path: Path | str, *, max_id: int, file_types: Iterable[str] | None = None, min_score: int | None = None,
+) -> dict[tuple[str, int], int]:
+    """How many rows stream_corpus(scores="none") yields, by (file_type, label).
+
+    A mirror counts them in one query over its corpus table, by the rules the pass
+    applies row by row (see _corpus); any other database counts the pass itself.
+    """
+    if not str(db_path).endswith(MIRROR_SUFFIX):
+        counted: dict[tuple[str, int], int] = {}
+        for row in stream_corpus(db_path, max_id=max_id, file_types=file_types, min_score=min_score,
+                                 scores="none"):
+            counted[(row.file_type, row.label)] = counted.get((row.file_type, row.label), 0) + 1
+        return counted
+    with _connect(db_path) as conn:
+        where, params = [MIRROR_LABELED_WHERE], []
+        if max_id > 0:
+            where.append("s.id <= ?")
+            params.append(int(max_id))
+        if file_types:
+            stored = expand_filetype_aliases(tuple(str(ft) for ft in file_types if str(ft)))
+            if stored:
+                clause, values = _in(conn, "s.file_type", list(stored))
+                where.append(clause)
+                params.extend(values)
+        # A pass reads a report only for unscanned rows, or every row under a score floor.
+        read = "1" if min_score is not None else "NOT s.scanned"
+        where.append(f"NOT (({read}) AND (NOT s.readable OR (NOT s.scanned AND s.stub)"
+                     " OR (s.label = 'bad' AND NOT s.scanned AND s.filler)))")
+        if min_score is not None:
+            where.append(f"(CASE WHEN {read} THEN s.risk ELSE 0 END) >= ?")
+            params.append(int(min_score))
+        query = (
+            "SELECT CASE WHEN s.file_type IS NULL OR s.file_type = '' THEN 'unknown' ELSE s.file_type END,"
+            f" s.label = 'bad', count(*) FROM corpus s WHERE {' AND '.join(where)} GROUP BY 1, 2"
+        )
+        return {(str(ft), int(bad)): int(n) for ft, bad, n in conn.execute(query, params)}
 
 
 def _log_corpus_pass(max_id, file_types, scores, counts, seconds, note=""):
@@ -931,12 +1023,23 @@ CORPUS_PASS_CACHE_ENV = "COLLIMATOR_CORPUS_PASS_CACHE_DIR"
 _PASS_CACHE_DAYS = 3
 
 
+def mirror_revision(db_path: Path | str) -> str | None:
+    """A mirror's build revision (see mirror.py), or None for any other database."""
+    if not str(db_path).endswith(MIRROR_SUFFIX):
+        return None
+    with sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True) as conn:
+        row = conn.execute("SELECT value FROM mirror_meta WHERE key = 'revision'").fetchone()
+    return None if row is None else str(row[0])
+
+
 def _pass_cache_key(db_path: Path | str, arguments: dict[str, Any]) -> str:
+    # A rebuilt mirror of the same pin is a new corpus (labels moved) at the same path.
+    built = mirror_revision(db_path)
     identity = {
         "version": 1,
-        "database": str(db_path),
-        # Any change to how rows are selected or read invalidates every saved pass.
-        "code": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "database": f"mirror {built}" if built else str(db_path),
+        # A change to which rows are selected or what is read of them bumps this.
+        "code": f"corpus v{versions.CORPUS}",
         "arguments": {k: (sorted(v) if isinstance(v, (list, tuple)) else v) for k, v in arguments.items()},
     }
     return hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()[:24]
@@ -1116,7 +1219,9 @@ def _stream_corpus_uncached(
     workers = _corpus_pass_workers()
     # Only the whole-corpus pass is worth splitting: it is the one that scans
     # every labeled row. A pinned pass has a fixed upper id to cut ranges under.
-    if workers > 1 and _is_pg(db_path) and max_id > 0 and limit == 0 and not file_types:
+    # A mirror splits too: one process reads its 66M rows on one core.
+    splits = _is_pg(db_path) or str(db_path).endswith(MIRROR_SUFFIX)
+    if workers > 1 and splits and max_id > 0 and limit == 0 and not file_types:
         yield from _ranged_corpus(db_path, arguments, workers)
         return
     with _connect(db_path, repeatable_read=True) as conn:
@@ -1145,6 +1250,12 @@ def _corpus_range_bounds(conn: Any, max_id: int, ranges: int) -> list[int]:
     ``max_id`` whatever they are, so they need not come from the pass's snapshot.
     """
     fractions = [i / ranges for i in range(1, ranges)]
+    if not _pg_conn(conn):
+        # A mirror: about one labeled id in 1,024, read in seconds, places the cuts.
+        sample = [int(i) for (i,) in conn.execute(
+            "SELECT id FROM corpus WHERE (id & 1023) = 0 AND id <= ? ORDER BY id", (int(max_id),))]
+        cuts = sorted({sample[int(f * len(sample))] for f in fractions if sample} - {0, int(max_id)})
+        return [0, *(c for c in cuts if 0 < c < max_id), int(max_id)]
     row = conn.execute(
         "SELECT percentile_disc(%s::float8[]) WITHIN GROUP (ORDER BY id) FROM samples"
         " WHERE label IN ('bad', 'good') AND id <= %s",
@@ -1173,8 +1284,9 @@ def _ranged_corpus(db_path: Path | str, arguments: dict[str, Any], workers: int)
     max_id = int(arguments["max_id"])
     with _connect(db_path, repeatable_read=True) as owner:
         # The owner keeps the snapshot importable until the last range has it.
-        snapshot = os.environ.get("COLLIMATOR_PG_SNAPSHOT", "")
-        if not snapshot:
+        # A mirror never changes: its ranges need none.
+        snapshot = os.environ.get("COLLIMATOR_PG_SNAPSHOT", "") if _is_pg(db_path) else ""
+        if not snapshot and _is_pg(db_path):
             snapshot = owner.execute("SELECT pg_export_snapshot()").fetchone()[0]
         bounds = _corpus_range_bounds(owner, max_id, workers * _CORPUS_PASS_RANGES_PER_WORKER)
         tasks = iter([(str(db_path), snapshot, arguments, pair) for pair in itertools.pairwise(bounds)])
@@ -1272,21 +1384,24 @@ def _members(conn: Any, roots: list[int]) -> dict[int, list[tuple[int, int, int,
 
 
 # A file as a report entry needs it: sha256, file type, size, report or None.
-_FileRow = tuple[str, str, int, dict[str, Any] | None]
+# (sha256 hex, file type, size, report): the report decoded, or as stored (zstd
+# JSON bytes) when read for an extractor that decodes it itself.
+_FileRow = tuple[str, str, int, dict[str, Any] | bytes | None]
 
 
-def _file_rows(conn: Any, ids: Iterable[int]) -> dict[int, _FileRow]:
-    """Each file's _FileRow."""
+def _file_rows(conn: Any, ids: Iterable[int], stored: bool | str = False) -> dict[int, _FileRow]:
+    """Each file's _FileRow (with no report, as stored=PLACEMENT asks)."""
     out: dict[int, _FileRow] = {}
+    report_column = "NULL" if stored == PLACEMENT else "v.detail"
     for chunk in _chunks(sorted(ids), _PG_CHUNK if _pg_conn(conn) else _SQLITE_CHUNK):
         clause, params = _in(conn, "s.id", chunk)
         query = (
-            "SELECT s.id, s.sha256, s.file_type, s.size_bytes, v.detail FROM samples s"
+            f"SELECT s.id, s.sha256, s.file_type, s.size_bytes, {report_column} FROM samples s"
             f" LEFT JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = {ATOMSCAN}"
             f" WHERE {clause}"
         )
         for row_id, sha256, file_type, size, detail in _execute(conn, query, params):
-            report = decode_report(detail)
+            report = (None if detail is None else bytes(detail)) if stored else decode_report(detail)
             out[int(row_id)] = (bytes(sha256).hex(), file_type or "", int(size or 0), report)
     return out
 
@@ -1314,6 +1429,13 @@ def _newest_locations(conn: Any, ids: list[int]) -> dict[int, tuple[str, str]]:
 # the schema without walking up contents; on legacy's member rows (python_bytecode,
 # json, jar, elf) depth 1 scores within a few points of the true depth.
 MEMBER_DEPTH = 1
+# The key of a stored (undecoded) report in an entry _reports(stored=True) builds,
+# and of the file's sample id there.
+STORED_REPORT = "stored_report"
+STORED_SAMPLE = "stored_sample"
+# ``stored=PLACEMENT``: entries as stored=True builds them, without the reports
+# (STORED_REPORT None), for an extractor that reads a document store instead.
+PLACEMENT = "placement"
 
 
 def _scanned(conn: Any, ids: list[int]) -> set[int]:
@@ -1329,6 +1451,7 @@ def _reports(
     conn: Any, ids: list[int], evaluation_labels: dict[int, int] | None = None,
     *, cache: dict[int, tuple[Any, ...]] | None = None,
     plan: tuple[set[int], dict[int, list[tuple[int, int, int, str]]]] | None = None,
+    stored: bool | str = False,
 ) -> dict[int, dict[str, Any]]:
     """Rebuild the multi-file report each sample trains on.
 
@@ -1350,21 +1473,31 @@ def _reports(
     ``cache`` holds decoded files by id between calls in one snapshot, so a
     member that several archives list is read and decoded once. ``plan`` is the
     ``(scanned ids, member tree)`` already read from this snapshot for these ids.
+
+    ``stored`` leaves every report as hopper stores it: each entry holds its
+    placement and ``STORED_REPORT`` (the zstd bytes, b"" for none), for an
+    extractor that decodes reports itself (rust_extract). Nothing is decoded,
+    so the item has no formula or score, and a root that does not decode is
+    kept for that extractor to refuse. It cannot digest evaluation versions.
+    ``stored=PLACEMENT`` reads no report at all: each entry's STORED_REPORT is
+    None, for an extractor that reads the files' documents by STORED_SAMPLE.
     """
+    if stored and evaluation_labels:
+        raise ValueError("evaluation versions digest decoded reports; fetch them decoded")
     roots: dict[int, tuple[Any, Any]] = {}  # id -> (xmin, report digest)
     files: dict[int, _FileRow] = cache if cache is not None else {}
     for chunk in _chunks(sorted(set(ids)), _PG_CHUNK if _pg_conn(conn) else _SQLITE_CHUNK):
         clause, params = _in(conn, "s.id", chunk)
         query = (
-            "SELECT s.id, s.sha256, s.file_type, s.size_bytes, v.detail,"
+            f"SELECT s.id, s.sha256, s.file_type, s.size_bytes, {'NULL' if stored == PLACEMENT else 'v.detail'},"
             f" {_xmin(conn)}, v.digest"
             f" FROM samples s JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = {ATOMSCAN}"
             f" WHERE v.detail IS NOT NULL AND {clause}"
         )
         for row_id, sha256, file_type, size, detail, xmin, digest in _execute(conn, query, params):
             rid = int(row_id)
-            report = decode_report(detail)
-            if report is None:
+            report = (None if detail is None else bytes(detail)) if stored else decode_report(detail)
+            if report is None and stored != PLACEMENT:
                 log.warning("sample %d: atomscan report is not a JSON object, skipping", rid)
                 continue
             files[rid] = (bytes(sha256).hex(), file_type or "", int(size or 0), report)
@@ -1377,7 +1510,7 @@ def _reports(
         tree = {rid: plan[1][rid] for rid in roots if rid in scanned}
     tree.update({rid: [(rid, -1, 0, "")] for rid in roots if rid not in scanned})
     listed = {fid for entries in tree.values() for fid, _p, _d, _r in entries}
-    files.update(_file_rows(conn, listed - files.keys()))
+    files.update(_file_rows(conn, listed - files.keys(), stored))
     places = _newest_locations(conn, list(roots))
 
     result: dict[int, dict[str, Any]] = {}
@@ -1387,7 +1520,9 @@ def _reports(
         paths: list[str] = []
         for index, (fid, parent, depth, rel) in enumerate(tree[rid]):
             sha256, file_type, size, report = files.get(fid, ("", "", 0, None))
-            entry = dict(report or {})
+            # A stored entry names its file, for an extractor that reads a document store.
+            entry = ({STORED_REPORT: None if stored == PLACEMENT else report or b"", STORED_SAMPLE: fid}
+                     if stored else dict(report or {}))
             entry.update(id=index, depth=depth, sha=sha256, type=file_type, size=size)
             if parent < 0:
                 entry["path"] = path.rsplit("/", 1)[-1]
@@ -1398,6 +1533,9 @@ def _reports(
                 entry["path"] = f"{paths[parent]}!!{rel}"
             paths.append(entry["path"])
             entries.append(entry)
+        if stored:
+            result[rid] = {"cleave_result": {"files": entries}, "mtime": mtime, "cluster_id": 0}
+            continue
         root = entries[0]
         formula = _molecule(root)
         item: dict[str, Any] = {
@@ -1416,6 +1554,33 @@ def _reports(
             item["evaluation_digest"] = evaluation_row_digest(version)
         result[rid] = item
     return result
+
+
+def decode_stored(item: dict[str, Any]) -> dict[str, Any] | None:
+    """An item _reports(stored=True) built, as _reports builds it decoded; None if its report does not decode.
+
+    For a row an extractor of stored reports refused: no second fetch.
+    """
+    entries = []
+    for stored in item["cleave_result"]["files"]:
+        placement = {k: v for k, v in stored.items() if k not in (STORED_REPORT, STORED_SAMPLE)}
+        raw = stored[STORED_REPORT]
+        if raw is None:
+            raise ValueError("fetched without its reports (stored=PLACEMENT): fetch them to decode")
+        report = decode_report(raw) if raw else None
+        if report is None and not entries and raw:
+            return None  # _reports skips a sample whose own report does not decode
+        entries.append({**(report or {}), **placement})
+    root = entries[0]
+    formula = _molecule(root)
+    return {
+        "cleave_result": {"files": entries},
+        "formula": formula,
+        "elements": formula.translate(_SUBSCRIPTS),
+        "score": _risk(root),
+        "mtime": item["mtime"],
+        "cluster_id": item["cluster_id"],
+    }
 
 
 @timed('db.fetch_and_decode')
@@ -1497,12 +1662,12 @@ def _trim_member_cache(cache: dict[int, _FileRow], limit: int) -> None:
 
 
 def _report_batches(
-    conn: Any, ids: list[int], evaluation_labels: dict[int, int] | None = None,
+    conn: Any, ids: list[int], evaluation_labels: dict[int, int] | None = None, stored: bool | str = False,
 ) -> Iterator[tuple[list[int], dict[int, dict[str, Any]]]]:
     limit = _fetch_file_limit()
     cache: dict[int, _FileRow] = {}
     for group, plan in _fetch_groups(conn, ids, limit):
-        reports = _reports(conn, group, evaluation_labels, cache=cache, plan=plan)
+        reports = _reports(conn, group, evaluation_labels, cache=cache, plan=plan, stored=stored)
         _trim_member_cache(cache, limit)
         yield group, reports
         del reports
@@ -1511,7 +1676,7 @@ def _report_batches(
 def iter_cleave_result_batches(
     dsn: Path | str, ids: list[int], *, evaluation_labels: dict[int, int] | None = None,
     stats: dict[str, int] | None = None, ordered: bool = False,
-    release_connection: bool = False,
+    release_connection: bool = False, stored: bool | str = False,
 ) -> Iterator[tuple[list[int], dict[int, dict[str, Any]]]]:
     """Yield bounded ``(row_ids, reports_map)`` chunks.
 
@@ -1524,6 +1689,9 @@ def iter_cleave_result_batches(
     chunk is yielded so workers do not hold idle-in-transaction Postgres slots
     during CPU-bound feature extraction (each chunk still runs inside its own
     repeatable-read transaction).
+
+    ``stored`` leaves each report compressed, for an extractor that decodes it
+    itself, or (PLACEMENT) reads none, for one that reads documents; see _reports.
     """
     pending = list(dict.fromkeys(ids)) if ordered else sorted(set(ids))
     if not pending:
@@ -1532,7 +1700,7 @@ def iter_cleave_result_batches(
     stats.update(rows=0, files=0)
     if not release_connection:
         with _connect(dsn, repeatable_read=True) as conn:
-            for group, result in _report_batches(conn, pending, evaluation_labels):
+            for group, result in _report_batches(conn, pending, evaluation_labels, stored):
                 stats["rows"] += len(result)
                 stats["files"] += sum(len(item["cleave_result"]["files"]) for item in result.values())
                 yield group, result
@@ -1546,7 +1714,8 @@ def iter_cleave_result_batches(
         if not planned:
             return
         first_group, first_plan = planned[0]
-        first_result = _reports(conn, first_group, evaluation_labels, cache=cache, plan=first_plan)
+        first_result = _reports(conn, first_group, evaluation_labels, cache=cache, plan=first_plan,
+                                stored=stored)
     _trim_member_cache(cache, limit)
     stats["rows"] += len(first_result)
     stats["files"] += sum(len(item["cleave_result"]["files"]) for item in first_result.values())
@@ -1554,7 +1723,7 @@ def iter_cleave_result_batches(
     del first_result
     for group, plan in planned[1:]:
         with _connect(dsn, repeatable_read=True) as conn:
-            result = _reports(conn, group, evaluation_labels, cache=cache, plan=plan)
+            result = _reports(conn, group, evaluation_labels, cache=cache, plan=plan, stored=stored)
         _trim_member_cache(cache, limit)
         stats["rows"] += len(result)
         stats["files"] += sum(len(item["cleave_result"]["files"]) for item in result.values())
