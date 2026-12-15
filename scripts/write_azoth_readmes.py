@@ -37,24 +37,24 @@ DEFAULT_RECALL_LEVEL = DEFAULT_SEVERITY_LEVEL
 # Pretty-printed labels for the default operating point. Used in headers,
 # prose, and chart annotations so a future DEFAULT_SEVERITY_LEVEL flip
 # updates every README mention with no further edits.
-#   _DEFAULT_LEVEL_LABEL  →  "L4"
-#   _DEFAULT_LEVEL_PHRASE →  "L4 (one FP plus an estimated additional 3 FP/100M)"
-_DEFAULT_LEVEL_LABEL = f"L{DEFAULT_SEVERITY_LEVEL}"
+#   _DEFAULT_LEVEL_LABEL  →  "FPR4"
+#   _DEFAULT_LEVEL_PHRASE →  "FPR4 (one FP plus an estimated additional 3 FP/100M)"
+_DEFAULT_LEVEL_LABEL = f"FPR{DEFAULT_SEVERITY_LEVEL}"
 _DEFAULT_LEVEL_PHRASE = (
     f"{_DEFAULT_LEVEL_LABEL} (one FP plus an estimated additional "
     f"{DEFAULT_SEVERITY_LEVEL - 1:g} FP/100M)"
-    if DEFAULT_SEVERITY_LEVEL > 0 else "L0 (zero observed calibration FPs)"
+    if DEFAULT_SEVERITY_LEVEL > 0 else "FPR0 (zero observed calibration FPs)"
 )
 _LEVEL_CONTRACT_NOTE = (
-    "Level labels use the [shared pool-adjusted FP allowance]"
+    "False-positive-rate levels use the [shared pool-adjusted FP allowance]"
     "(https://github.com/atomdrift-project/collimator/blob/main/LEVELS.md): "
-    "L0 allows zero observed calibration FPs; L1 allows one; L25 adds an "
+    "FPR0 allows zero observed calibration FPs; FPR1 allows one; FPR25 adds an "
     "estimated 24 FP/100M beyond the initial FP."
 )
 # Full span of severity levels litmus can report, derived from the deploy
 # grid so the README prose tracks the grid instead of hardcoding an
-# endpoint (the grid runs from the strictest L0 to the loosest tail level).
-_LEVEL_RANGE_LABEL = f"L{RECALL_CURVE_LEVELS[0]}..L{RECALL_CURVE_LEVELS[-1]}"
+# endpoint (the grid runs from the strictest FPR0 to the loosest tail level).
+_LEVEL_RANGE_LABEL = f"FPR{RECALL_CURVE_LEVELS[0]}..FPR{RECALL_CURVE_LEVELS[-1]}"
 
 
 def _chart_levels() -> tuple[int, ...]:
@@ -189,7 +189,7 @@ def _render_recall_svg(
         f'<svg xmlns="http://www.w3.org/2000/svg" '
         f'viewBox="0 0 {width} {height}" width="{width}" height="{height}" '
         f'preserveAspectRatio="xMidYMid meet" '
-        f'role="img" aria-label="{_svg_escape(title) or "Recall by FP level"}">'
+        f'role="img" aria-label="{_svg_escape(title) or "Recall by false-positive-rate level"}">'
     )
     # Internal stylesheet — keeps the SVG self-contained when served as an
     # image (no external CSS dependency) and lets us tune the look in one
@@ -266,13 +266,13 @@ def _render_recall_svg(
         )
         parts.append(
             f'<text class="x-label" x="{x:.1f}" y="{margin_top + plot_h + 18}" '
-            f'text-anchor="middle">L{lvl}</text>'
+            f'text-anchor="middle">{lvl}</text>'
         )
     # X-axis title.
     parts.append(
         f'<text class="axis-title" x="{margin_left + plot_w / 2:.1f}" '
         f'y="{height - 16}" text-anchor="middle">'
-        f'Severity level (pool-adjusted)</text>'
+        f'False-positive-rate level (pool-adjusted)</text>'
     )
     # Curves.
     for name, points in plotted.items():
@@ -351,7 +351,7 @@ def _write_recall_chart(
     out_path = out_dir / filename
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(svg, encoding="utf-8")
-    alt = _svg_escape(alt_text or title or "Recall by FP level")
+    alt = _svg_escape(alt_text or title or "Recall by false-positive-rate level")
     return f'<img src="{filename}" alt="{alt}" height="{img_height}" />'
 
 
@@ -1232,17 +1232,17 @@ def _write_route(root: Path, path: Path) -> None:
             path,
             "recall_curve.svg",
             curves,
-            title=f"{name}: recall by FP level",
-            alt_text=f"{name}: recall by FP level (pool-adjusted)",
+            title=f"{name}: recall by false-positive-rate level",
+            alt_text=f"{name}: recall by false-positive-rate level (pool-adjusted)",
         )
         if img_tag:
             lines.extend([
-                "## Recall by FP level (pool-adjusted)",
+                "## Recall by false-positive-rate level (pool-adjusted)",
                 "",
                 img_tag,
                 "",
-                "Each curve plots recall at the route's pool-adjusted FP level. "
-                "L0 allows zero observed calibration FPs; positive L allows "
+                "Each curve plots recall at the route's pool-adjusted false-positive-rate level. "
+                "FPR0 allows zero observed calibration FPs; FPR*L*, for positive *L*, allows "
                 "`1 + (L - 1) * N / 100_000_000` for N benigns. See the "
                 "[shared level definition](https://github.com/atomdrift-project/collimator/blob/main/LEVELS.md). "
                 "The vertical dashed line marks the "
@@ -1380,7 +1380,7 @@ def _operating_recall_field() -> str:
 
 def _fpr_phrase(level: int, per: int) -> str:
     target = f"{level:,}" if level else "0.5"
-    return f"FPR {level} (targeting {target} false positives per {per:,} benign files)"
+    return f"FPR{level} (targeting {target} false positives per {per:,} benign files)"
 
 
 def _use_ladder_labels(ladder: dict[str, Any], metrics: dict[str, Any]) -> None:
@@ -1390,11 +1390,11 @@ def _use_ladder_labels(ladder: dict[str, Any], metrics: dict[str, Any]) -> None:
     _DEPLOYED_DEFAULT_PHRASE = _fpr_phrase(default, per)
     if metrics.get("decision_rule") == "served_curve":
         DEFAULT_RECALL_LEVEL = int(metrics["operating_level"])
-        _DEFAULT_LEVEL_LABEL = f"FPR {DEFAULT_RECALL_LEVEL}"
+        _DEFAULT_LEVEL_LABEL = f"FPR{DEFAULT_RECALL_LEVEL}"
         _DEFAULT_LEVEL_PHRASE = _fpr_phrase(DEFAULT_RECALL_LEVEL, per)
     else:
         DEFAULT_RECALL_LEVEL = DEFAULT_SEVERITY_LEVEL
-        _DEFAULT_LEVEL_LABEL = f"legacy L{DEFAULT_SEVERITY_LEVEL}"
+        _DEFAULT_LEVEL_LABEL = f"legacy FPR{DEFAULT_SEVERITY_LEVEL}"
         _DEFAULT_LEVEL_PHRASE = f"{_DEFAULT_LEVEL_LABEL} (pre-curve metric)"
 
 
@@ -1444,7 +1444,8 @@ def _ladder_section(
         "decision alone (rule-based escalation in Scan is not included); an archive is flagged when any member "
         "is, so packages with many files are flagged more often than one file.",
         "",
-        f"| Level | Target per {per // 1_000_000}M | Dev fit | Dev raw (events) | Basis | Test per "
+        f"| False-positive-rate level | Target per {per // 1_000_000}M | Dev fit | Dev raw "
+        "(events) | Basis | Test per "
         f"{per // 1_000_000}M, covered types | Test coverage | Uncovered rate to reach target | Test FP | Test per {per // 1_000_000}M, corpus mix "
         "(95% interval) | Test recall |",
         "|---|---|---|---|---|---|---|---|---|---|---|",
@@ -1476,7 +1477,7 @@ def _ladder_section(
             headroom = ("already over" if contribution > target_rate else
                         f"{(target_rate - contribution) / (1 - covered):,.2f}")
         lines.append(
-            f"| L{level} | {target} | {float(rung.get('rate') or 0):,.1f} | {_raw_cell(rung)} | "
+            f"| FPR{level} | {target} | {float(rung.get('rate') or 0):,.1f} | {_raw_cell(rung)} | "
             f"{rung.get('basis')} | {weighted_cell} | {covered:.1%} | {headroom} | {fp:,} | "
             f"{per * fp / benign:,.0f} ({per * lo / benign:,.0f}-{per * hi / benign:,.0f}) | "
             f"{_pct(tp / malware if malware else None)} |")
@@ -1636,7 +1637,7 @@ def _summarize_fpr_row(
 
 
 def _write_levels_doc(root: Path) -> bool:
-    """Write LEVELS.md detailing the 0-9 preset levels and exact FPR reference.
+    """Write LEVELS.md: the S0-S9 sensitivity levels and the false-positive-rate level reference.
 
     Returns True when LEVELS.md is written (served-curve bundles), False for
     legacy pre-curve bundles.
@@ -1691,7 +1692,7 @@ def _write_levels_doc(root: Path) -> bool:
         if covered > 0:
             test_covered_shares.append(covered)
         is_default = preset == ladder_mod.PRESET_DEFAULT_LEVEL
-        level_cell = f"**L{preset} (default)**" if is_default else f"L{preset}"
+        level_cell = f"**S{preset} (default)**" if is_default else f"S{preset}"
         cli_cell = (
             f"`-{preset}` / `level={preset}` (or omit)"
             if is_default else f"`-{preset}` / `level={preset}`"
@@ -1720,7 +1721,7 @@ def _write_levels_doc(root: Path) -> bool:
         fpr_label = f"**{fpr:,}**" if fpr == default_fpr else f"{fpr:,}"
         target_cell = "0.5" if fpr == 0 else f"{fpr:,}"
         levels_here = preset_at.get(fpr, [])
-        preset_cell = " = ".join(f"**L{p}**" if p == ladder_mod.PRESET_DEFAULT_LEVEL else f"L{p}"
+        preset_cell = " = ".join(f"**S{p}**" if p == ladder_mod.PRESET_DEFAULT_LEVEL else f"S{p}"
                                  for p in levels_here) or ""
         counts = counts_by_fpr.get(fpr)
         if counts is not None and int(counts["fp"]) < FEW_EVENTS:
@@ -1734,39 +1735,49 @@ def _write_levels_doc(root: Path) -> bool:
     default_target_text = "0.5" if default_fpr == 0 else f"{default_fpr:,}"
 
     lines = [
-        "# Levels and False-Positive Budgets",
+        "# Sensitivity and false-positive-rate levels",
         "",
         "Azoth exposes two ways to pick an operating point:",
         "",
-        f"- **Level (`L0`–`L9`):** relative gzip-style presets (`scan -0`..`-9`, API `level=0..9`) "
-        f"scaled around this bundle's recommended default, **L5** (`FPR {default_fpr:,}`, targeting "
-        f"{default_target_text} false positives per {per:,} benign files). Each step halves or doubles "
-        "the budget (`default_fpr * 2^(level - 5)`, floored at 1 when positive, capped at "
-        f"`{int(ladder_mod.WIRE_MAX_LEVEL):,}`); use `--fpr 0` for the fitted 0.5 per 100M cut.",
-        f"- **FPR (`--fpr N` / `fpr=N`):** an exact false-positive budget (`0`–`{int(ladder_mod.WIRE_MAX_LEVEL):,}`, "
-        f"calibrated continuously up to `FPR {max_fpr:,}` on this bundle), expressed as false positives "
-        f"per **{per_m}M benign files**.",
+        "- **Sensitivity level (`S0`–`S9`):** gzip-style levels (`scan -0`..`-9`, API "
+        "`level=0..9`) "
+        f"relative to this bundle's recommended default, **S5** (`FPR{default_fpr}`, targeting "
+        f"{default_target_text} false positives per {per:,} benign files). Each level up doubles "
+        "the "
+        "false-positive-rate level and each level down halves it (`default_fpr * 2^(level - 5)`, "
+        "floored "
+        f"at 1 when positive, capped at `{int(ladder_mod.WIRE_MAX_LEVEL):,}`); use `--fpr 0` for "
+        "the "
+        "fitted 0.5 per 100M cut.",
+        "- **False-positive-rate level "
+        f"(`FPR0`–`FPR{int(ladder_mod.WIRE_MAX_LEVEL)}`; `--fpr N` / `fpr=N`):** "
+        f"`N` false positives per **{per_m}M benign files**, calibrated continuously up to "
+        f"`FPR{max_fpr}` on this bundle.",
         "",
-        f"## Preset levels (L0–L9)",
+        "## Sensitivity levels (S0–S9)",
         "",
         f"Locked test partition: {_int(n_eval)} rows ({_int(malware)} malware, {_int(benign)} benign). "
-        "Lower levels are stricter; higher levels are looser.",
+        "Higher sensitivity levels flag more files, malware and benign alike.",
         "",
-        f"| Level | CLI / API | Effective FPR (per {per_m}M) | Test recall | "
+        f"| Sensitivity level | CLI / API | False-positive-rate level (per {per_m}M) | Test recall "
+        "| "
         f"Test FP / {per_m}M (covered pop) | Test FP / {per_m}M (corpus mix, 95% CI) | Test FP |",
         "|---|---|---|---|---|---|---|",
         *preset_rows,
         "",
-        "## Recall by FPR (`--fpr N`)",
+        "## Recall by false-positive-rate level (`--fpr N`)",
         "",
         "The underlying calibration curve is continuous: any integer `--fpr` between `0` and "
-        f"`{int(ladder_mod.WIRE_MAX_LEVEL):,}` is accepted (above `FPR {max_fpr:,}` no additional "
-        "model firings occur). Each row is measured on the locked test partition at exactly that FPR: a "
-        "fixed set of round budgets, the same in every release, plus wherever this bundle's presets land "
-        f"(named in the Level column). Rows with fewer than {FEW_EVENTS} test false positives are marked "
+        f"`{int(ladder_mod.WIRE_MAX_LEVEL):,}` is accepted (above `FPR{max_fpr}` no additional "
+        "model firings occur). Each row is measured on the locked test partition at exactly that "
+        "false-positive-rate level: a fixed set of round levels, the same in every release, plus "
+        "wherever "
+        "this bundle's sensitivity levels land (named in the Sensitivity level column). Rows with "
+        f"fewer than {FEW_EVENTS} test false positives are marked "
         "*few events*: their rate is mostly interval.",
         "",
-        f"| FPR | Level | CLI / API | Target / {per_m}M | Test recall | "
+        f"| False-positive-rate level | Sensitivity level | CLI / API | Target / {per_m}M | Test "
+        "recall | "
         f"Test FP / {per_m}M (covered pop) | Test FP / {per_m}M (corpus mix, 95% CI) | Test FP |",
         "|---|---|---|---|---|---|---|---|",
         *ref_rows,
@@ -1779,7 +1790,8 @@ def _write_levels_doc(root: Path) -> bool:
         f"- **Covered population vs. corpus mix:** the population-weighted test rate covers "
         f"{test_cov:.1%} of the benign population (dev coverage: {coverage:.1%}); the corpus-mix rate is "
         "the plain count on the locked test partition, whose file-type mix differs from the population.",
-        "- **Calibration target, not a guarantee:** an FPR budget is fit on held-out dev data. Rows marked "
+        "- **Calibration target, not a guarantee:** a false-positive-rate level is fit on "
+        "held-out dev data. Rows marked "
         "*few events* rest on too few test false positives to confirm a rate directly.",
         "- See [README.md](README.md) for per-filetype performance and bundle layout.",
     ]
@@ -1841,18 +1853,22 @@ def _operating_points_summary(
         obs_parts.append(f"{weighted_str}/{per_m}M observed across covered file types")
     obs = f" ({', '.join(obs_parts)} on locked test)" if obs_parts else ""
     if default_fpr > 0:
-        rec = f"We recommend **{default_fpr:,}/{per_m}M** (**L5**) as the default false-positive rate{obs}."
+        rec = (f"We recommend **FPR{default_fpr}** (**S5**) as the default "
+               f"false-positive-rate level{obs}.")
     else:
-        rec = f"We recommend **FPR 0** (**L5**, targeting 0.5/{per_m}M) as the default{obs}."
+        rec = f"We recommend **FPR0** (**S5**, targeting 0.5/{per_m}M) as the default{obs}."
 
     return [
         "## Operating points",
         "",
         f"{lead} {rec}",
         "",
-        "Select an operating point with a relative preset (`-0`..`-9` / `level=0..9`, default `-5`) "
-        f"or an exact budget (`--fpr N` / `fpr=N`, per {per_m}M benign files). "
-        "For the full `L0`–`L9` table, `--fpr` reference, and calibration diagnostics, see [LEVELS.md](LEVELS.md).",
+        "Select an operating point with a sensitivity level (`-0`..`-9` / `level=0..9`, default "
+        "`-5`) "
+        f"or a false-positive-rate level (`--fpr N` / `fpr=N`, per {per_m}M benign files). "
+        "For the full `S0`–`S9` table, the false-positive-rate reference, and calibration "
+        "diagnostics, "
+        "see [LEVELS.md](LEVELS.md).",
         "",
     ]
 
@@ -1906,7 +1922,8 @@ def _write_bundle(root: Path) -> None:
             if is_curve else [
                 "## Operating points",
                 "",
-                f"Output is `benign` or `hostile` at severity level {_LEVEL_RANGE_LABEL}; "
+                "Output is `benign` or `hostile` at false-positive-rate level "
+                f"{_LEVEL_RANGE_LABEL}; "
                 f"default is {_DEPLOYED_DEFAULT_PHRASE}. Lower levels tighten the operating "
                 "point; higher levels loosen it. See the "
                 "[shared level definition](https://github.com/atomdrift-project/collimator/blob/main/LEVELS.md).",
@@ -1930,7 +1947,7 @@ def _write_bundle(root: Path) -> None:
         "## Per-filetype performance",
         "",
         f"Frozen routing policies on locked test at **{_DEFAULT_LEVEL_LABEL}**"
-        + (" (L5 default)" if is_curve else "")
+        + (" (S5, the default)" if is_curve else "")
         + f". PR AUC and ROC AUC rank {'served curve coordinates' if is_curve else 'signed policy margins'}. "
         "Lists filetypes with ≥25 malware and ≥25 benign on test (or ≥100 each overall), "
         "excluding pure archive wrappers, `data`, and `unknown`. An ensemble can trail a "
@@ -1955,7 +1972,9 @@ def _write_bundle(root: Path) -> None:
         "",
         *(
             [
-                "- FPR budgets are dev calibration targets, not guaranteed production rates, and reflect model decisions alone (excluding Scan's rule-based traits).",
+                "- False-positive-rate levels are dev calibration targets, not guaranteed "
+                "production rates, and reflect model decisions alone (excluding Scan's rule-based "
+                "traits).",
             ]
             if is_curve else [
                 "- The level is a pool-adjusted calibration target. Interpolation or extrapolation does not guarantee the future FP rate; more representative benign data improves rate estimation.",
@@ -1989,14 +2008,19 @@ def _write_ensemble_card(root: Path) -> None:
     levels = [
         "## False-positive rates",
         "",
-        "Scan compares a file's first firing marker on the served curve with the requested FPR. "
-        "The budget targets false positives per 100 million benign files. FPR 0 targets 0.5 per 100 million.",
+        "Scan compares the false-positive-rate level at which a file first fires on the served "
+        "curve with "
+        "the requested false-positive-rate level, which targets that many false positives per 100 "
+        "million "
+        "benign files. FPR0 targets 0.5 per 100 million.",
         "",
-        f"Default: {_DEPLOYED_DEFAULT_PHRASE}. See [LEVELS.md](LEVELS.md) for preset levels, exact FPR reference, and calibration diagnostics.",
+        f"Default: {_DEPLOYED_DEFAULT_PHRASE}. See [LEVELS.md](LEVELS.md) for sensitivity levels, "
+        "the false-positive-rate reference, and calibration diagnostics.",
     ] if curve else [
-        f"## Severity levels ({_LEVEL_RANGE_LABEL})",
+        f"## False-positive-rate levels ({_LEVEL_RANGE_LABEL})",
         "",
-        "For N benign files, L0 allows zero observed calibration FPs; positive L has a continuous "
+        "For N benign files, FPR0 allows zero observed calibration FPs; FPR*L*, for positive *L*, "
+        "has a continuous "
         "allowance `1 + (L - 1) * N / 100_000_000`, rounded down. Scan reads per-level thresholds "
         "from `route_policies.json` and assigns severity per file.",
         "",
@@ -2106,7 +2130,7 @@ def _write_generalist_card(root: Path) -> None:
         f"({_int(n_features)} features)",
         "- Split: 75% train / 12.5% dev / 12.5% test, "
         "SHA256-deterministic. The model is fit on train. Calibrators "
-        "and L0..L20 thresholds are fit on dev. The numbers above "
+        "and FPR0..FPR20 thresholds are fit on dev. The numbers above "
         "come from test.",
         "",
         "## Training-time evaluation",

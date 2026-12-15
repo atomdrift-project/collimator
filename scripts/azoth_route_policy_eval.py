@@ -348,7 +348,7 @@ def _write_markdown(path: Path, payload: dict[str, Any]) -> None:
     for lvl, sev in levels:
         lines.extend([
             "",
-            f"## Deployed OR-rule at L{lvl} {sev}",
+            f"## Deployed OR-rule at FPR{lvl} {sev}",
             "",
             "Per filetype, the OR-rule operating point and the gap to the "
             "best single route's recall at the SAME FP count.",

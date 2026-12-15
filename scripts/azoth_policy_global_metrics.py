@@ -226,10 +226,10 @@ def _write_markdown(path: Path, payload: dict[str, Any]) -> None:
             )
     deployed = next(item["hostile"] for item in payload["levels"]
                     if int(item["level"]) == payload["operating_level"])
-    lines.extend(["", f"At L{payload['operating_level']}, the one-sided 95% upper "
+    lines.extend(["", f"At FPR{payload['operating_level']}, the one-sided 95% upper "
                   f"bound is {deployed['fp_upper_95_per_100M']} FP/100M (informational)."])
     lines.extend(["", "## Routes exceeding their allowance", "",
-                  "| L | Route | Benign | FP | Allowance | Effective gate allowance |",
+                  "| FPR | Route | Benign | FP | Allowance | Effective gate allowance |",
                   "| ---: | --- | ---: | ---: | ---: | ---: |"])
     for item in payload["levels"]:
         for route in item["hostile"]["exceeded_routes"]:

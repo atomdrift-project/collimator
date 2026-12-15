@@ -1687,10 +1687,10 @@ def _write_markdown(path: Path, payload: dict[str, Any]) -> None:
         lines.extend(
             [
                 "",
-                f"## L{level_no} {severity.title()}",
+                f"## FPR{level_no} {severity.title()}",
                 "",
-                "Levels use the [shared pool-adjusted allowance](https://github.com/atomdrift-project/collimator/blob/main/LEVELS.md): "
-                "L0 allows zero observed calibration FPs; positive L allows "
+                "False-positive-rate levels use the [shared pool-adjusted allowance](https://github.com/atomdrift-project/collimator/blob/main/LEVELS.md): "
+                "FPR0 allows zero observed calibration FPs; FPR*L*, for positive *L*, allows "
                 "`1 + (L - 1) * N / 100_000_000` for N benigns. "
                 "Rows marked † have limited calibration resolution; the marker "
                 "does not mean zero observed FPs. FP/100M is the observed rate "

@@ -391,7 +391,7 @@ def _write_slice_markdown(path: Path, config: dict[str, Any], rows: list[dict[st
         lines.extend(
             [
                 "",
-                f"## L{level_no} {severity.title()}",
+                f"## FPR{level_no} {severity.title()}",
                 "",
                 "| Scope | Rows | Malware | Benign | Recall | FPR | FP/100M | Precision | F1 | Accuracy | Routes |",
                 "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
@@ -537,7 +537,7 @@ def _write_markdown(
         lines.extend(
             [
                 "",
-                f"## L{level_no} {severity.title()}",
+                f"## FPR{level_no} {severity.title()}",
                 "",
                 "| Route | Sel | Rows | Alone TP/FP | After general +TP/+FP | Final +TP/+FP | Threshold |",
                 "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",

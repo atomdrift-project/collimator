@@ -63,10 +63,11 @@ def test_ladder_readme_shows_default_and_uncovered_population_headroom(tmp_path,
     output = "\n".join(readmes._ladder_section(tmp_path, ladder, eval_data))
     # Only 60% of the population is measurable on both dev and test. Two
     # hits per million there contribute 120/100M to the population total.
-    assert "| L333 | 333 | 333.0 | (0) | measured | 200.00 | 60.0% | 532.50 | 2 |" in output
+    assert "| FPR333 | 333 | 333.0 | (0) | measured | 200.00 | 60.0% | 532.50 | 2 |" in output
     assert "80.0% of it is measurable on dev" in output
     ladder.update(default_level=0, rungs=[])
-    assert "FPR 0 (targeting 0.5 false positives" in "\n".join(readmes._ladder_section(tmp_path, ladder, eval_data))
+    section = "\n".join(readmes._ladder_section(tmp_path, ladder, eval_data))
+    assert "FPR0 (targeting 0.5 false positives" in section
 
 
 def test_write_levels_doc_renders_preset_table_and_exact_fpr_reference(tmp_path):
@@ -102,15 +103,15 @@ def test_write_levels_doc_renders_preset_table_and_exact_fpr_reference(tmp_path)
 
     assert readmes._write_levels_doc(tmp_path) is True
     content = (tmp_path / "LEVELS.md").read_text()
-    assert "## Preset levels (L0–L9)" in content
-    assert "| L0 | `-0` / `level=0` | `16` | 53.00% |" in content
-    assert "| **L5 (default)** | `-5` / `level=5` (or omit) | `500` | 61.00% |" in content
-    assert "| L9 | `-9` / `level=9` | `8,000` | 66.00% |" in content
-    assert "## Recall by FPR (`--fpr N`)" in content
-    assert "| **500** | **L5** | `--fpr 500` / `fpr=500` | 500 |" in content
+    assert "## Sensitivity levels (S0–S9)" in content
+    assert "| S0 | `-0` / `level=0` | `16` | 53.00% |" in content
+    assert "| **S5 (default)** | `-5` / `level=5` (or omit) | `500` | 61.00% |" in content
+    assert "| S9 | `-9` / `level=9` | `8,000` | 66.00% |" in content
+    assert "## Recall by false-positive-rate level (`--fpr N`)" in content
+    assert "| **500** | **S5** | `--fpr 500` / `fpr=500` | 500 |" in content
     assert "| 10,000 |  | `--fpr 10000` / `fpr=10000` | 10,000 |" in content
-    # A preset off the round list gets its own row, named; an unmeasured round budget is left out.
-    assert "| 16 | L0 | `--fpr 16` / `fpr=16` | 16 |" in content
+    # A sensitivity level off the round list gets its own row; an unmeasured round level is left out.
+    assert "| 16 | S0 | `--fpr 16` / `fpr=16` | 16 |" in content
     assert "`--fpr 150`" not in content
     # elf's FP count at a row is its index in fpr_grid: 1 at FPR 1 is few events, 11 at FPR 500 is not.
     assert "| 1 (few events) |" in content and "| 11 |" in content
@@ -170,10 +171,10 @@ def test_bundle_readme_summarizes_operating_points_and_delegates_tables_to_level
     levels = (tmp_path / "LEVELS.md").read_text()
     assert "## Operating points" in readme
     assert "77–84% recall" in readme
-    assert "**6,000/100M** (**L5**)" in readme
+    assert "**FPR6000** (**S5**)" in readme
     assert "**80.00% recall**" in readme
     assert "[LEVELS.md](LEVELS.md)" in readme
     assert "## False-positive levels" not in readme
     assert "| Dev fit |" not in readme
     assert "## Calibration diagnostics" in levels
-    assert "| L6000 | 6,000 | 6,045.3 |" in levels
+    assert "| FPR6000 | 6,000 | 6,045.3 |" in levels
