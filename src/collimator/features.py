@@ -94,6 +94,7 @@ import math
 import heapq
 import multiprocessing as mp
 import os
+import struct
 import re
 import shutil
 import subprocess
@@ -2995,7 +2996,6 @@ def _report_keywords(files, sources, *, missing_counts=None):
                         if source in tokens:
                             tokens[source].update(_keyword_words(desc))
     if missing and missing_counts is not None:
-        missing_counts["findings"] += missing
         missing_counts["reports"] += 1
     return tokens
 
@@ -3024,9 +3024,8 @@ def _tally_keyword_report(item, counters, missing) -> None:
 
 def _log_missing_keywords(missing) -> None:
     if missing:
-        log.info("description keywords: skipped missing/invalid description text for "
-                 "%d findings across %d reports; other features retained",
-                 missing["findings"], missing["reports"])
+        log.info("description keywords: %d reports have a finding with missing/invalid "
+                 "description text; their other features are retained", missing["reports"])
 
 
 def _count_keyword_reports(reports, counters):
@@ -3041,6 +3040,10 @@ def _count_keyword_reports(reports, counters):
 _KEYWORD_BATCH_ROWS = 500
 # Starting worker processes costs seconds; below this the parent is faster.
 _MIN_POOL_ROWS = 1500
+# A worker keeps its peak resident (see _EXTRACT_TASKS_PER_WORKER): restart it
+# after this many batches. 12-14: unrecycled archive workers held up to 20 GiB
+# each, and two archive routes' counting held ~96 GiB between them.
+_KEYWORD_TASKS_PER_WORKER = 32
 
 
 def _keyword_count_worker(args):
@@ -3050,9 +3053,77 @@ def _keyword_count_worker(args):
     dsn, ids, sources = args
     counters = {source: collections.Counter() for source in sources}
     missing = collections.Counter()
-    for item in data.fetch_cleave_results(dsn, ids).values():
+    counter = _keyword_counter(dsn, sources)
+    if counter is not None:
+        # Every document already holds its file's words: count those, and read
+        # in Python only the rows the store does not hold.
+        ids = _count_document_keywords(counter, dsn, ids, counters, missing)
+    # A bounded number of member reports decoded at a time, not the whole batch:
+    # 500 archive rows average ~38k members, and one archive can hold 70k.
+    for _rid, item in data.iter_cleave_results(dsn, ids):
         _tally_keyword_report(item, counters, missing)
     return counters, missing
+
+
+# This worker's document keyword counter: (store, sources, counter).
+_keyword_counter_held: tuple[Path, tuple[str, ...], Any] | None = None
+
+
+def _keyword_counter(dsn, sources):
+    """A collimator-extract-rows keyword counter over ``dsn``'s document store, or None
+    when there is no store, no built extractor, or native extraction is turned off."""
+    global _keyword_counter_held
+    if os.getenv("COLLIMATOR_RUST_EXTRACTION", "1") == "0":
+        return None
+    documents = _documents(dsn)
+    if documents is None or not sources:
+        return None
+    from . import rust_extract  # noqa: PLC0415
+
+    if _keyword_counter_held is not None:
+        held_documents, held_sources, counter = _keyword_counter_held
+        if (held_documents, held_sources) == (documents, tuple(sources)):
+            return counter
+        counter.close()
+        _keyword_counter_held = None
+    executable = rust_extract.binary()
+    if executable is None or not rust_extract.version(executable).get("count_keywords"):
+        return None  # an older build: counted in Python, as before
+    counter = rust_extract.KeywordCounter(sources, documents, executable)
+    _keyword_counter_held = (documents, tuple(sources), counter)
+    return counter
+
+
+def _count_document_keywords(counter, dsn, ids, counters, missing) -> list[int]:
+    """Add the keyword counts of ``ids`` the document store reads; return the rest."""
+    from . import data  # noqa: PLC0415
+    from .rust_extract import row_request  # noqa: PLC0415
+
+    global _keyword_counter_held
+    rest: list[int] = []
+    for group, result in data.iter_cleave_result_batches(dsn, ids, stored=data.PLACEMENT):
+        present = [rid for rid in group if rid in result]
+        if not present:
+            continue
+        if counter is None:
+            rest.extend(present)
+            continue
+        try:
+            counts, unread, missing_rows = counter.count([row_request(result[rid]) for rid in present])
+        except (OSError, RuntimeError, ValueError, struct.error) as error:
+            # Nothing of this group was added: it and the rest are counted in Python.
+            log.warning("collimator-extract-rows keyword counting failed (%s): counting the rest in Python",
+                        error)
+            counter.abandon()
+            _keyword_counter_held = None
+            counter = None
+            rest.extend(present)
+            continue
+        for source, table in counts.items():
+            counters[source].update(table)
+        missing["reports"] += missing_rows
+        rest.extend(present[index] for index in unread)
+    return rest
 
 
 def count_keyword_documents(db_path, row_ids_labels, sources, n_workers: int = 0):
@@ -3070,7 +3141,7 @@ def count_keyword_documents(db_path, row_ids_labels, sources, n_workers: int = 0
              for batch in _batched(row_ids_labels, _KEYWORD_BATCH_ROWS)]
     nw = min(resolve_worker_count(n_workers), len(tasks))
     if nw > 1 and len(row_ids_labels) >= _MIN_POOL_ROWS:
-        with _feature_worker_pool(nw) as pool:
+        with _feature_worker_pool(nw, max_tasks_per_child=_KEYWORD_TASKS_PER_WORKER) as pool:
             results = _memory_budgeted_unordered_iter(pool, _keyword_count_worker, iter(tasks), n_workers=nw)
             for part, part_missing in results:
                 for source, counts in part.items():
@@ -5908,7 +5979,7 @@ def _iter_native_metadata_batches(dsn, batch_meta, extractor):
     If the extractor fails, the rest of the batch is decoded instead.
     """
     from . import data  # noqa: PLC0415
-    from .rust_extract import StoredFile  # noqa: PLC0415
+    from .rust_extract import row_request  # noqa: PLC0415
 
     meta_by_id = {int(row[0]): row for row in batch_meta}
     native = True
@@ -5921,12 +5992,7 @@ def _iter_native_metadata_batches(dsn, batch_meta, extractor):
         present = [rid for rid in group if rid in result]
         per_job = None
         if native and present:
-            requests = []
-            for rid in present:
-                entries = result[rid]["cleave_result"]["files"]
-                requests.append((entries[0]["depth"] == data.MEMBER_DEPTH, [
-                    StoredFile(e["id"], e["depth"], e.get("pid"), e["size"], e["path"], e["type"],
-                               e["sha"], e[data.STORED_REPORT], e[data.STORED_SAMPLE]) for e in entries]))
+            requests = [row_request(result[rid]) for rid in present]
             try:
                 per_job = extractor.extract_all(requests)
             except (OSError, RuntimeError, ValueError) as error:
@@ -7514,7 +7580,7 @@ def _stream_native_rows(dsn, rows, key, found, extractor, **kwargs):
     are decoded and extracted in Python.
     """
     from . import data  # noqa: PLC0415
-    from .rust_extract import StoredFile  # noqa: PLC0415
+    from .rust_extract import row_request  # noqa: PLC0415
 
     ids = [key(row) for row in rows]
     evaluated = kwargs.get("evaluation_labels") or {}
@@ -7559,12 +7625,7 @@ def _stream_native_rows(dsn, rows, key, found, extractor, **kwargs):
         present = [rid for rid in group if rid in result]
         outcomes: dict[int, Any] = {rid: result[rid] for rid in present}
         if extractor is not None and present:
-            requests = []
-            for rid in present:
-                entries = result[rid]["cleave_result"]["files"]
-                requests.append((entries[0]["depth"] == data.MEMBER_DEPTH, [
-                    StoredFile(e["id"], e["depth"], e.get("pid"), e["size"], e["path"], e["type"],
-                               e["sha"], e[data.STORED_REPORT], e[data.STORED_SAMPLE]) for e in entries]))
+            requests = [row_request(result[rid]) for rid in present]
             try:
                 extracted = extractor.extract(requests)
             except (OSError, RuntimeError, ValueError) as error:

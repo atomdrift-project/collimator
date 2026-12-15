@@ -58,11 +58,12 @@ def test_lean_rows_canonicalize_like_the_masked_copy(selecting):
     _same(train._fit_rows(X, rows, keep), expected)
 
 
-def test_lean_training_matches_the_two_copy_path(selecting, monkeypatch):
+@pytest.mark.parametrize("holdout", [.2, 0.0])
+def test_lean_training_matches_the_two_copy_path(selecting, monkeypatch, holdout):
     rng = np.random.default_rng(3)
     X, y, names = _matrix(rng, rows=900)
     config = train.TrainConfig(learner="azoth", device="cpu", n_folds=0, n_estimators=12, num_leaves=6,
-                               min_child_samples=5, min_child_weight=0, seed=7, holdout_fraction=.2,
+                               min_child_samples=5, min_child_weight=0, seed=7, holdout_fraction=holdout,
                                hard_negative_fraction=.3, hard_negative_weight=5.0, num_threads=1)
     gathered = []
     original = train._fit_rows

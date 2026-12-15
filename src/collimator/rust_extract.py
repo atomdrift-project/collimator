@@ -16,6 +16,8 @@ each file's document by sample id and never a report.
 
 from __future__ import annotations
 
+import functools
+import json
 import os
 import shutil
 import struct
@@ -53,6 +55,26 @@ class StoredFile:
     sha: str
     report: bytes
     sample: int = -1  # the file's sample id: what a document store reads it by
+
+
+@functools.lru_cache(maxsize=8)
+def version(executable: str) -> dict:
+    """What ``executable --version`` reports ({} for a build that reports nothing)."""
+    try:
+        done = subprocess.run([executable, "--version"], capture_output=True, text=True, timeout=60, check=False)
+        return json.loads(done.stdout) if done.returncode == 0 else {}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+
+
+def row_request(item: dict) -> tuple[bool, list[StoredFile]]:
+    """A fetched row as the extractor reads it: whether it is a member graded alone, and its files."""
+    from . import data  # noqa: PLC0415
+
+    entries = item["cleave_result"]["files"]
+    return entries[0]["depth"] == data.MEMBER_DEPTH, [
+        StoredFile(e["id"], e["depth"], e.get("pid"), e["size"], e["path"], e["type"],
+                   e["sha"], e[data.STORED_REPORT], e[data.STORED_SAMPLE]) for e in entries]
 
 
 @dataclass(frozen=True)
@@ -136,6 +158,12 @@ class _Command:
             self._process.stdin.close()
             self._process.wait(timeout=30)
 
+    def abandon(self) -> None:
+        """Stop a process that failed mid-answer: its pipes are out of step."""
+        if self._process.poll() is None:
+            self._process.kill()
+            self._process.wait(timeout=30)
+
     def __enter__(self):
         return self
 
@@ -193,3 +221,34 @@ class RustExtractor(MultiRustExtractor):
         """Sparse features per row (``member`` rows are graded alone), None where not read."""
         return self.extract_all(rows)[0]
 
+
+
+class KeywordCounter(_Command):
+    """Keyword document frequencies of rows, from the words their documents hold."""
+
+    documents = True
+
+    def __init__(self, sources: tuple[str, ...] | list[str], documents: str | Path,
+                 executable: str | None = None) -> None:
+        self.sources = tuple(sources)
+        super().__init__(["--documents", str(documents), "--count-keywords", *self.sources], executable)
+
+    def count(self, rows: list[tuple[bool, list[StoredFile]]]) -> tuple[dict[str, dict[str, int]], list[int], int]:
+        """Per source, the rows each word appears in; the indices of rows not read; and
+        how many rows read have a finding with a blank description."""
+        if not rows:
+            return {source: {} for source in self.sources}, [], 0
+        stdout = self._send([(1 if member else 0, files) for member, files in rows])
+        (unread_count,) = struct.unpack("<I", self._read(stdout, 4))
+        unread = list(struct.unpack(f"<{unread_count}I", self._read(stdout, 4 * unread_count)))
+        (missing,) = struct.unpack("<I", self._read(stdout, 4))
+        counts: dict[str, dict[str, int]] = {}
+        for source in self.sources:
+            (words,) = struct.unpack("<I", self._read(stdout, 4))
+            table: dict[str, int] = {}
+            for _ in range(words):
+                (length,) = struct.unpack("<I", self._read(stdout, 4))
+                word = self._read(stdout, length).decode("utf-8")
+                (table[word],) = struct.unpack("<I", self._read(stdout, 4))
+            counts[source] = table
+        return counts, unread, missing

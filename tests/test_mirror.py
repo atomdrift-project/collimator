@@ -222,13 +222,9 @@ def test_documents_extract_as_the_reports_do(tmp_path, monkeypatch):
             specs.append(tmp_path / f"{name}.json")
             spec.save(specs[-1])
     features.feature_config_from_env.cache_clear()
-    requests = []
-    for _, result in data.iter_cleave_result_batches(path, ids, stored=True):
-        for item in result.values():
-            entries = item["cleave_result"]["files"]
-            requests.append((entries[0]["depth"] == data.MEMBER_DEPTH, [
-                rust_extract.StoredFile(e["id"], e["depth"], e.get("pid"), e["size"], e["path"], e["type"],
-                                        e["sha"], e[data.STORED_REPORT], e[data.STORED_SAMPLE]) for e in entries]))
+    requests = [rust_extract.row_request(item)
+                for _, result in data.iter_cleave_result_batches(path, ids, stored=True)
+                for item in result.values()]
     assert any(len(files) > 1 for _, files in requests)  # archives, put back together from their members
     with rust_extract.MultiRustExtractor(specs) as reports:
         expected = reports.extract_all(requests)
@@ -244,6 +240,73 @@ def test_documents_extract_as_the_reports_do(tmp_path, monkeypatch):
                 assert np.array_equal(have.columns, want.columns)
                 assert np.array_equal(have.values.view(np.uint32), want.values.view(np.uint32))
 
+
+# Keyword inputs of every kind: descriptions with Unicode case folding, a blank
+# description, a finding under the confidence gate, a slash-style ID, context windows.
+_WORDY = (
+    {"traits": [{"id": "objectives/exec::Run-Shell2", "crit": 4, "conf": 0.9,
+                 "desc": "Runs \u0130stanbul KELVIN \u212ashell 42 x1"},
+                {"id": "legacy/slash/LeafWord", "crit": 3, "conf": 0.7, "desc": "  "},
+                {"id": "low/conf::hidden", "crit": 5, "conf": 0.6, "desc": "never counted"}]},
+    {"traits": [{"id": "objectives/exec::Run-Shell2", "crit": 4, "conf": 0.9, "desc": "runs again"}],
+     "ctx": [{"ln": 1, "s": "curl http evil payload"}]},
+    {"find": [{"id": "metadata/doc::office-encrypted", "crit": 3, "conf": 0.8, "desc": "Office doc encrypted"}],
+     "risk": 3, "ctx": [{"a": 0, "b": "nm=QN", "l": 1}, {"a": 5, "t": "wget http payload", "l": 2}]},
+)
+
+
+@pytest.mark.skipif(__import__("collimator.rust_extract").rust_extract.binary() is None,
+                    reason="collimator-extract-rows is not built (make rust)")
+@pytest.mark.parametrize("workers", [1, 2])
+def test_keyword_counts_from_documents_are_pythons(tmp_path, monkeypatch, workers):
+    """Each word once per row, from the words documents hold: exactly what decoding every report counts."""
+    from collimator import features, rust_extract  # noqa: PLC0415
+    from tests.test_bounded_fetch import _corpus  # noqa: PLC0415
+
+    source, _ids, _labels = _corpus(tmp_path)
+    with sqlite3.connect(source) as conn:
+        loose = [demo.add_sample(conn, sha256=f"{0xd0 + i:02x}" * 32, label="bad", file_type="text", report=r)
+                 for i, r in enumerate(_WORDY)]
+        demo.add_sample(conn, sha256="d8" * 32, label="bad", file_type="zip", report={"risk": 1},
+                        members=[(fid, f"m{i}.txt") for i, fid in enumerate(loose + loose[:1])], path="w.zip")
+        demo.add_sample(conn, sha256="e7" * 32, label="bad", file_type="text", report=_UNMAPPED)
+    max_id = data.snapshot_max_id(source)
+    path = _sync(monkeypatch, source, tmp_path / "mirror", max_id)
+    mirror.build_documents(path, threads=2)
+    for key in ("RULE_KEYWORDS", "DESCRIPTION_KEYWORDS", "FULL_RULE_KEYWORDS",
+                "RULE_DESCRIPTION_KEYWORDS", "CONTEXT_KEYWORDS"):
+        monkeypatch.setenv("COLLIMATOR_" + key, "1")
+    features.feature_config_from_env.cache_clear()
+    monkeypatch.setattr(features, "_MIN_POOL_ROWS", 0)
+    monkeypatch.setattr(features, "_KEYWORD_BATCH_ROWS", 7)
+    try:
+        sources = features._keyword_sources()
+        assert len(sources) == 5
+        rows = [(row.row_id, row.label) for row in data.stream_corpus(path, max_id=max_id, scores="none")]
+        monkeypatch.setenv("COLLIMATOR_RUST_EXTRACTION", "0")
+        python = features.count_keyword_documents(path, rows, sources, workers)
+        monkeypatch.setenv("COLLIMATOR_RUST_EXTRACTION", "1")
+        counted = []
+        real = rust_extract.KeywordCounter.count
+
+        def spy(self, requests):
+            out = real(self, requests)
+            counted.append((len(requests), len(out[1])))
+            return out
+
+        monkeypatch.setattr(rust_extract.KeywordCounter, "count", spy)
+        native = features.count_keyword_documents(path, rows, sources, workers)
+        assert {s: dict(c) for s, c in native.items()} == {s: dict(c) for s, c in python.items()}
+        assert all(python[s] for s in sources)  # every source has words to agree on
+        assert python["descword"]["istanbul"] == 0 and python["descword"]["stanbul"] >= 1
+        if workers == 1:  # in this process: the store read all but the unmapped row
+            assert sum(n for n, _ in counted) == len(rows) and sum(u for _, u in counted) == 1
+    finally:
+        held = features._keyword_counter_held
+        if held is not None:
+            held[2].close()
+            features._keyword_counter_held = None
+        features.feature_config_from_env.cache_clear()
 
 @pytest.mark.skipif(__import__("collimator.rust_extract").rust_extract.binary() is None,
                     reason="collimator-extract-rows is not built (make rust)")
@@ -349,3 +412,34 @@ def rust_extract_check(store):
     from collimator import rust_extract  # noqa: PLC0415
 
     return subprocess.run([rust_extract.binary(), "check-documents", str(store)], capture_output=True).returncode
+
+
+def test_row_paths_and_parents_come_from_a_mirror(tmp_path):
+    """12-15: the leverage feed's path lookup was PostgreSQL SQL and failed on the mirror."""
+    import sqlite3
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import mislabeled_by_scope as scope
+
+    path = tmp_path / "x.mirror.sqlite"
+    db = sqlite3.connect(path)
+    db.executescript("""
+        CREATE TABLE samples (id INTEGER PRIMARY KEY, sha256 BLOB NOT NULL, size_bytes INTEGER, file_type TEXT,
+                              label TEXT NOT NULL, label_source TEXT);
+        CREATE TABLE locations (sample_id INTEGER PRIMARY KEY, path TEXT NOT NULL, source TEXT, feed TEXT,
+                                mtime TEXT, seen_at TEXT);
+        CREATE TABLE contents (parent_id INTEGER PRIMARY KEY, listed_at TEXT, child_ids TEXT NOT NULL,
+                               paths TEXT NOT NULL);
+        CREATE TABLE verdicts (sample_id INTEGER);
+        INSERT INTO samples VALUES (1, x'aa01', 5, 'zip', 'good', NULL), (2, x'bb02', 5, 'pe', 'bad', 'conflict'),
+                                   (3, x'cc03', 5, 'pe', 'good', NULL), (9, x'dd09', 5, 'zip', 'good', NULL);
+        INSERT INTO locations VALUES (2, '/in/a.exe', 's', 'f', NULL, NULL), (9, '/in/a.zip', 's', 'f', NULL, NULL);
+        INSERT INTO contents VALUES (9, NULL, '[2, 3]', '["a.exe", "b.exe"]'), (1, NULL, '[2]', '["a.exe"]');
+    """)
+    db.commit()
+    db.close()
+    found = scope._load_paths(str(path), [2, 3, 7])
+    assert found == {2: ("bb02", "/in/a.exe", "aa01", "bad", "conflict"),  # lowest parent id wins
+                     3: ("cc03", "", "dd09", "good", "")}

@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import os
 import sys
 from pathlib import Path
@@ -91,6 +92,8 @@ def _load_paths(db_dsn: str, row_ids: list[int]) -> dict[int, tuple[str, str, st
 
     out: dict[int, tuple[str, str, str, str, str]] = {}
     with data._connect(db_dsn) as conn:  # noqa: SLF001
+        if isinstance(conn, sqlite3.Connection):
+            return _load_paths_mirror(conn, row_ids)
         # Plan the archive membership lookup separately so LIMIT 1 doesn't
         # favor scanning contents for each sample over using its GIN index.
         rows = data._execute(conn, """
@@ -109,6 +112,35 @@ def _load_paths(db_dsn: str, row_ids: list[int]) -> dict[int, tuple[str, str, st
             FROM samples s WHERE s.id = ANY(%s)""", (list(row_ids),))  # noqa: SLF001
         for rid, sha, path, parent, label, skip in rows:
             out[int(rid)] = (sha, path or "", parent or "", label or "", skip or "")
+    return out
+
+
+def _load_paths_mirror(conn, row_ids) -> dict[int, tuple[str, str, str, str, str]]:
+    """``_load_paths`` on a mirror: the same answers from its SQLite tables.
+
+    The mirror keeps one location per sample and archive listings as JSON, so the
+    parent is found by reading each listing's children (the lowest parent id wins:
+    PostgreSQL's LIMIT 1 picked any). 12-15: the PostgreSQL spelling failed here with
+    'unrecognized token: "@"' and the nightly's leverage feed skipped.
+    """
+    wanted = json.dumps([int(r) for r in row_ids])
+    out: dict[int, tuple[str, str, str, str, str]] = {}
+    for rid, sha, path, label, source in conn.execute(
+            """SELECT s.id, lower(hex(s.sha256)), l.path, s.label, s.label_source
+               FROM samples s LEFT JOIN locations l ON l.sample_id = s.id
+               WHERE s.id IN (SELECT value FROM json_each(?))""", (wanted,)):
+        out[int(rid)] = (sha, path or "", "", label or "", "conflict" if source == "conflict" else "")
+    parents: dict[int, int] = {}
+    for child, parent in conn.execute(
+            """SELECT j.value, c.parent_id FROM contents c, json_each(c.child_ids) j
+               WHERE j.value IN (SELECT value FROM json_each(?))""", (wanted,)):
+        parents[int(child)] = min(parent, parents.get(int(child), parent))
+    shas = dict(conn.execute("SELECT id, lower(hex(sha256)) FROM samples WHERE id IN (SELECT value FROM json_each(?))",
+                             (json.dumps(sorted(set(parents.values()))),)))
+    for child, parent in parents.items():
+        if child in out and parent in shas:
+            sha, path, _, label, skip = out[child]
+            out[child] = (sha, path, shas[parent], label, skip)
     return out
 
 

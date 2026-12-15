@@ -19,6 +19,8 @@ import threading
 import time
 import uuid
 
+import numpy as np
+
 from . import memory
 
 log = logging.getLogger(__name__)
@@ -348,6 +350,48 @@ def spilling(on=True):
         _ROWS_ON_DISK.reset(token)
 
 
+_BIN_SAMPLE_ROWS = 20_000
+_bin_totals = {}
+
+
+def _total_bins(matrix):
+    """An upper estimate of LightGBM's bins over all features, or None when it cannot tell.
+
+    A feature has a bin per distinct value (255 at most), so the 0/1 path and word
+    features that make up a wide vocabulary need 2-3 bins, not 256. Counted on
+    evenly spaced rows: a feature seen with k distinct values is charged 2k + 2, and
+    one not seen at all 3.
+    """
+    if not hasattr(matrix, 'indptr') or matrix.shape[0] < 2:
+        return None
+    key = (matrix.shape, int(matrix.indptr[-1]))
+    if key not in _bin_totals:
+        rows = np.unique(np.linspace(0, matrix.shape[0] - 1, min(_BIN_SAMPLE_ROWS, matrix.shape[0]),
+                                     dtype=np.int64))
+        sample = matrix[rows]
+        values = np.ascontiguousarray(sample.data, dtype=np.float32).view(np.uint32)
+        pairs = np.unique((sample.indices.astype(np.int64) << 32) | values)
+        distinct = np.bincount(pairs >> 32, minlength=matrix.shape[1])
+        bins = np.where(distinct > 0, np.minimum(256, 2 * distinct + 2), 3)
+        _bin_totals.clear()  # one matrix at a time: a fit holds one
+        _bin_totals[key] = int(bins.sum())
+    return _bin_totals[key]
+
+
+def _histogram_gb(matrix, threads, leaves):
+    """Workspace for LightGBM's histograms: a 16-byte bin per feature value, in every
+    thread's buffer and in each leaf's cached histogram. Never above the bound of
+    256 bins per feature, which a matrix of continuous features reaches."""
+    bound = matrix.shape[1] * 256 * 16 * threads / 2**30
+    try:
+        bins = _total_bins(matrix)
+    except (ValueError, IndexError, TypeError, OSError, MemoryError):
+        bins = None  # not a matrix this can read: the bound, as before
+    if bins is None:
+        return bound
+    return min(bound, bins * 16 * (threads + leaves) / 2**30)
+
+
 def _fit_shape(matrix, config, spilled=False):
     """(kind, matrix GiB, histogram GiB, default multiplier) of one fit."""
     if hasattr(matrix, 'indptr'):
@@ -356,9 +400,8 @@ def _fit_shape(matrix, config, spilled=False):
         size = matrix.nbytes
     cv = config is None or config.n_folds >= 2
     # More threads can require more histogram workspace even at the same nnz.
-    # Bound an additional 256-bin gradient/hessian workspace per feature/thread.
     threads = max(1, getattr(config, 'num_threads', None) or 8)
-    histogram = matrix.shape[1] * 256 * 16 * threads / 2**30
+    histogram = _histogram_gb(matrix, threads, getattr(config, 'num_leaves', None) or 31)
     if cv:
         return 'cv', size / 2**30, histogram, 3.5
     if spilled:

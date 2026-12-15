@@ -3,8 +3,10 @@
 from contextlib import ExitStack
 import logging
 from pathlib import Path
+import struct
 import tempfile
 import weakref
+import zipfile
 
 import numpy as np
 import scipy.sparse as sp
@@ -63,3 +65,50 @@ class MatrixWriter:
         self.files.close()
         if not self.finished:
             self.temp.cleanup()
+
+
+def map_npz(path):
+    """A CSR matrix saved by ``scipy.sparse.save_npz(compressed=False)``, read in place.
+
+    The arrays are views of the file, so a matrix of tens of GiB is reclaimable page
+    cache that fits can spill from, as a freshly extracted one is, and not that much
+    anonymous memory (``load_npz`` took 71 GiB for archives on 2026-12-15, and a fit of
+    it could never be admitted). Raises ValueError for a file this cannot map: compressed
+    members, or another sparse format.
+    """
+    arrays = {}
+    with zipfile.ZipFile(path) as archive, open(path, 'rb') as raw:
+        for name in ('data', 'indices', 'indptr', 'shape', 'format'):
+            info = archive.getinfo(name + '.npy')
+            if info.compress_type != zipfile.ZIP_STORED:
+                raise ValueError(f'{path}: {name} is compressed')
+            raw.seek(info.header_offset)
+            header = raw.read(30)
+            if header[:4] != b'PK\x03\x04':
+                raise ValueError(f'{path}: bad local header for {name}')
+            name_length, extra_length = struct.unpack('<HH', header[26:30])
+            start = info.header_offset + 30 + name_length + extra_length
+            raw.seek(start)
+            version = np.lib.format.read_magic(raw)
+            if version not in ((1, 0), (2, 0)):
+                raise ValueError(f'{path}: {name} has an array header this does not read')
+            read_header = (np.lib.format.read_array_header_1_0 if version == (1, 0)
+                           else np.lib.format.read_array_header_2_0)
+            shape, fortran, dtype = read_header(raw)
+            if fortran or dtype.hasobject:
+                raise ValueError(f'{path}: {name} is not a plain array')
+            arrays[name] = (dtype, shape, raw.tell())
+    def read_small(name):
+        dtype, shape, offset = arrays[name]
+        return np.fromfile(path, dtype=dtype, count=int(np.prod(shape)), offset=offset).reshape(shape)
+    if read_small('format').item() not in ('csr', b'csr'):
+        raise ValueError(f'{path}: not a CSR matrix')
+    rows, columns = (int(n) for n in read_small('shape'))
+    def mapped(name):
+        dtype, shape, offset = arrays[name]
+        if shape[0] == 0:
+            return np.empty(0, dtype=dtype)
+        return np.memmap(path, dtype=dtype, mode='r', offset=offset, shape=shape)
+    matrix = sp.csr_matrix((rows, columns), dtype=arrays['data'][0])
+    matrix.data, matrix.indices, matrix.indptr = mapped('data'), mapped('indices'), mapped('indptr')
+    return matrix

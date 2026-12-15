@@ -217,6 +217,10 @@ def _route_feature_cache_paths(
     return cache_dir / f"{stem}.matrix.npz", cache_dir / f"{stem}.meta.json"
 
 
+# A saved matrix at least this big is mapped from its file instead of loaded.
+_MAP_CACHED_MATRIX_BYTES = int(float(os.getenv("COLLIMATOR_MAP_CACHED_MATRIX_GB", "8")) * 2**30)
+
+
 def _load_route_feature_cache(
     cache_dir: Path | None,
     *,
@@ -251,7 +255,13 @@ def _load_route_feature_cache(
             or int(meta.get("features", -1)) != expected_features
         ):
             return None, time.perf_counter() - started
-        matrix = sp.load_npz(matrix_path).tocsr()
+        if matrix_path.stat().st_size >= _MAP_CACHED_MATRIX_BYTES:
+            # Too large to hold twice: read in place, so a fit can spill from it.
+            from collimator.matrix_store import map_npz
+
+            matrix = map_npz(matrix_path)
+        else:
+            matrix = sp.load_npz(matrix_path).tocsr()
         if matrix.shape != (expected_rows, expected_features):
             return None, time.perf_counter() - started
         LOG.info(

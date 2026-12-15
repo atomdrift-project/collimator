@@ -40,18 +40,16 @@ def code_revision(stage: str) -> str:
 def _extractor_identity() -> str:
     """Scan's feature ABI as the extractor that extracts training rows reports it."""
     import os  # noqa: PLC0415
-    import subprocess  # noqa: PLC0415
 
     from . import rust_extract  # noqa: PLC0415
 
     executable = rust_extract.binary() if os.getenv("COLLIMATOR_RUST_EXTRACTION", "1") != "0" else None
     if executable is None or not Path(executable).is_file():
         return "python extraction"
-    answer = subprocess.run([executable, "--version"], capture_output=True, text=True, check=False)
-    if answer.returncode != 0:
+    version = rust_extract.version(executable)
+    if "model_abi" not in version:
         # A build from before --version: one that cannot say what it extracts.
         return "collimator-extract-rows without a version"
-    version = json.loads(answer.stdout)
     return f"scan model ABI {version['model_abi']}, spec {version['spec_version']}"
 
 

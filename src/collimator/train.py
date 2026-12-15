@@ -722,6 +722,16 @@ def train(
         X_tv, y_tv = X, y
         X_holdout = y_holdout = None
         file_types_tv = np.asarray(sample_file_types, dtype=object) if sample_file_types is not None else None
+        if (sp.issparse(X) and X.format == "csr" and config.n_folds < 2
+                and _keywords.select_for_fit is _BUILTIN_SELECT_FOR_FIT):
+            # 12-15: archives (no holdout, 922K features, keyword selection) masked a whole-matrix
+            # copy, 156 GiB of anonymous memory beside a mapped matrix that could have spilled.
+            # With a selection to apply, hold the rows once, already masked, as a holdout fit does.
+            keep, selection = _keyword_columns(X, np.arange(len(y)), y, feature_names)
+            if keep is not None:
+                tv_rows, keyword_selection = np.arange(len(y)), selection
+                X_tv = _fit_rows(X, tv_rows, keep)
+            del keep
     elif n_min_class >= MIN_HOLDOUT_CLASS_SIZE:
         tv_idx, holdout_idx = train_test_split(
             np.arange(len(y)),
@@ -1062,7 +1072,7 @@ def train(
         if hasattr(final_model, "set_params"):
             final_model.set_params(early_stopping_rounds=None)
         _fit_model(final_model, X_tv, y_tv, sample_weight=final_base_weight,
-                   keyword_feature_names=feature_names)
+                   keyword_feature_names=feature_names, keyword_selection=keyword_selection)
         log.info("final model: %d retained trees on %s", _retained_tree_count(final_model), booster_device(final_model))
         split_summary = {
             "policy": "train_only",

@@ -30,6 +30,13 @@ def report(relative="curl_download_post", desc="Download via HTTP POST", conf=1.
     ]}]}
 
 
+def _serve_reports(monkeypatch, fetch):
+    """Serve ``fetch``'s reports to both readers: the whole-batch one and the bounded stream."""
+    monkeypatch.setattr(data, "fetch_cleave_results", fetch)
+    monkeypatch.setattr(data, "iter_cleave_results",
+                        lambda db, ids, **_kw: iter(fetch(db, ids).items()))
+
+
 def test_sources_are_separate_and_extract_without_environment(monkeypatch, tmp_path):
     monkeypatch.setenv("COLLIMATOR_RULE_KEYWORDS", "1")
     monkeypatch.setenv("COLLIMATOR_DESCRIPTION_KEYWORDS", "1")
@@ -95,7 +102,7 @@ def test_missing_description_preserves_other_keywords(monkeypatch, desc, caplog)
         "ruleword": ["curl", "download", "post", "trait", "valid"],
         "descword": ["description", "valid"],
     }
-    assert "2 findings across 2 reports" in caplog.text
+    assert "2 reports have a finding with missing/invalid description text" in caplog.text
     # Below-confidence findings don't contribute either source.
     spec = f.build_vocab([report(desc=desc, conf=0.1)], 1)
     assert spec.keyword_vocabs == {"ruleword": [], "descword": []}
@@ -142,7 +149,7 @@ def test_db_discovery_reads_only_supplied_training_ids(monkeypatch):
         calls.extend(ids)
         return {rid: {"cleave_result": json.dumps(report("benign" if rid == 1 else "malicious"))}
                 for rid in ids}
-    monkeypatch.setattr(data, "fetch_cleave_results", fetch)
+    _serve_reports(monkeypatch, fetch)
     monkeypatch.setattr(f, "_build_vocab_from_db", lambda *a, **kw: f.FeatureSpec())
     spec = f.build_vocab_from_db("unused", [(1, 0), (2, 1)], n_workers=1)
     assert calls == [1, 2]
@@ -253,7 +260,7 @@ def test_extended_discovery_uses_only_train_documents(monkeypatch, source, flag)
         return {rid: {"cleave_result": {"files": [{"ctx": [{"s": "common rare" if rid == 1 else "common"}],
             "traits": [{"id": "common::rare" if rid == 1 else "common::common", "conf": 1}]}]}}
                 for rid in ids}
-    monkeypatch.setattr(data, "fetch_cleave_results", fetch)
+    _serve_reports(monkeypatch, fetch)
     monkeypatch.setattr(f, "_build_vocab_from_db", lambda *a, **kw: f.FeatureSpec())
     spec = f.build_vocab_from_db("unused", [(1, 0), (2, 1)], n_workers=1)
     assert calls == [1, 2]
@@ -281,14 +288,13 @@ def test_parallel_keyword_counts_equal_the_serial_stream(monkeypatch):
         monkeypatch.setenv("COLLIMATOR_" + key, "1")
     f.feature_config_from_env.cache_clear()
     items = _keyword_rows(23)
-    monkeypatch.setattr(data, "fetch_cleave_results",
-                        lambda _db, ids: {rid: items[rid] for rid in ids})
+    _serve_reports(monkeypatch, lambda _db, ids: {rid: items[rid] for rid in ids})
     monkeypatch.setattr(f, "_KEYWORD_BATCH_ROWS", 4)
     monkeypatch.setattr(f, "_memory_budgeted_unordered_iter",
                         lambda pool, fn, tasks, *, n_workers: pool.map(fn, tasks))
 
     @contextmanager
-    def threads(workers):
+    def threads(workers, **_kwargs):
         with ThreadPoolExecutor(workers) as pool:
             yield pool
     monkeypatch.setattr(f, "_feature_worker_pool", threads)
@@ -333,13 +339,13 @@ def _scan_fixture(monkeypatch):
                    "atk": "T1485", "mbc": "B0020"}]
         return {"cleave_result": json.dumps({"files": [{"type": "python", "traits": traits}]})}
     items = {rid: synthetic(rid) for rid in range(1, 31)}
-    monkeypatch.setattr(data, "fetch_cleave_results", lambda _db, ids: {rid: items[rid] for rid in ids})
+    _serve_reports(monkeypatch, lambda _db, ids: {rid: items[rid] for rid in ids})
     monkeypatch.setattr(f, "_ranked_tiered_tokens", lambda *a, **k: ("a", "b", "c", "d"))
     monkeypatch.setattr(f, "_memory_budgeted_unordered_iter",
                         lambda pool, fn, tasks, *, n_workers: pool.map(fn, tasks))
 
     @contextmanager
-    def threads(workers):
+    def threads(workers, **_kwargs):
         with ThreadPoolExecutor(workers) as pool:
             yield pool
     monkeypatch.setattr(f, "_feature_worker_pool", threads)
@@ -398,7 +404,7 @@ def test_shared_keyword_counts_equal_independent_counts_and_are_reused(monkeypat
     def fetch(_db, ids):
         fetched.extend(ids)
         return {rid: items[rid] for rid in ids}
-    monkeypatch.setattr(data, "fetch_cleave_results", fetch)
+    _serve_reports(monkeypatch, fetch)
     sources = f._keyword_sources()
     rows = [(rid, rid % 2) for rid in items]
     folds = [rid % 2 for rid in items]
@@ -425,3 +431,29 @@ def test_shared_keyword_counts_reject_non_training_folds(monkeypatch, tmp_path):
     f.feature_config_from_env.cache_clear()
     with pytest.raises(ValueError, match="folds 0 or 1"):
         f._shared_keyword_counts("db", [(1, 0)], [None], f._keyword_sources(), 1, tmp_path)
+
+
+def test_keyword_counts_stream_archives_in_bounded_pieces_and_recycled_workers(monkeypatch, tmp_path):
+    """Real processes, restarted after every batch, decoding two member files at a time:
+    the same counts as one pass over every report decoded whole."""
+    from tests.test_bounded_fetch import _corpus  # noqa: PLC0415
+
+    for key in ("RULE_KEYWORDS", "DESCRIPTION_KEYWORDS", "FULL_RULE_KEYWORDS"):
+        monkeypatch.setenv("COLLIMATOR_" + key, "1")
+    f.feature_config_from_env.cache_clear()
+    try:
+        path, ids, by_id = _corpus(tmp_path)
+        rows = [(rid, by_id[rid]) for rid in ids]
+        sources = f._keyword_sources()
+        expected = {source: f.collections.Counter() for source in sources}
+        for _ in f._count_keyword_reports(data.fetch_cleave_results(path, ids).values(), expected):
+            pass
+        assert sum(sum(c.values()) for c in expected.values()) > 0
+        monkeypatch.setenv("COLLIMATOR_FETCH_MAX_FILES", "2")
+        monkeypatch.setattr(f, "_KEYWORD_BATCH_ROWS", 3)
+        monkeypatch.setattr(f, "_MIN_POOL_ROWS", 0)
+        monkeypatch.setattr(f, "_KEYWORD_TASKS_PER_WORKER", 1)
+        counted = f.count_keyword_documents(path, rows, sources, 2)
+        assert {s: dict(c) for s, c in counted.items()} == {s: dict(c) for s, c in expected.items()}
+    finally:
+        f.feature_config_from_env.cache_clear()

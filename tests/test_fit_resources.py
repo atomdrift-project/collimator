@@ -482,3 +482,24 @@ def test_holders_find_this_process_in_its_own_cgroup(monkeypatch):
     assert f'pid {os.getpid()} ' in text
     monkeypatch.setattr(resources.memory, 'cgroup_path', lambda: Path('/sys/fs/cgroup/no.such.slice'))
     assert resources._holders() .startswith('0 GiB anon in 0 processes')
+
+
+def test_histogram_workspace_follows_the_values_a_wide_vocabulary_takes():
+    """12-15: archives' 922K 0/1 path and word features were budgeted 256 bins each (113 GiB of
+    histograms, so 250 GiB for a fit that needs a third of that), and no memory ceiling admitted it."""
+    import numpy as np
+    import scipy.sparse as sp
+
+    rng = np.random.default_rng(1)
+    rows, features = 4000, 200_000
+    n = 1_600_000
+    binary = sp.csr_matrix((np.ones(n, dtype=np.float32), (rng.integers(0, rows, n), rng.integers(0, features, n))),
+                           shape=(rows, features))
+    binary.data[:] = 1.0
+    bound = features * 256 * 16 * 32 / 2**30
+    assert resources._histogram_gb(binary, 32, 128) < bound / 10
+    # Continuous features really do take every bin: nothing is saved there.
+    continuous = sp.csr_matrix(rng.random((4000, 60)).astype(np.float32))
+    assert resources._histogram_gb(continuous, 8, 31) == pytest.approx(60 * 256 * 16 * 8 / 2**30)
+    # A dense array has no sparse structure to read: the bound.
+    assert resources._histogram_gb(np.ones((10, 5), dtype=np.float32), 4, 31) == pytest.approx(5 * 256 * 16 * 4 / 2**30)
